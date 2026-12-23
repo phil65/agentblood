@@ -106,8 +106,9 @@ fn run(o: Options) -> u8
     defer std.sync.Channel.release(move heard)
     let out = heard.sink()
     defer std.sync.Sink.release(move out)
+    let env = agents.environment()
     scope {
-        let task = fork { agents.hub(orders, out) }
+        let task = fork { agents.hub(orders, out, env) }
         let code = try turn(mut p, o, orders, heard)
         orders.close()
         std.tasks.Task.join_ok(move task)

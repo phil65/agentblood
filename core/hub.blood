@@ -36,10 +36,11 @@ priv fn drop_job(move j: Job) {
     std.sync.Channel.release(move inbox)
 }
 
-/// Does what `orders` say until it is closed; then all agents are stopped.
-pub fn hub(orders: std.sync.Channel<Order>, out: std.sync.Sink<Heard>)
+/// Does what `orders` say until it is closed; then all agents are stopped. `env` is what they inherit,
+/// from [[environment]]: tasks may not read it themselves, as C's `getenv` is not safe there.
+pub fn hub(orders: std.sync.Channel<Order>, out: std.sync.Sink<Heard>, env: Vec<(str, str)>)
     needs {
-        std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks
+        std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks
         Bell, http.HostLookup
     }
 {
@@ -57,7 +58,7 @@ pub fn hub(orders: std.sync.Channel<Order>, out: std.sync.Sink<Heard>)
                         .Ok(_) => {}
                         .Err(.Full { item }) | .Err(.Closed { item }) => drop_job(move item)
                     }
-                    let task = fork { if (try jobs.recv()) is .Ok(j) { work(move j, out) } }
+                    let task = fork { if (try jobs.recv()) is .Ok(j) { work(move j, out, env) } }
                     lines.push_linear(Line { agent, inbox: move sink, task: move task })
                 }
                 .Tell { agent, request } => for i in 0..lines.len_linear() {
@@ -74,9 +75,9 @@ pub fn hub(orders: std.sync.Channel<Order>, out: std.sync.Sink<Heard>)
     }
 }
 
-priv fn work(move j: Job, out: std.sync.Sink<Heard>)
+priv fn work(move j: Job, out: std.sync.Sink<Heard>, env: Vec<(str, str)>)
     needs {
-        std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks
+        std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks
         Bell, http.HostLookup
     }
 {
@@ -90,7 +91,7 @@ priv fn work(move j: Job, out: std.sync.Sink<Heard>)
             let cmd = std.sys.command(p.command)
             cmd.args = p.args.clone()
             cmd.cwd = cwd.clone()
-            cmd.env = .Some(environment(p.env))
+            cmd.env = .Some(with(env, p.env))
             let c = acp.Client.open(cmd)?
             defer acp.Client.close(move c)
             talk(mut c, agent, inbox, out)
@@ -100,13 +101,15 @@ priv fn work(move j: Job, out: std.sync.Sink<Heard>)
     Bell.ring()
 }
 
-/// This program's own environment with `more` in it, as `KEY=VALUE`.
-priv fn environment(more: Map<str, str>) -> Vec<str> needs { std.sys.Env } {
+/// This program's own environment.
+pub fn environment() -> Vec<(str, str)> needs { std.sys.Env } {
+    [(std.text.from_utf8_lossy(e.key.view_of()), std.text.from_utf8_lossy(e.value.view_of())) for e in std.sys.Env.vars_bytes()]
+}
+
+/// `env` with `more` in it, as `KEY=VALUE`.
+priv fn with(env: Vec<(str, str)>, more: Map<str, str>) -> Vec<str> {
     let out: Vec<str> = Vec.new()
-    for e in std.sys.Env.vars_bytes() {
-        let key = std.text.from_utf8_lossy(e.key.view_of())
-        if !more.contains_str(key) { out.push("$key=${std.text.from_utf8_lossy(e.value.view_of())}") }
-    }
+    for e in env { if !more.contains_str(e.0) { out.push("${e.0}=${e.1}") } }
     for e in more.entries() { out.push("${e.0}=${e.1}") }
     out
 }
