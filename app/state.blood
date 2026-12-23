@@ -77,6 +77,8 @@ pub fn State.column(s: State) -> f32 {
 pub fn State.is_unfolded(s: State, key: str) -> bool { s.unfolded.any(|k| k == key) }
 
 pub fn State.on(mut s: State, move m: Msg) {
+    // Whoever has clicked something goes on writing.
+    if m is .Fold { .. } | .Look { .. } | .Answer { .. } | .Cancel | .Steer | .Unqueue { .. } | .Choose { .. } | .Dismiss { s.wants_focus = true }
     match m {
         .Nothing | .Quit => {}
         .Resized { w, h } => {
