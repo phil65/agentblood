@@ -141,3 +141,33 @@ test "nothing is steered into a history that is still arriving" {
     p.steer(0, p.open[0].queue.waiting[0].id)
     assert p.take_orders().len() == 0 && p.open[0].queue.waiting.len() == 1
 }
+
+test "a session closed while it loads stays closed" {
+    let p = working()
+    p.hear(agents.Heard { agent: 1, events: [.Loading { session: "t", cwd: "/w", title: .None }] })
+    p.close(1)
+    let opened: agents.Event = .Opened { session: "t", cwd: "/w", title: .None, options: Vec.new(), commands: Vec.new() }
+    p.hear(agents.Heard { agent: 1, events: [opened.clone(), .Closed { session: "t", deleted: false }, .Update { session: "t", update: .Notice { text: "x" } }] })
+    assert p.open.len() == 1 && p.open[0].thread.session == "s"
+}
+
+test "steering what does not wait any more changes nothing" {
+    let p = working()
+    let _ = p.prompt(0, "one")
+    let _ = p.prompt(0, "two")
+    let _ = p.take_orders()
+    p.steer(0, 999)
+    assert p.take_orders().len() == 0 && p.open[0].queue.waiting.len() == 1
+}
+
+test "a prompt that is accepted after its turn does not count for the next" {
+    let p = working()
+    let _ = p.prompt(0, "one")
+    let _ = p.prompt(0, "two")
+    say(mut p, .State(.Running))
+    say(mut p, .State(.Idle { stop: .None }))
+    say(mut p, .Accepted { message: "u1" })
+    say(mut p, .Accepted { message: "u2" })
+    let t = p.open[0].thread
+    assert t.entries.len() == 2 && t.entries[0].id == "" && t.entries[1].id == "u2" && t.is_running()
+}

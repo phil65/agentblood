@@ -96,6 +96,11 @@ priv fn Pool.send(mut p: Pool, i: u64, text: str) {
     p.tell(p.open[i].agent, .Prompt { session: p.open[i].thread.session.clone(), text: text.clone() })
 }
 
+/// Whether late words about a session are for nobody.
+priv fn Pool.is_closed(p: Pool, agent: u64, id: str) -> bool {
+    p.session(agent, id).is_none() && p.closed.any(|c| c.0 == agent && c.1 == id)
+}
+
 /// Whether the agent of a session can be told anything. If not, that is a problem to show.
 priv fn Pool.reaches(mut p: Pool, i: u64) -> bool {
     let .Some(a) = p.agent(p.open[i].agent) else { return false }
@@ -127,7 +132,7 @@ pub fn Pool.steer(mut p: Pool, i: u64, id: u64) {
     if i >= p.open.len() || p.open[i].thread.replaying || !p.reaches(i) { return }
     let running = p.open[i].thread.is_running()
     let q = p.open[i].queue.now(id, running)
-    if q is .Some(w) { p.send(i, w.text) } else if running && p.open[i].queue.urgent.is_some() {
+    if q is .Some(w) { p.send(i, w.text) } else if running && p.open[i].queue.urgent is .Some(u) && u.id == id {
         p.tell(p.open[i].agent, .Cancel { session: p.open[i].thread.session.clone() })
     }
 }
@@ -190,11 +195,15 @@ priv fn Pool.event(mut p: Pool, a: u64, e: Event) {
             if reason is .Some(why) { p.problems.push("${p.agents[a].profile.name}: $why") }
         }
         .Loading { session: s, cwd, title } => {
+            // Only what was asked for here is loaded, so it is wanted again.
+            p.closed.retain(|c| c.0 != key || c.1 != s)
             let i = p.show(key, s, cwd)
             p.open[i].thread.replaying = true
             p.open[i].thread.title = title.clone()
         }
         .Opened { session: s, cwd, title, options, commands } => {
+            // It was closed while it was loading.
+            if p.is_closed(key, s) { return }
             let i = p.show(key, s, cwd)
             p.open[i].thread.options = options.clone()
             // An update with them may have come first.
@@ -211,10 +220,11 @@ priv fn Pool.event(mut p: Pool, a: u64, e: Event) {
                 let kept: Vec<SessionInfo> = [x.clone() for x in p.agents[a].sessions if x.id != s]
                 p.agents[a].sessions = move kept
             }
+            if !p.closed.any(|c| c.0 == key && c.1 == s) { p.closed.push((key, s.clone())) }
             if p.session(key, s) is .Some(i) { p.forget(i) }
         }
         .Update { session: s, update } => {
-            if p.session(key, s).is_none() && p.closed.any(|c| c.0 == key && c.1 == s) {
+            if p.is_closed(key, s) {
                 // The agent would wait for an answer for ever.
                 if update is .Permission(q) { p.tell(key, .Answer { session: s.clone(), request: q.request, option: .None }) }
                 return
@@ -252,7 +262,6 @@ priv fn Pool.add(mut p: Pool, agent: u64, s: str, cwd: str) -> u64 {
 
 /// Opens the session, if it is not yet, and looks at it.
 priv fn Pool.show(mut p: Pool, agent: u64, s: str, cwd: str) -> u64 {
-    p.closed.retain(|c| c.0 != agent || c.1 != s)
     let i = if p.session(agent, s) is .Some(x) { x } else { p.add(agent, s, cwd) }
     p.look(i)
     i

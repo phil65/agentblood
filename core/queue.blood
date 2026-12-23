@@ -48,6 +48,8 @@ pub fn Queue.now(mut q: Queue, id: u64, running: bool) -> Option<Queued> {
         q.calm()
         q.urgent = move found
     }
+    let .Some(u) = q.urgent else { return .None }
+    if u.id != id { return .None }
     if running { .None } else { std.mem.take(mut q.urgent) }
 }
 

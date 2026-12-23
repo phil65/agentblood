@@ -69,8 +69,9 @@ fn turn(mut p: agents.Pool, o: Options, orders: std.sync.Channel<agents.Order>, 
         let .Ok(h) = try heard.recv() else { return 1 }
         p.hear(h)
         for problem in p.problems { std.sys.Stdio.eprintln(problem) }
-        if p.problems.len() > 0 && p.open.len() == 0 { return 1 }
-        if p.open.len() == 0 && p.agents[0].state is .Gone { .. } {
+        let refused = h.events.any(|e| e is .Failed { doing, .. } && doing is .Start)
+        if p.current.is_none() && refused { return 1 }
+        if p.current.is_none() && p.agents[0].state is .Gone { .. } {
             std.sys.Stdio.eprintln("the agent ended before there was a session")
             return 1
         }

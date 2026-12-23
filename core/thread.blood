@@ -51,6 +51,10 @@ pub struct Thread {
     priv sending: bool = false
     /// The prompt of this turn, until the agent has given it an ID.
     priv unbound: Option<u64> = .None
+    /// The entry of the prompt sent last.
+    priv newest: Option<u64> = .None
+    /// Turns that ended before the agent said that it took their prompt; it may still say so.
+    priv owed: u64 = 0
     /// Its history is still arriving.
     pub replaying: bool = false
     pub questions: Vec<Permission> = Vec.new()
@@ -119,6 +123,7 @@ priv fn Thread.add(mut t: Thread, move e: Entry) -> u64 {
 /// Shows a prompt before the agent has it.
 pub fn Thread.prompt(mut t: Thread, text: str) {
     t.unbound = .Some(t.add(Entry { kind: .User, text: text.clone(), own: true }))
+    t.newest = t.unbound
     t.activity = .Running
     t.sending = true
 }
@@ -210,9 +215,13 @@ pub fn Thread.apply(mut t: Thread, u: Update) -> bool {
             t.touch(i)
         }
         .Accepted { message } => {
-            t.sending = false
             // The message itself may have come first.
-            if t.messages.get_cloned_str("u$message").is_none() { let _ = t.bind(message) }
+            if t.messages.get_cloned_str("u$message") is .Some(i) {
+                if t.newest == .Some(i) { t.sending = false }
+            } else if t.owed > 0 { t.owed -= 1 } else {
+                t.sending = false
+                let _ = t.bind(message)
+            }
         }
         .Tool(p) => t.patch(p)
         .ToolBlock { id, block } => {
@@ -272,6 +281,7 @@ priv fn Thread.become(mut t: Thread, a: Activity) -> bool {
     }
     if t.sending { return false }
     let ran = t.is_running()
+    if t.unbound.is_some() { t.owed += 1 }
     t.stop()
     t.activity = a.clone()
     // `cancelled` is what the user asked for.
