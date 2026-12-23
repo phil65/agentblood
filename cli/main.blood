@@ -1,14 +1,16 @@
 /// One prompt to an agent, from the command line; the same core as the window without the window.
 ///
-///     agentblood-cli [--cwd DIR] [--allow] AGENT PROMPT
+///     agentblood-cli [--cwd DIR] [--allow] [--clean-env] AGENT PROMPT
 ///
 /// AGENT is the ID of a profile, a URL, or a program with its arguments in one word. Questions of
-/// the agent are refused unless `--allow` is given.
+/// the agent are refused unless `--allow` is given. With `--clean-env` the agent gets only the basic
+/// environment variables and those of its profile.
 namespace agentblood.cli
 
 struct Options {
     cwd: str
     allow: bool = false
+    clean_env: bool = false
     agent: str = ""
     prompt: str = ""
 }
@@ -18,7 +20,7 @@ fn options() -> Option<Options> needs { std.sys.Env } {
     let args = std.os.args()
     let i: u64 = 0
     while i < args.len() {
-        if args[i] == "--allow" { o.allow = true } else if args[i] == "--cwd" && i + 1 < args.len() {
+        if args[i] == "--allow" { o.allow = true } else if args[i] == "--clean-env" { o.clean_env = true } else if args[i] == "--cwd" && i + 1 < args.len() {
             i += 1
             o.cwd = args[i].clone()
         } else if o.agent.len() == 0 { o.agent = args[i].clone() } else if o.prompt.len() == 0 { o.prompt = args[i].clone() } else { return .None }
@@ -103,6 +105,7 @@ fn run(o: Options) -> u8
 {
     let known = agents.Profiles.load("${agents.config_dir()}/agents.json")?
     let profile = profile_of(known, o.agent)
+    if o.clean_env { profile.inherit_env = false }
     let p = agents.Pool.new(agents.Profiles { agents: [profile.clone()] })
     let _ = p.connect(profile.id, o.cwd)
     let orders: std.sync.Channel<agents.Order> = std.sync.Channel.unbounded()
@@ -124,7 +127,7 @@ fn run(o: Options) -> u8
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
         let .Some(o) = options() else {
-            std.sys.Stdio.eprintln("usage: agentblood-cli [--cwd DIR] [--allow] AGENT PROMPT")
+            std.sys.Stdio.eprintln("usage: agentblood-cli [--cwd DIR] [--allow] [--clean-env] AGENT PROMPT")
             return 2
         }
         try { run(o)? } catch {

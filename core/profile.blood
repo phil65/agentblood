@@ -9,6 +9,8 @@ pub struct Profile {
     pub command: str = ""
     pub args: Vec<str> = Vec.new()
     pub env: Map<str, str> = Map.new()
+    /// Whether the program gets all variables of this one. If not, it gets `env` and those in [[BASIC]].
+    pub inherit_env: bool = true
     /// `http`, `https`, `ws` or `wss`.
     pub url: str = ""
     /// Sent with every request to `url`.
@@ -28,6 +30,22 @@ pub fn Profiles.usual() -> Profiles {
         Profile { id: "codex", name: "Codex", command: "codex-acp" }
         Profile { id: "opencode", name: "opencode", command: "opencode", args: ["acp"] }
     ] }
+}
+
+/// What a program needs to find its files and to speak the right language; no keys are in these.
+pub const BASIC: [str; 16] = [
+    "HOME", "LANG", "LC_ALL", "LC_CTYPE", "LOGNAME", "PATH", "SHELL", "TERM", "TMPDIR", "TZ", "USER"
+    "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_RUNTIME_DIR", "XDG_STATE_HOME"
+]
+
+/// The variables for its program as `KEY=VALUE`, when this one has `own`.
+pub fn Profile.environment(p: Profile, own: Vec<(str, str)>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for e in own {
+        if !p.env.contains_str(e.0) && (p.inherit_env || BASIC.any(|b| b == e.0)) { out.push("${e.0}=${e.1}") }
+    }
+    for e in p.env.entries() { out.push("${e.0}=${e.1}") }
+    out
 }
 
 /// The folder for this program's settings.

@@ -42,6 +42,11 @@ and opencode.
 ]}
 ```
 
+An agent inherits all environment variables. With `"inherit_env": false` in its entry (or `--clean-env`
+for the command-line client) it gets only the basic ones, such as `HOME`, `PATH`, `LANG` and `XDG_*_HOME`,
+and what its `"env": {"KEY": "value"}` sets. So API keys in your shell stay there. It is no sandbox: the
+agent can still read your files.
+
 | Key | |
 |---|---|
 | Enter, Shift+Enter | send, new line |

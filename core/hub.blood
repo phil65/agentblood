@@ -36,7 +36,7 @@ priv fn drop_job(move j: Job) {
     std.sync.Channel.release(move inbox)
 }
 
-/// Does what `orders` say until it is closed; then all agents are stopped. `env` is what they inherit,
+/// Does what `orders` say until it is closed; then all agents are stopped. `env` is what they may inherit,
 /// from [[environment]]: tasks may not read it themselves, as C's `getenv` is not safe there.
 pub fn hub(orders: std.sync.Channel<Order>, out: std.sync.Sink<Heard>, env: Vec<(str, str)>)
     needs {
@@ -91,7 +91,7 @@ priv fn work(move j: Job, out: std.sync.Sink<Heard>, env: Vec<(str, str)>)
             let cmd = std.sys.command(p.command)
             cmd.args = p.args.clone()
             cmd.cwd = cwd.clone()
-            cmd.env = .Some(with(env, p.env))
+            cmd.env = .Some(p.environment(env))
             let c = acp.Client.open(cmd)?
             defer acp.Client.close(move c)
             talk(mut c, agent, inbox, out)
@@ -103,14 +103,6 @@ priv fn work(move j: Job, out: std.sync.Sink<Heard>, env: Vec<(str, str)>)
 /// This program's own environment.
 pub fn environment() -> Vec<(str, str)> needs { std.sys.Env } {
     [(std.text.from_utf8_lossy(e.key.view_of()), std.text.from_utf8_lossy(e.value.view_of())) for e in std.sys.Env.vars_bytes()]
-}
-
-/// `env` with `more` in it, as `KEY=VALUE`.
-priv fn with(env: Vec<(str, str)>, more: Map<str, str>) -> Vec<str> {
-    let out: Vec<str> = Vec.new()
-    for e in env { if !more.contains_str(e.0) { out.push("${e.0}=${e.1}") } }
-    for e in more.entries() { out.push("${e.0}=${e.1}") }
-    out
 }
 
 /// Until one side ends it. Gives the reason unless that was this side.

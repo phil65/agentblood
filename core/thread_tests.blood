@@ -212,6 +212,15 @@ test "profiles" {
     assert (try agents.Profiles.read("[]")).is_err()
 }
 
+test "a program gets only the basic variables if its profile says so" {
+    let own: Vec<(str, str)> = [("PATH", "/bin"), ("SECRET_KEY", "x"), ("HOME", "/h")]
+    let p = agents.Profiles.read("{\"agents\":[{\"id\":\"a\",\"name\":\"A\",\"env\":{\"HOME\":\"/other\"}}]}")?.agents[0].clone()
+    assert p.environment(own) == ["PATH=/bin", "SECRET_KEY=x", "HOME=/other"]
+    p.inherit_env = false
+    assert p.environment(own) == ["PATH=/bin", "HOME=/other"]
+    assert !agents.Profiles.read("{\"agents\":[{\"id\":\"a\",\"name\":\"A\",\"inherit_env\":false}]}")?.agents[0].inherit_env
+}
+
 test "a prompt that failed does not take the next one's ID" {
     let t = thread()
     t.prompt("first")
