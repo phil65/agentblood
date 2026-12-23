@@ -1,0 +1,241 @@
+/// All of the program's state that is not about pixels: the agents, the sessions that are open, and
+/// which one is looked at. It decides, but does nothing itself: what the [[hub]] has to do is
+/// collected in [[Pool.orders]].
+namespace agents
+
+@derive(std.Eq)
+pub enum AgentState {
+    Starting
+    Ready(AgentInfo)
+    /// `.None` when it was asked to go.
+    Gone { reason: Option<str> }
+}
+
+pub struct Agent {
+    /// Never used again, so late events of an old connection reach nobody.
+    pub key: u64
+    pub profile: Profile
+    pub cwd: str
+    pub state: AgentState = .Starting
+    /// The sessions the agent keeps.
+    pub sessions: Vec<SessionInfo> = Vec.new()
+    /// For the next page of them.
+    pub more: Option<str> = .None
+    pub sign_in: bool = false
+}
+
+/// A session that is open here.
+pub struct Conversation {
+    pub agent: u64
+    pub thread: Thread
+    pub queue: Queue = Queue.new()
+    pub rows: Rows = Rows.new()
+    /// Something happened since it was last looked at.
+    pub unread: bool = false
+}
+
+pub struct Pool {
+    pub profiles: Profiles
+    pub agents: Vec<Agent> = Vec.new()
+    pub open: Vec<Conversation> = Vec.new()
+    /// The place in [[Pool.open]] of the session that is looked at.
+    pub current: Option<u64> = .None
+    /// For the [[hub]]; whoever runs it takes them out.
+    pub orders: Vec<Order> = Vec.new()
+    /// What went wrong outside of any session, newest last.
+    pub problems: Vec<str> = Vec.new()
+    priv next: u64 = 0
+}
+
+pub fn Pool.new(move profiles: Profiles) -> Pool { Pool { profiles } }
+
+pub fn Pool.take_orders(mut p: Pool) -> Vec<Order> { std.mem.take(mut p.orders) }
+
+priv fn Pool.tell(mut p: Pool, agent: u64, move request: Request) { p.orders.push(.Tell { agent, request }) }
+
+pub fn Pool.agent(p: Pool, key: u64) -> Option<u64> { p.agents.find_index(|a| a.key == key) }
+
+priv fn Pool.session(p: Pool, agent: u64, id: str) -> Option<u64> {
+    p.open.find_index(|c| c.agent == agent && c.thread.session == id)
+}
+
+/// Starts an agent. Once it is ready, a session is started in `cwd`.
+pub fn Pool.connect(mut p: Pool, profile: str, cwd: str) -> Option<u64> {
+    let .Some(found) = p.profiles.find(profile) else { return .None }
+    p.next += 1
+    p.agents.push(Agent { key: p.next, profile: found.clone(), cwd: cwd.clone() })
+    p.orders.push(.Start { agent: p.next, profile: found, cwd: cwd.clone() })
+    .Some(p.next)
+}
+
+/// Ends the connection. Its sessions stay to be read.
+pub fn Pool.disconnect(mut p: Pool, agent: u64) { p.tell(agent, .Disconnect) }
+
+pub fn Pool.start(mut p: Pool, agent: u64, cwd: str) { p.tell(agent, .New { cwd: cwd.clone() }) }
+
+pub fn Pool.sign_in(mut p: Pool, agent: u64, method: str) { p.tell(agent, .SignIn { method: method.clone() }) }
+
+/// Shows a session the agent keeps; it is loaded unless it is open already.
+pub fn Pool.visit(mut p: Pool, agent: u64, s: SessionInfo) {
+    if p.session(agent, s.id) is .Some(i) { p.look(i) } else {
+        p.tell(agent, .Load { session: s.id.clone(), cwd: s.cwd.clone(), title: s.title.clone() })
+    }
+}
+
+/// Looks at an open session.
+pub fn Pool.look(mut p: Pool, i: u64) {
+    if i >= p.open.len() { return }
+    p.current = .Some(i)
+    p.open[i].unread = false
+}
+
+priv fn Pool.send(mut p: Pool, i: u64, text: str) {
+    p.open[i].thread.prompt(text)
+    p.tell(p.open[i].agent, .Prompt { session: p.open[i].thread.session.clone(), text: text.clone() })
+}
+
+/// Sends a prompt, or lets it wait while a turn is running.
+pub fn Pool.prompt(mut p: Pool, i: u64, text: str) {
+    if i >= p.open.len() || text.trim_view().len() == 0 { return }
+    if p.open[i].thread.is_running() || p.open[i].thread.replaying { let _ = p.open[i].queue.add(text) } else {
+        // Whoever writes again after stopping wants to go on.
+        p.open[i].queue.resume()
+        p.send(i, text)
+    }
+}
+
+/// Stops the running turn. What waits stays until something is sent again.
+pub fn Pool.cancel(mut p: Pool, i: u64) {
+    if i >= p.open.len() || !p.open[i].thread.is_running() { return }
+    p.open[i].queue.pause()
+    p.tell(p.open[i].agent, .Cancel { session: p.open[i].thread.session.clone() })
+}
+
+/// Sends the first waiting prompt now, in place of what is running.
+pub fn Pool.steer(mut p: Pool, i: u64) {
+    if i >= p.open.len() { return }
+    let running = p.open[i].thread.is_running()
+    let q = p.open[i].queue.now(running)
+    if q is .Some(w) { p.send(i, w.text) } else if running && p.open[i].queue.urgent.is_some() {
+        p.tell(p.open[i].agent, .Cancel { session: p.open[i].thread.session.clone() })
+    }
+}
+
+/// Answers the agent's question; `.None` for nobody having chosen.
+pub fn Pool.answer(mut p: Pool, i: u64, request: u64, option: Option<str>) {
+    if i >= p.open.len() { return }
+    p.tell(p.open[i].agent, .Answer { session: p.open[i].thread.session.clone(), request, option: option.clone() })
+}
+
+pub fn Pool.set_option(mut p: Pool, i: u64, id: str, value: str) {
+    if i >= p.open.len() { return }
+    p.tell(p.open[i].agent, .SetOption { session: p.open[i].thread.session.clone(), id: id.clone(), value: value.clone() })
+}
+
+/// Takes the session off the screen, and closes it at the agent if that can.
+pub fn Pool.close(mut p: Pool, i: u64) {
+    if i >= p.open.len() { return }
+    let agent = p.open[i].agent
+    if p.agent(agent) is .Some(a) && p.agents[a].state is .Ready(info) && info.can.close {
+        p.tell(agent, .Close { session: p.open[i].thread.session.clone() })
+    } else if p.open[i].thread.is_running() {
+        p.tell(agent, .Cancel { session: p.open[i].thread.session.clone() })
+    }
+    p.forget(i)
+}
+
+priv fn Pool.forget(mut p: Pool, i: u64) {
+    let _ = (try p.open.remove(i)).ok()
+    let .Some(c) = p.current else { return }
+    if p.open.len() == 0 { p.current = .None } else if c > i || c == p.open.len() { p.current = .Some(c - 1) }
+}
+
+/// Takes in what an agent said.
+pub fn Pool.hear(mut p: Pool, h: Heard) {
+    let .Some(a) = p.agent(h.agent) else { return }
+    for e in h.events { p.event(a, e) }
+    for i in 0..p.open.len() { if p.open[i].agent == h.agent { p.open[i].rows.update(p.open[i].thread) } }
+}
+
+priv fn Pool.event(mut p: Pool, a: u64, e: Event) {
+    let key = p.agents[a].key
+    match e {
+        .Connected(info) => {
+            let again = p.agents[a].sign_in
+            p.agents[a].state = .Ready(info.clone())
+            p.agents[a].sign_in = false
+            if info.can.list && !again { p.tell(key, .List { more: .None }) }
+            p.tell(key, .New { cwd: p.agents[a].cwd.clone() })
+        }
+        .Disconnected { reason } => {
+            p.agents[a].state = .Gone { reason: reason.clone() }
+            for i in 0..p.open.len() {
+                if p.open[i].agent != key { continue }
+                p.open[i].queue.pause()
+                p.open[i].thread.replaying = false
+                if reason is .Some(why) { p.open[i].thread.fail("The connection ended: $why", true) } else { p.open[i].thread.stop() }
+            }
+            if reason is .Some(why) { p.problems.push("${p.agents[a].profile.name}: $why") }
+        }
+        .Loading { session: s, cwd, title } => {
+            let i = p.show(key, s, cwd)
+            p.open[i].thread.replaying = true
+            p.open[i].thread.title = title.clone()
+        }
+        .Opened { session: s, cwd, title, options, commands } => {
+            let i = p.show(key, s, cwd)
+            p.open[i].thread.options = options.clone()
+            // An update with them may have come first.
+            if commands.len() > 0 { p.open[i].thread.commands = commands.clone() }
+            if title.is_some() { p.open[i].thread.title = title.clone() }
+        }
+        .Listed { sessions, more, first } => {
+            if first { p.agents[a].sessions.clear() }
+            p.agents[a].sessions.append_cloned(sessions)
+            p.agents[a].more = more.clone()
+        }
+        .Closed { session: s, deleted } => {
+            if deleted {
+                let kept: Vec<SessionInfo> = [x.clone() for x in p.agents[a].sessions if x.id != s]
+                p.agents[a].sessions = move kept
+            }
+            if p.session(key, s) is .Some(i) { p.forget(i) }
+        }
+        .Update { session: s, update } => {
+            // An agent may speak of a new session before it answers the request for it.
+            let i = if p.session(key, s) is .Some(x) { x } else { p.add(key, s, p.agents[a].cwd.clone()) }
+            let ended = p.open[i].thread.apply(update)
+            if p.current != .Some(i) { p.open[i].unread = true }
+            if ended || update is .Replayed { p.go_on(i) }
+        }
+        .Failed { doing, session: s, error, sign_in } => {
+            if sign_in { p.agents[a].sign_in = true }
+            let text = "Could not ${doing.words()}: $error"
+            if s is .Some(id) && p.session(key, id) is .Some(i) {
+                let prompt = doing is .Prompt
+                p.open[i].thread.fail(text, prompt)
+                if doing is .Load { p.open[i].thread.replaying = false }
+                // The next one would fail the same way.
+                if prompt { p.open[i].queue.pause() }
+            } else { p.problems.push("${p.agents[a].profile.name}: $text") }
+        }
+    }
+}
+
+/// Sends what waits, now that nothing runs.
+priv fn Pool.go_on(mut p: Pool, i: u64) {
+    if p.open[i].thread.is_running() || p.open[i].thread.replaying { return }
+    if p.open[i].queue.idle() is .Some(q) { p.send(i, q.text) }
+}
+
+priv fn Pool.add(mut p: Pool, agent: u64, s: str, cwd: str) -> u64 {
+    p.open.push(Conversation { agent, thread: Thread.new(s, cwd) })
+    p.open.len() - 1
+}
+
+/// Opens the session, if it is not yet, and looks at it.
+priv fn Pool.show(mut p: Pool, agent: u64, s: str, cwd: str) -> u64 {
+    let i = if p.session(agent, s) is .Some(x) { x } else { p.add(agent, s, cwd) }
+    p.look(i)
+    i
+}

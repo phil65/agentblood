@@ -1,0 +1,225 @@
+/// What agents say and what they are told, the same for ACP v1 and v2. Nothing past `link.blood` and
+/// `convert*.blood` knows the protocol.
+namespace agents
+
+/// Something from an agent.
+@derive(std.Eq)
+pub enum Event {
+    /// The agent has answered `initialize`.
+    Connected(AgentInfo)
+    /// Nothing more will come. `.None` when it was asked for.
+    Disconnected { reason: Option<str> }
+    /// A session is ready for prompts.
+    Opened { session: str, cwd: str, title: Option<str>, options: Vec<ConfigOption>, commands: Vec<Command> }
+    /// An old session is being loaded; its history follows, then [[Event.Opened]].
+    Loading { session: str, cwd: str, title: Option<str> }
+    /// A page of the sessions the agent keeps. `more` asks for the next one.
+    Listed { sessions: Vec<SessionInfo>, more: Option<str>, first: bool }
+    /// A session that is gone.
+    Closed { session: str, deleted: bool }
+    /// Something about an open session.
+    Update { session: str, update: Update }
+    /// A request the agent refused.
+    Failed { doing: Doing, session: Option<str>, error: str, sign_in: bool }
+}
+
+/// What a request was for.
+@derive(std.Copy, std.Eq, std.Show)
+pub enum Doing { Start, Load, List, Prompt, Close, Delete, SetOption, SignIn, Read }
+
+/// As in "Could not …".
+pub fn Doing.words(d: Doing) -> str {
+    match d {
+        .Start => "start a session"
+        .Load => "load the session"
+        .List => "list the sessions"
+        .Prompt => "send the prompt"
+        .Close => "close the session"
+        .Delete => "delete the session"
+        .SetOption => "change the option"
+        .SignIn => "sign in"
+        .Read => "read what the agent sent"
+    }
+}
+
+@derive(std.Eq)
+pub enum Update {
+    /// More text at the end of a message.
+    Chunk { role: Role, message: str, text: str }
+    /// All of a message.
+    Text { role: Role, message: str, text: std.FieldPatch<str> }
+    /// The agent took the prompt sent last, under this ID.
+    Accepted { message: str }
+    Tool(ToolPatch)
+    /// More content of a tool call.
+    ToolBlock { id: str, block: Block }
+    State(Activity)
+    Plan(Plan)
+    PlanGone { id: str }
+    Options(Vec<ConfigOption>)
+    /// One option changed; only agents that speak v1 say it this way.
+    OptionSet { id: str, value: str }
+    Commands(Vec<Command>)
+    Title(std.FieldPatch<str>)
+    Usage { used: std.FieldPatch<u64>, size: std.FieldPatch<u64>, cost: std.FieldPatch<Cost> }
+    Compaction { id: str, status: std.FieldPatch<str>, summary: std.FieldPatch<str>, error: std.FieldPatch<str> }
+    CompactionChunk { id: str, text: str }
+    Permission(Permission)
+    /// The question is settled without an answer from here.
+    PermissionGone { request: u64 }
+    Notice { text: str }
+    Error { text: str }
+    /// All of a loaded session's history has arrived.
+    Replayed
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum Role { User, Agent, Thought }
+
+@derive(std.Eq)
+pub enum Activity {
+    Running
+    /// Waits for an answer from here.
+    Asking
+    /// `stop` says why the turn ended, unless it simply was done.
+    Idle { stop: Option<str> }
+}
+
+@derive(std.Eq)
+pub struct AgentInfo {
+    pub name: str
+    pub version: str
+    pub protocol: u16
+    pub can: Abilities = Abilities {}
+    /// Ways to sign in, as `(id, name)`.
+    pub sign_in: Vec<(str, str)> = Vec.new()
+}
+
+@derive(std.Copy, std.Eq)
+pub struct Abilities {
+    pub list: bool = false
+    pub load: bool = false
+    pub delete: bool = false
+    pub close: bool = false
+}
+
+@derive(std.Eq)
+pub struct SessionInfo {
+    pub id: str
+    pub cwd: str
+    pub title: Option<str> = .None
+    pub updated: Option<str> = .None
+}
+
+/// What changed in a tool call, or all of a new one.
+@derive(std.Eq)
+pub struct ToolPatch {
+    pub id: str
+    pub name: Option<str> = .None
+    pub title: std.FieldPatch<str> = .Unchanged
+    pub kind: std.FieldPatch<ToolKind> = .Unchanged
+    pub status: std.FieldPatch<ToolStatus> = .Unchanged
+    pub blocks: std.FieldPatch<Vec<Block>> = .Unchanged
+    pub places: std.FieldPatch<Vec<Place>> = .Unchanged
+    pub input: std.FieldPatch<str> = .Unchanged
+    pub output: std.FieldPatch<str> = .Unchanged
+}
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum ToolKind { Read, Edit, Delete, Move, Search, Execute, Think, Fetch, SwitchMode, Other }
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum ToolStatus { Pending, Running, Done, Failed, Cancelled }
+
+pub fn ToolStatus.is_over(s: ToolStatus) -> bool { s is .Done | .Failed | .Cancelled }
+
+/// A part of what a tool call shows.
+@derive(std.Eq)
+pub enum Block {
+    /// Markdown.
+    Text(str)
+    /// A unified diff, without the lines that name the files.
+    Diff { path: str, patch: str, added: u64, removed: u64 }
+    Terminal { id: str }
+    /// The session of a subagent.
+    Session { id: str }
+    /// Something this program cannot show, such as `image/png`.
+    Other { kind: str }
+}
+
+@derive(std.Eq)
+pub struct Place { pub path: str, pub line: Option<u32> = .None }
+
+@derive(std.Eq)
+pub struct Plan { pub id: str, pub steps: Vec<Step> = Vec.new(), pub text: Option<str> = .None }
+
+@derive(std.Eq)
+pub struct Step { pub text: str, pub status: ToolStatus }
+
+@derive(std.Eq)
+pub struct Cost { pub amount: f64, pub currency: str }
+
+@derive(std.Eq)
+pub struct Command { pub name: str, pub about: str, pub hint: Option<str> = .None }
+
+@derive(std.Eq)
+pub struct ConfigOption {
+    pub id: str
+    pub name: str
+    pub about: Option<str> = .None
+    /// What it is for, such as `mode` or `model`.
+    pub category: Option<str> = .None
+    pub value: str
+    /// Empty for a switch, whose value is `true` or `false`.
+    pub choices: Vec<Choice> = Vec.new()
+}
+
+@derive(std.Eq)
+pub struct Choice { pub id: str, pub name: str, pub about: Option<str> = .None, pub group: Option<str> = .None }
+
+/// The name of the current value.
+pub fn ConfigOption.shown(o: ConfigOption) -> str {
+    for c in o.choices { if c.id == o.value { return c.name.clone() } }
+    o.value.clone()
+}
+
+/// The agent asks before it does something.
+@derive(std.Eq)
+pub struct Permission {
+    /// Names the question in [[Request.Answer]].
+    pub request: u64
+    pub title: str
+    pub about: Option<str> = .None
+    pub tool: Option<str> = .None
+    pub options: Vec<PermissionOption>
+}
+
+@derive(std.Eq)
+pub struct PermissionOption { pub id: str, pub name: str, pub kind: PermissionKind }
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum PermissionKind { AllowOnce, AllowAlways, RejectOnce, RejectAlways, Other }
+
+pub fn PermissionKind.allows(k: PermissionKind) -> bool { k is .AllowOnce | .AllowAlways }
+
+/// Something an agent is told.
+@derive(std.Eq)
+pub enum Request {
+    /// Starts a session.
+    New { cwd: str }
+    /// Opens a session the agent keeps, with its history.
+    Load { session: str, cwd: str, title: Option<str> }
+    /// Asks for the sessions the agent keeps, from the start or from [[Event.Listed]]'s `more` on.
+    List { more: Option<str> }
+    Prompt { session: str, text: str }
+    /// Stops the turn that is running.
+    Cancel { session: str }
+    Close { session: str }
+    Delete { session: str }
+    /// `option` is `.None` to answer that nobody chose.
+    Answer { session: str, request: u64, option: Option<str> }
+    SetOption { session: str, id: str, value: str }
+    SignIn { method: str }
+    /// Ends the connection.
+    Disconnect
+}

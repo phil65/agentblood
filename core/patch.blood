@@ -1,0 +1,60 @@
+/// Diffs and JSON as the transcript shows them.
+namespace agents
+
+/// How many unchanged lines a diff shows around a change.
+const CONTEXT: u64 = 3
+
+/// `v` indented, unless it is a string, which is shown as it is.
+pub fn pretty(v: std.json.Value) -> str {
+    if v is .Str(s) { return s.clone() }
+    let raw = std.json.encode(v)
+    std.json.format_pretty(raw) catch { std.json.Bad { .. } => raw }
+}
+
+/// A [[Block.Diff]] from a unified diff, without the lines before its first hunk.
+pub fn patch_block(path: str, patch: str) -> Block {
+    let lines = patch.lines()
+    let from: u64 = 0
+    for i in 0..lines.len() { if lines[i].starts_with("@@") { from = i; break } }
+    let added: u64 = 0
+    let removed: u64 = 0
+    let kept = ""
+    for i in from..lines.len() {
+        let l = lines[i]
+        if l.starts_with("+") { added += 1 } else if l.starts_with("-") { removed += 1 }
+        kept.push(l)
+        kept.push("\n")
+    }
+    .Diff { path: path.clone(), patch: move kept, added, removed }
+}
+
+/// A [[Block.Diff]] between two texts.
+pub fn diff_block(path: str, old: str, new: str) -> Block {
+    let a = old.lines()
+    let b = new.lines()
+    let edits = diff.diff_lines(old, new)
+    let stats = diff.stats(edits)
+    let out = ""
+    for h in diff.group_hunks(edits, CONTEXT) {
+        out.push("@@ -${h.a_start},${h.a_count} +${h.b_start},${h.b_count} @@\n")
+        for e in h.edits {
+            match e.op {
+                .Equal => for i in 0..e.a_len { put_line(mut out, " ", line_at(a, e.a_start + i)) }
+                .Delete => for i in 0..e.a_len { put_line(mut out, "-", line_at(a, e.a_start + i)) }
+                .Insert => for i in 0..e.b_len { put_line(mut out, "+", line_at(b, e.b_start + i)) }
+            }
+        }
+    }
+    .Diff { path: path.clone(), patch: move out, added: stats.added, removed: stats.deleted }
+}
+
+/// The line at `i`, or nothing past the end: a text's last empty line counts in a diff only.
+fn line_at(lines: Vec<str>, i: u64) -> str {
+    if i < lines.len() { lines[i].clone() } else { "" }
+}
+
+fn put_line(mut out: str, sign: str, line: str) {
+    out.push(sign)
+    out.push(line)
+    out.push("\n")
+}

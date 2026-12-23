@@ -1,0 +1,112 @@
+namespace agents.pool_tests
+
+fn ready(list: bool) -> agents.Pool {
+    let p = agents.Pool.new(agents.Profiles { agents: [agents.Profile { id: "a", name: "A", command: "a" }] })
+    let _ = p.connect("a", "/w")
+    let _ = p.take_orders()
+    p.hear(agents.Heard { agent: 1, events: [.Connected(agents.AgentInfo { name: "A", version: "1", protocol: 2, can: agents.Abilities { list, close: true } })] })
+    p
+}
+
+fn say(mut p: agents.Pool, u: agents.Update) { p.hear(agents.Heard { agent: 1, events: [.Update { session: "s", update: u.clone() }] }) }
+
+fn working() -> agents.Pool {
+    let p = ready(false)
+    p.hear(agents.Heard { agent: 1, events: [.Opened { session: "s", cwd: "/w", title: .None, options: Vec.new(), commands: Vec.new() }] })
+    let _ = p.take_orders()
+    p
+}
+
+fn prompts(orders: Vec<agents.Order>) -> str {
+    let out: Vec<str> = Vec.new()
+    for o in orders {
+        if o is .Tell { request: .Prompt { text, .. }, .. } { out.push(text.clone()) }
+        if o is .Tell { request: .Cancel { .. }, .. } { out.push("<cancel>") }
+    }
+    std.text.join(out, " ")
+}
+
+test "an agent that is ready gets a session" {
+    let p = ready(true)
+    let orders = p.take_orders()
+    assert orders.len() == 2 && orders[0] is .Tell { request: .List { .. }, .. }
+    assert orders[1] is .Tell { request: .New { cwd }, .. } && cwd == "/w"
+    assert p.current.is_none() && p.take_orders().len() == 0
+}
+
+test "a prompt while a turn runs waits for its end" {
+    let p = working()
+    assert p.current == .Some(0)
+    p.prompt(0, "one")
+    p.prompt(0, "two")
+    p.prompt(0, "  ")
+    assert prompts(p.take_orders()) == "one"
+    say(mut p, .Accepted { message: "u" })
+    say(mut p, .State(.Idle { stop: .None }))
+    assert prompts(p.take_orders()) == "two" && p.open[0].thread.entries.len() == 2
+}
+
+test "stopping keeps what waits, steering sends it" {
+    let p = working()
+    p.prompt(0, "one")
+    say(mut p, .State(.Running))
+    p.prompt(0, "two")
+    p.cancel(0)
+    assert prompts(p.take_orders()) == "one <cancel>"
+    say(mut p, .State(.Idle { stop: .Some("cancelled") }))
+    assert prompts(p.take_orders()) == "" && p.open[0].queue.waiting.len() == 1
+    p.prompt(0, "three")
+    say(mut p, .State(.Running))
+    p.steer(0)
+    assert prompts(p.take_orders()) == "three <cancel>"
+    say(mut p, .State(.Idle { stop: .Some("cancelled") }))
+    assert prompts(p.take_orders()) == "two"
+}
+
+test "a prompt that fails ends the turn and keeps the rest" {
+    let p = working()
+    p.prompt(0, "one")
+    p.prompt(0, "two")
+    let _ = p.take_orders()
+    p.hear(agents.Heard { agent: 1, events: [.Failed { doing: .Prompt, session: .Some("s"), error: "no", sign_in: false }] })
+    assert !p.open[0].thread.is_running() && p.open[0].queue.paused && prompts(p.take_orders()) == ""
+    assert p.open[0].thread.entries[1].text == "Could not send the prompt: no"
+}
+
+test "a lost connection leaves the session to be read" {
+    let p = working()
+    p.prompt(0, "one")
+    p.hear(agents.Heard { agent: 1, events: [.Disconnected { reason: .Some("the agent stopped") }] })
+    assert p.open.len() == 1 && !p.open[0].thread.is_running() && p.problems.len() == 1
+    assert p.agents[0].state is .Gone { .. }
+}
+
+test "closing keeps the right session in view" {
+    let p = working()
+    for s in ["t", "u"] { p.hear(agents.Heard { agent: 1, events: [.Opened { session: s.clone(), cwd: "/w", title: .None, options: Vec.new(), commands: Vec.new() }] }) }
+    p.look(1)
+    p.close(0)
+    assert p.current == .Some(0) && p.open[0].thread.session == "t"
+    p.close(1)
+    p.close(0)
+    assert p.current.is_none() && p.open.len() == 0
+    p.close(0)
+    p.look(3)
+    // The agent's own word for it changes nothing any more.
+    p.hear(agents.Heard { agent: 1, events: [.Closed { session: "s", deleted: false }] })
+}
+
+test "other sessions are marked when something happens in them" {
+    let p = working()
+    p.hear(agents.Heard { agent: 1, events: [.Opened { session: "t", cwd: "/w", title: .None, options: Vec.new(), commands: Vec.new() }] })
+    say(mut p, .Notice { text: "x" })
+    assert p.open[0].unread && !p.open[1].unread
+    p.look(0)
+    assert !p.open[0].unread
+}
+
+test "events of an unknown agent are nobody's" {
+    let p = working()
+    p.hear(agents.Heard { agent: 9, events: [.Update { session: "s", update: .Notice { text: "x" } }] })
+    assert p.open[0].thread.entries.len() == 0
+}

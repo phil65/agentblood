@@ -1,0 +1,53 @@
+/// The agents a person has set up, in `~/.config/agentblood/agents.json`.
+namespace agents
+
+@derive(std.Eq, std.Json)
+pub struct Profile {
+    pub id: str
+    pub name: str
+    /// The program to start. Empty for an agent that is reached by `url`.
+    pub command: str = ""
+    pub args: Vec<str> = Vec.new()
+    pub env: Map<str, str> = Map.new()
+    /// `http`, `https`, `ws` or `wss`.
+    pub url: str = ""
+    /// Sent with every request to `url`.
+    pub headers: Map<str, str> = Map.new()
+}
+
+@derive(std.Eq, std.Json)
+pub struct Profiles { pub agents: Vec<Profile> = Vec.new() }
+
+/// Why the profiles could not be read.
+pub enum ProfileError { Broken { path: str, why: str } }
+
+/// What there is before a person has set up anything.
+pub fn Profiles.usual() -> Profiles {
+    Profiles { agents: [
+        Profile { id: "claude", name: "Claude Code", command: "claude-agent-acp" }
+        Profile { id: "codex", name: "Codex", command: "codex-acp" }
+        Profile { id: "opencode", name: "opencode", command: "opencode", args: ["acp"] }
+    ] }
+}
+
+/// The folder for this program's settings.
+pub fn config_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(x) && x.len() > 0 { return "$x/agentblood" }
+    "${std.sys.Env.var("HOME") ?? "/"}/.config/agentblood"
+}
+
+/// Those in the file at `path`, or [[Profiles.usual]] when there is none.
+pub fn Profiles.load(path: str) -> Profiles needs { std.sys.Fs } fails { ProfileError } {
+    let text: str = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return Profiles.usual() }
+            fail ProfileError.Broken { path: path.clone(), why: "$kind" }
+        }
+        std.Malformed => fail ProfileError.Broken { path: path.clone(), why: "it is not UTF-8" }
+    }
+    Profiles.read(text) catch { std.json.Bad { .. } => fail ProfileError.Broken { path: path.clone(), why: "it is not in the expected form" } }
+}
+
+pub fn Profiles.read(text: str) -> Profiles fails { std.json.Bad } { std.json.decode<Profiles>(text)? }
+
+pub fn Profiles.find(p: Profiles, id: str) -> Option<Profile> { p.agents.find(|a| a.id == id) }

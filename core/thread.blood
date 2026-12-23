@@ -1,0 +1,291 @@
+/// One conversation as it is shown: its entries in order, and what else is known of the session.
+///
+/// Entries are only added at the end or changed where they are. Each has a revision, so that a view
+/// redoes only what changed.
+namespace agents
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum EntryKind { User, Agent, Thought, Tool, Compaction, Notice, Error }
+
+@derive(std.Eq)
+pub struct Entry {
+    pub kind: EntryKind
+    /// The message's, tool call's or compaction's own ID; empty while a prompt has none.
+    pub id: str = ""
+    /// Markdown; a tool call's content is in [[Thread.tools]].
+    pub text: str = ""
+    /// A tool call's place in [[Thread.tools]].
+    pub tool: u64 = 0
+    /// How a compaction stands, such as `in_progress`.
+    pub status: str = ""
+    /// Written here, so the agent's copy of it says nothing new.
+    pub own: bool = false
+    pub rev: u64 = 0
+}
+
+@derive(std.Eq)
+pub struct Tool {
+    pub id: str
+    pub name: Option<str> = .None
+    pub title: str = ""
+    pub kind: ToolKind = .Other
+    pub status: ToolStatus = .Pending
+    pub blocks: Vec<Block> = Vec.new()
+    pub places: Vec<Place> = Vec.new()
+    pub input: Option<str> = .None
+    pub output: Option<str> = .None
+}
+
+pub struct Thread {
+    pub session: str
+    pub cwd: str = ""
+    pub title: Option<str> = .None
+    pub entries: Vec<Entry> = Vec.new()
+    pub tools: Vec<Tool> = Vec.new()
+    /// Goes up with every change to an entry.
+    pub rev: u64 = 0
+    /// The [[Thread.rev]] of the last change to an entry other than the last one.
+    pub settled: u64 = 0
+    pub activity: Activity = .Idle { stop: .None }
+    /// A prompt is on its way; being idle does not count until the agent has it.
+    priv sending: bool = false
+    /// Its history is still arriving.
+    pub replaying: bool = false
+    pub questions: Vec<Permission> = Vec.new()
+    pub options: Vec<ConfigOption> = Vec.new()
+    pub commands: Vec<Command> = Vec.new()
+    pub plans: Vec<Plan> = Vec.new()
+    pub used: Option<u64> = .None
+    pub size: Option<u64> = .None
+    pub cost: Option<Cost> = .None
+    /// Where a message, tool call or compaction is in [[Thread.entries]].
+    priv messages: Map<str, u64> = Map.new()
+    priv calls: Map<str, u64> = Map.new()
+    priv compactions: Map<str, u64> = Map.new()
+}
+
+pub fn Thread.new(session: str, cwd: str) -> Thread { Thread { session: session.clone(), cwd: cwd.clone() } }
+
+pub fn Thread.is_running(t: Thread) -> bool { !(t.activity is .Idle { .. }) }
+
+/// How full the agent's context is, from 0 to 100.
+pub fn Thread.context_percent(t: Thread) -> Option<u64> {
+    let .Some(size) = t.size else { return .None }
+    let .Some(used) = t.used else { return .None }
+    if size == 0 { return .None }
+    if used >= size { return .Some(100) }
+    // Agents choose these numbers, so the product must not overflow.
+    .Some(if size < 1_000_000_000_000 { used * 100 / size } else { used / (size / 100) })
+}
+
+/// The name to show.
+pub fn Thread.shown(t: Thread) -> str {
+    if t.title is .Some(x) && x.len() > 0 { return x.clone() }
+    for e in t.entries { if e.kind is .User && e.text.len() > 0 { return first_line(e.text, 60) } }
+    "New session"
+}
+
+/// The first line of `text`, cut after `most` characters.
+pub fn first_line(text: str, most: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in text.trim_view().chars() {
+        if c == '\n' { break }
+        if n == most {
+            out.push("…")
+            break
+        }
+        out.push_char(c)
+        n += 1
+    }
+    out
+}
+
+priv fn Thread.touch(mut t: Thread, i: u64) {
+    t.rev += 1
+    t.entries[i].rev = t.rev
+    if i + 1 < t.entries.len() { t.settled = t.rev }
+}
+
+priv fn Thread.add(mut t: Thread, move e: Entry) -> u64 {
+    t.rev += 1
+    e.rev = t.rev
+    t.entries.push(e)
+    t.entries.len() - 1
+}
+
+/// Shows a prompt before the agent has it.
+pub fn Thread.prompt(mut t: Thread, text: str) {
+    let _ = t.add(Entry { kind: .User, text: text.clone(), own: true })
+    t.activity = .Running
+    t.sending = true
+}
+
+/// Shows what went wrong. Whatever ran is over when `ends`.
+pub fn Thread.fail(mut t: Thread, why: str, ends: bool) {
+    let _ = t.add(Entry { kind: .Error, text: why.clone() })
+    if ends { t.stop() }
+}
+
+/// The turn is over, whether or not the agent said how its tool calls ended.
+pub fn Thread.stop(mut t: Thread) {
+    t.activity = .Idle { stop: .None }
+    t.sending = false
+    t.questions.clear()
+    for i in 0..t.entries.len() {
+        if !(t.entries[i].kind is .Tool) { continue }
+        let k = t.entries[i].tool
+        if !t.tools[k].status.is_over() {
+            t.tools[k].status = .Cancelled
+            t.touch(i)
+        }
+    }
+}
+
+priv fn role_kind(r: Role) -> EntryKind {
+    match r { .User => .User, .Agent => .Agent, .Thought => .Thought }
+}
+
+/// Where the message is. A user's message with an unknown ID is the oldest prompt from here that has
+/// none yet, if there is one.
+priv fn Thread.message(mut t: Thread, role: Role, id: str) -> u64 {
+    // Thoughts and answers may share an ID.
+    let key = "${role_mark(role)}$id"
+    if t.messages.get_cloned_str(key) is .Some(i) { return i }
+    if role is .User && t.bind(id) is .Some(i) { return i }
+    let i = t.add(Entry { kind: role_kind(role), id: id.clone() })
+    t.messages.insert(key, i)
+    i
+}
+
+priv fn role_mark(r: Role) -> str {
+    match r { .User => "u", .Agent => "a", .Thought => "t" }
+}
+
+/// Gives the oldest prompt without an ID this one.
+priv fn Thread.bind(mut t: Thread, id: str) -> Option<u64> {
+    let .Some(i) = t.entries.find_index(|e| e.own && e.id.len() == 0) else { return .None }
+    t.entries[i].id = id.clone()
+    t.messages.insert("u$id", i)
+    .Some(i)
+}
+
+priv fn Thread.call(mut t: Thread, id: str) -> u64 {
+    if t.calls.get_cloned_str(id) is .Some(i) { return i }
+    t.tools.push(Tool { id: id.clone() })
+    let i = t.add(Entry { kind: .Tool, id: id.clone(), tool: t.tools.len() - 1 })
+    t.calls.insert(id.clone(), i)
+    i
+}
+
+/// The tool call, if it is known.
+pub fn Thread.tool(t: Thread, id: str) -> Option<Tool> {
+    let .Some(i) = t.calls.get_cloned_str(id) else { return .None }
+    .Some(t.tools[t.entries[i].tool].clone())
+}
+
+priv fn Thread.compaction(mut t: Thread, id: str) -> u64 {
+    if t.compactions.get_cloned_str(id) is .Some(i) { return i }
+    let i = t.add(Entry { kind: .Compaction, id: id.clone(), status: "in_progress" })
+    t.compactions.insert(id.clone(), i)
+    i
+}
+
+/// Takes in what the agent said about this session. `true` when its turn just ended.
+pub fn Thread.apply(mut t: Thread, u: Update) -> bool {
+    match u {
+        .Chunk { role, message, text } => {
+            let i = t.message(role, message)
+            if t.entries[i].own { return false }
+            t.entries[i].text.push(text)
+            t.touch(i)
+        }
+        .Text { role, message, text } => {
+            if text is .Unchanged { return false }
+            let i = t.message(role, message)
+            t.entries[i].text = match text { .Set(x) => x.clone(), .Clear | .Unchanged => "" }
+            t.touch(i)
+        }
+        .Accepted { message } => {
+            t.sending = false
+            // The message itself may have come first.
+            if t.messages.get_cloned_str("u$message").is_none() { let _ = t.bind(message) }
+        }
+        .Tool(p) => t.patch(p)
+        .ToolBlock { id, block } => {
+            let i = t.call(id)
+            t.tools[t.entries[i].tool].blocks.push(block.clone())
+            t.touch(i)
+        }
+        .State(a) => return t.become(a)
+        .Plan(p) => if t.plans.find_index(|x| x.id == p.id) is .Some(i) { t.plans[i] = p.clone() } else { t.plans.push(p.clone()) }
+        .PlanGone { id } => t.plans.retain(|x| x.id != id)
+        .Options(o) => {
+            // v1 leaves the mode out here, since it is no option there.
+            let mode = t.options.find(|x| x.id == agents.v1.MODE)
+            t.options = o.clone()
+            if mode is .Some(m) && !t.options.any(|x| x.category == .Some("mode")) { t.options.push(m.clone()) }
+        }
+        .OptionSet { id, value } => if t.options.find_index(|x| x.id == id) is .Some(i) { t.options[i].value = value.clone() }
+        .Commands(c) => t.commands = c.clone()
+        .Title(x) => x.clone().apply(mut t.title)
+        .Usage { used, size, cost } => {
+            used.clone().apply(mut t.used)
+            size.clone().apply(mut t.size)
+            cost.clone().apply(mut t.cost)
+        }
+        .Compaction { id, status, summary, error } => {
+            let i = t.compaction(id)
+            if status is .Set(s) { t.entries[i].status = s.clone() }
+            if summary is .Set(s) { t.entries[i].text = s.clone() }
+            if error is .Set(s) { t.entries[i].text = s.clone() }
+            t.touch(i)
+        }
+        .CompactionChunk { id, text } => {
+            let i = t.compaction(id)
+            t.entries[i].text.push(text)
+            t.touch(i)
+        }
+        .Permission(p) => {
+            t.questions.push(p.clone())
+            t.activity = .Asking
+        }
+        .PermissionGone { request } => {
+            t.questions.retain(|q| q.request != request)
+            if t.questions.len() == 0 && t.activity is .Asking { t.activity = .Running }
+        }
+        .Notice { text } => { let _ = t.add(Entry { kind: .Notice, text: text.clone() }) }
+        .Error { text } => { let _ = t.add(Entry { kind: .Error, text: text.clone() }) }
+        .Replayed => t.replaying = false
+    }
+    false
+}
+
+priv fn Thread.become(mut t: Thread, a: Activity) -> bool {
+    let .Idle { stop } = a else {
+        t.activity = a.clone()
+        t.sending = false
+        return false
+    }
+    if t.sending { return false }
+    let ran = t.is_running()
+    t.stop()
+    t.activity = a.clone()
+    // `cancelled` is what the user asked for.
+    if ran && stop is .Some(why) && why != "cancelled" { let _ = t.add(Entry { kind: .Notice, text: "Stopped: $why" }) }
+    ran
+}
+
+priv fn Thread.patch(mut t: Thread, p: ToolPatch) {
+    let i = t.call(p.id)
+    let k = t.entries[i].tool
+    if p.name is .Some(n) { t.tools[k].name = .Some(n.clone()) }
+    match p.title { .Set(x) => t.tools[k].title = x.clone(), .Clear => t.tools[k].title = "", .Unchanged => {} }
+    match p.kind { .Set(x) => t.tools[k].kind = x, .Clear => t.tools[k].kind = .Other, .Unchanged => {} }
+    match p.status { .Set(x) => t.tools[k].status = x, .Clear => t.tools[k].status = .Pending, .Unchanged => {} }
+    match p.blocks { .Set(x) => t.tools[k].blocks = x.clone(), .Clear => t.tools[k].blocks = Vec.new(), .Unchanged => {} }
+    match p.places { .Set(x) => t.tools[k].places = x.clone(), .Clear => t.tools[k].places = Vec.new(), .Unchanged => {} }
+    p.input.clone().apply(mut t.tools[k].input)
+    p.output.clone().apply(mut t.tools[k].output)
+    t.touch(i)
+}

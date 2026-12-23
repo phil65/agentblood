@@ -1,0 +1,402 @@
+/// One connection: what the agent is told goes out as ACP, what it says comes back as [[Event]]s.
+///
+/// [[Link]] is only the state; the [[acp.Client]] is passed to each call, so that the same code serves
+/// a child process, a socket and a test.
+namespace agents
+
+/// A request that has no answer yet.
+priv enum Ask {
+    New { cwd: str }
+    Load { session: str, cwd: str, title: Option<str> }
+    List { first: bool }
+    Prompt { session: str }
+    Close { session: str }
+    Delete { session: str }
+    Option { session: str }
+    Mode { session: str, value: str }
+    SignIn
+}
+
+priv struct Waiting { id: jsonrpc.Id, ask: Ask }
+
+/// A question of the agent.
+priv struct Question { request: u64, id: jsonrpc.Id, session: str }
+
+pub struct Link {
+    pub info: AgentInfo
+    priv waiting: Vec<Waiting> = Vec.new()
+    priv questions: Vec<Question> = Vec.new()
+    priv asked: u64 = 0
+    priv old: Vec<Old> = Vec.new()
+}
+
+/// What v1 leaves to the client to keep, for one session.
+priv struct Old {
+    session: str
+    naming: agents.v1.Naming = agents.v1.Naming.new()
+    /// A turn started from here is running.
+    turn: bool = false
+}
+
+/// Where the session is in `old`.
+priv fn Link.old_of(mut l: Link, s: str) -> u64 {
+    if l.old.find_index(|o| o.session == s) is .Some(i) { return i }
+    l.old.push(Old { session: s.clone() })
+    l.old.len() - 1
+}
+
+/// Asks for v2 and takes v1 as well. [[Link.open]] needs the answer to it.
+pub fn greet(mut c: acp.Client, name: str, version: str) -> jsonrpc.Id fails { std.sys.IoError } {
+    c.send("initialize", acp.InitializeRequest {
+        protocol_version: acp.ProtocolVersion { value: acp.VERSION }
+        info: acp.Implementation { name: name.clone(), version: version.clone() }
+    })?
+}
+
+/// The connection after the agent's answer to [[greet]].
+pub fn Link.open(c: acp.Client, answer: jsonrpc.Response) -> Link fails { acp.CallError } {
+    match answer.outcome {
+        .Error { error: e } => fail acp.CallError.Refused(e.clone())
+        .Result { raw } => {
+            let info: AgentInfo = try {
+                if c.version == 1 { old_info_of(std.json.decode<acp.v1.InitializeResponse>(raw)?) } else {
+                    let r: acp.InitializeResponse = std.json.decode(raw)?
+                    if r.protocol_version.value != 2 { fail acp.CallError.Malformed("it speaks version ${r.protocol_version.value} of the protocol") }
+                    info_of(r)
+                }
+            } catch {
+                std.json.Bad { .. } => fail acp.CallError.Malformed(raw.clone())
+                _ => ?
+            }
+            Link { info }
+        }
+    }
+}
+
+priv fn info_of(r: acp.InitializeResponse) -> AgentInfo {
+    let can = Abilities {}
+    if r.capabilities.session is .Some(s) {
+        // v2 agents must be able to list, resume and close.
+        can = Abilities { list: true, load: true, close: true, delete: s.delete.is_some() }
+    }
+    let sign_in: Vec<(str, str)> = Vec.new()
+    for m in r.auth_methods { if m is .Agent(a) { sign_in.push((a.method_id.value.clone(), a.name.clone())) } }
+    AgentInfo { name: r.info.title.clone() ?? r.info.name.clone(), version: r.info.version.clone(), protocol: 2, can, sign_in: move sign_in }
+}
+
+priv fn old_info_of(r: acp.v1.InitializeResponse) -> AgentInfo {
+    let can = Abilities {}
+    if r.agent_capabilities is .Some(a) {
+        let s = a.session_capabilities
+        can = Abilities {
+            load: a.load_session == .Some(true)
+            list: s.list.is_some(), delete: s.delete.is_some(), close: s.close.is_some()
+        }
+    }
+    let sign_in: Vec<(str, str)> = Vec.new()
+    for m in r.auth_methods { if m is .Agent(a) { sign_in.push((a.id.value.clone(), a.name.clone())) } }
+    let name = "agent"
+    let version = ""
+    if r.agent_info is .Some(i) {
+        name = i.title.clone() ?? i.name.clone()
+        version = i.version.clone()
+    }
+    AgentInfo { name: move name, version: move version, protocol: 1, can, sign_in: move sign_in }
+}
+
+priv fn Link.wait(mut l: Link, move id: jsonrpc.Id, move ask: Ask) { l.waiting.push(Waiting { id, ask }) }
+
+priv fn session(id: str) -> acp.SessionId { acp.SessionId.new(id) }
+
+priv fn old_session(id: str) -> acp.v1.SessionId { acp.v1.SessionId.new(id) }
+
+/// Sends `r`. What can be said at once is added to `out`. [[Request.Disconnect]] is for whoever
+/// owns the client.
+pub fn Link.tell(mut l: Link, mut c: acp.Client, r: Request, mut out: Vec<Event>) fails { std.sys.IoError } {
+    let old = l.info.protocol == 1
+    match r {
+        .New { cwd } => {
+            let id: jsonrpc.Id = if old {
+                c.send("session/new", acp.v1.NewSessionRequest { cwd: cwd.clone(), mcp_servers: Vec.new() })?
+            } else {
+                c.send("session/new", acp.NewSessionRequest { cwd: acp.AbsolutePath.new(cwd) })?
+            }
+            l.wait(move id, .New { cwd: cwd.clone() })
+        }
+        .Load { session: s, cwd, title } => {
+            out.push(.Loading { session: s.clone(), cwd: cwd.clone(), title: title.clone() })
+            let id: jsonrpc.Id = if old {
+                c.send("session/load", acp.v1.LoadSessionRequest { session_id: old_session(s), cwd: cwd.clone(), mcp_servers: Vec.new() })?
+            } else {
+                c.send("session/resume", acp.ResumeSessionRequest {
+                    session_id: session(s), cwd: acp.AbsolutePath.new(cwd), replay_from: .Some(.Start(acp.ReplayFromStart {}))
+                })?
+            }
+            l.wait(move id, .Load { session: s.clone(), cwd: cwd.clone(), title: title.clone() })
+        }
+        .List { more } => {
+            let id: jsonrpc.Id = if old {
+                c.send("session/list", acp.v1.ListSessionsRequest { cursor: more.clone() })?
+            } else {
+                let cursor: Option<acp.SessionListCursor> = if more is .Some(m) { .Some(acp.SessionListCursor { value: m.clone() }) } else { .None }
+                c.send("session/list", acp.ListSessionsRequest { cursor: move cursor })?
+            }
+            l.wait(move id, .List { first: more.is_none() })
+        }
+        .Prompt { session: s, text } => {
+            if old {
+                let id = c.send("session/prompt", acp.v1.PromptRequest {
+                    session_id: old_session(s), prompt: [.Text(acp.v1.TextContent { text: text.clone() })]
+                })?
+                let i = l.old_of(s)
+                l.old[i].naming.cut()
+                l.old[i].turn = true
+                out.push(.Update { session: s.clone(), update: .State(.Running) })
+                l.wait(move id, .Prompt { session: s.clone() })
+            } else {
+                let id = c.send("session/prompt", acp.PromptRequest {
+                    session_id: session(s), prompt: [.Text(acp.TextContent { text: text.clone() })]
+                })?
+                l.wait(move id, .Prompt { session: s.clone() })
+            }
+        }
+        .Cancel { session: s } => {
+            if old { c.notify("session/cancel", acp.v1.CancelNotification { session_id: old_session(s) })? } else {
+                c.notify("session/cancel", acp.CancelSessionNotification { session_id: session(s) })?
+            }
+            // Open questions of a cancelled turn have to be answered.
+            for q in l.take_questions(s) {
+                l.choose(mut c, q.id, .None)?
+                out.push(.Update { session: s.clone(), update: .PermissionGone { request: q.request } })
+            }
+        }
+        .Close { session: s } => {
+            let id: jsonrpc.Id = if old { c.send("session/close", acp.v1.CloseSessionRequest { session_id: old_session(s) })? } else {
+                c.send("session/close", acp.CloseSessionRequest { session_id: session(s) })?
+            }
+            l.wait(move id, .Close { session: s.clone() })
+        }
+        .Delete { session: s } => {
+            let id: jsonrpc.Id = if old { c.send("session/delete", acp.v1.DeleteSessionRequest { session_id: old_session(s) })? } else {
+                c.send("session/delete", acp.DeleteSessionRequest { session_id: session(s) })?
+            }
+            l.wait(move id, .Delete { session: s.clone() })
+        }
+        .Answer { session: s, request, option } => {
+            let at = l.questions.find_index(|q| q.request == request)
+            if at is .Some(i) {
+                let q = l.questions.remove(i) ?? return
+                l.choose(mut c, q.id, option)?
+                out.push(.Update { session: s.clone(), update: .PermissionGone { request } })
+            }
+        }
+        .SetOption { session: s, id: option, value } => l.set_option(mut c, s, option, value)?
+        .SignIn { method } => {
+            let id: jsonrpc.Id = if old { c.send("authenticate", acp.v1.AuthenticateRequest { method_id: acp.v1.AuthMethodId { value: method.clone() } })? } else {
+                c.send("auth/login", acp.LoginAuthRequest { method_id: acp.AuthMethodId { value: method.clone() } })?
+            }
+            l.wait(move id, .SignIn)
+        }
+        .Disconnect => {}
+    }
+}
+
+/// `true` and `false` are sent as a switch; no choice of a list is called that in practice.
+priv fn Link.set_option(mut l: Link, mut c: acp.Client, s: str, option: str, value: str) fails { std.sys.IoError } {
+    let switch = value == "true" || value == "false"
+    if l.info.protocol != 1 {
+        let id = c.send("session/set_config_option", acp.SetSessionConfigOptionRequest {
+            session_id: session(s), config_id: acp.SessionConfigId { value: option.clone() }
+            kind: if switch { .Boolean(value == "true") } else { .Id(acp.SessionConfigValueId { value: value.clone() }) }
+        })?
+        l.wait(move id, .Option { session: s.clone() })
+        return
+    }
+    if option == agents.v1.MODE {
+        let id = c.send("session/set_mode", acp.v1.SetSessionModeRequest {
+            session_id: old_session(s), mode_id: acp.v1.SessionModeId { value: value.clone() }
+        })?
+        l.wait(move id, .Mode { session: s.clone(), value: value.clone() })
+        return
+    }
+    let id = c.send("session/set_config_option", acp.v1.SetSessionConfigOptionRequest {
+        session_id: old_session(s), config_id: acp.v1.SessionConfigId { value: option.clone() }
+        kind: if switch { .Boolean(value == "true") } else { .ValueId(acp.v1.SessionConfigValueId { value: value.clone() }) }
+    })?
+    l.wait(move id, .Option { session: s.clone() })
+}
+
+/// Answers a question; `.None` for nobody having chosen.
+priv fn Link.choose(l: Link, mut c: acp.Client, id: jsonrpc.Id, option: Option<str>) fails { std.sys.IoError } {
+    if l.info.protocol == 1 {
+        c.reply(id, acp.v1.RequestPermissionResponse { outcome: match option {
+            .Some(o) => .Selected(acp.v1.SelectedPermissionOutcome { option_id: acp.v1.PermissionOptionId { value: o.clone() } })
+            .None => .Cancelled
+        } })?
+    } else {
+        c.reply(id, acp.RequestPermissionResponse { outcome: match option {
+            .Some(o) => .Selected(acp.SelectedPermissionOutcome { option_id: acp.PermissionOptionId { value: o.clone() } })
+            .None => .Cancelled(acp.CancelledPermissionOutcome {})
+        } })?
+    }
+}
+
+/// The open questions of `s`, which are no longer open then.
+priv fn Link.take_questions(mut l: Link, s: str) -> Vec<Question> {
+    let kept: Vec<Question> = Vec.new()
+    let taken: Vec<Question> = Vec.new()
+    let all = std.mem.take(mut l.questions)
+    for q in move all { if q.session == s { taken.push(q) } else { kept.push(q) } }
+    l.questions = move kept
+    taken
+}
+
+/// What `e` means here, added to `out`.
+pub fn Link.hear(mut l: Link, mut c: acp.Client, e: acp.ClientEvent, mut out: Vec<Event>) fails { std.sys.IoError } {
+    match e {
+        .Note(.Update(n)) => if agents.v2.update_of(n.update) is .Some(u) { out.push(.Update { session: n.session_id.value.clone(), update: u }) }
+        .V1Note(.Update(n)) => l.old_update(n, mut out)
+        .Call { id, call: .RequestPermission(r) } => {
+            l.asked += 1
+            let s = r.session_id.value.clone()
+            let (p, tool) = agents.v2.permission_of(l.asked, r)
+            if move tool is .Some(t) { out.push(.Update { session: s.clone(), update: .Tool(t) }) }
+            out.push(.Update { session: s.clone(), update: .Permission(p) })
+            l.questions.push(Question { request: l.asked, id: id.clone(), session: s })
+        }
+        .V1Call { id, call: .RequestPermission(r) } => {
+            l.asked += 1
+            let s = r.session_id.value.clone()
+            let (p, tool) = agents.v1.permission_of(l.asked, r)
+            out.push(.Update { session: s.clone(), update: .Tool(tool) })
+            out.push(.Update { session: s.clone(), update: .Permission(p) })
+            l.questions.push(Question { request: l.asked, id: id.clone(), session: s })
+        }
+        // Nothing else was offered in `initialize`.
+        .Call { id, .. } | .V1Call { id, .. } => c.reject(id, jsonrpc.RpcError.method_not_found())?
+        .Reply(r) => l.answered(r, mut out)
+        .Invalid { method, problem } => out.push(.Failed { doing: .Read, session: .None, error: "$method: $problem", sign_in: false })
+        .Note(_) | .V1Note(_) => {}
+    }
+}
+
+priv fn Link.old_update(mut l: Link, n: acp.v1.SessionNotification, mut out: Vec<Event>) {
+    let s = n.session_id.value.clone()
+    let i = l.old_of(s)
+    // Some agents repeat the prompt they were given; it is known here.
+    if n.update is .UserMessageChunk(_) && l.old[i].turn { return }
+    if agents.v1.update_of(mut l.old[i].naming, n.update) is .Some(u) { out.push(.Update { session: s, update: u }) }
+}
+
+priv fn Ask.doing(a: Ask) -> Doing {
+    match a {
+        .New { .. } => .Start
+        .Load { .. } => .Load
+        .List { .. } => .List
+        .Prompt { .. } => .Prompt
+        .Close { .. } => .Close
+        .Delete { .. } => .Delete
+        .Option { .. } | .Mode { .. } => .SetOption
+        .SignIn => .SignIn
+    }
+}
+
+priv fn Ask.session(a: Ask) -> Option<str> {
+    match a {
+        .Load { session: s, .. } | .Prompt { session: s } | .Close { session: s } | .Delete { session: s }
+            | .Option { session: s } | .Mode { session: s, .. } => .Some(s.clone())
+        .New { .. } | .List { .. } | .SignIn => .None
+    }
+}
+
+priv fn Link.answered(mut l: Link, r: jsonrpc.Response, mut out: Vec<Event>) {
+    let .Some(i) = l.waiting.find_index(|w| w.id == r.id) else { return }
+    let w = l.waiting.remove(i) ?? return
+    if w.ask is .Prompt { session: s } && l.info.protocol == 1 {
+        let at = l.old_of(s)
+        l.old[at].turn = false
+    }
+    match r.outcome {
+        .Error { error: e } => {
+            let why: str = if e.data is .Some(d) { "${e.message} ($d)" } else { e.message.clone() }
+            out.push(.Failed { doing: w.ask.doing(), session: w.ask.session(), error: move why, sign_in: e.code == acp.ErrorCode.AUTHENTICATION_REQUIRED })
+        }
+        .Result { raw } => {
+            let done: Result<(), std.json.Bad> = try { l.result(w.ask, raw, mut out)? }
+            if done is .Err(_) {
+                out.push(.Failed { doing: w.ask.doing(), session: w.ask.session(), error: "the answer does not match the schema", sign_in: false })
+            }
+        }
+    }
+}
+
+priv fn Link.result(mut l: Link, ask: Ask, raw: str, mut out: Vec<Event>) fails { std.json.Bad } {
+    let old = l.info.protocol == 1
+    match ask {
+        .New { cwd } => if old {
+            let r: acp.v1.NewSessionResponse = std.json.decode(raw)?
+            out.push(.Opened {
+                session: r.session_id.value.clone(), cwd: cwd.clone(), title: .None
+                options: agents.v1.session_options(r.config_options, r.modes), commands: Vec.new()
+            })
+        } else {
+            let r: acp.NewSessionResponse = std.json.decode(raw)?
+            out.push(.Opened {
+                session: r.session_id.value.clone(), cwd: cwd.clone(), title: .None
+                options: agents.v2.options_of(r.config_options), commands: agents.v2.commands_of(r.available_commands)
+            })
+        }
+        .Load { session: s, cwd, title } => if old {
+            let r: acp.v1.LoadSessionResponse = std.json.decode(raw)?
+            out.push(.Opened {
+                session: s.clone(), cwd: cwd.clone(), title: title.clone()
+                options: agents.v1.session_options(r.config_options, r.modes), commands: Vec.new()
+            })
+            // v1 answers after the history.
+            out.push(.Update { session: s.clone(), update: .Replayed })
+        } else {
+            let r: acp.ResumeSessionResponse = std.json.decode(raw)?
+            out.push(.Opened {
+                session: s.clone(), cwd: cwd.clone(), title: title.clone()
+                options: agents.v2.options_of(r.config_options), commands: agents.v2.commands_of(r.available_commands)
+            })
+        }
+        .List { first } => if old {
+            let r: acp.v1.ListSessionsResponse = std.json.decode(raw)?
+            out.push(.Listed { first, more: r.next_cursor.clone(), sessions: [SessionInfo {
+                id: x.session_id.value.clone(), cwd: x.cwd.clone(), title: x.title.clone(), updated: x.updated_at.clone()
+            } for x in r.sessions] })
+        } else {
+            let r: acp.ListSessionsResponse = std.json.decode(raw)?
+            out.push(.Listed {
+                first, more: if r.next_cursor is .Some(m) { .Some(m.value.clone()) } else { .None }
+                sessions: [SessionInfo {
+                    id: x.session_id.value.clone(), cwd: x.cwd.value.clone(), title: x.title.clone(), updated: x.updated_at.clone()
+                } for x in r.sessions]
+            })
+        }
+        .Prompt { session: s } => if old {
+            let r: acp.v1.PromptResponse = std.json.decode(raw)?
+            out.push(.Update { session: s.clone(), update: .State(.Idle { stop: agents.v1.stop_of(r.stop_reason) }) })
+        } else {
+            let r: acp.PromptResponse = std.json.decode(raw)?
+            out.push(.Update { session: s.clone(), update: .Accepted { message: r.message_id.value.clone() } })
+        }
+        .Close { session: s } => {
+            l.old.retain(|o| o.session != s)
+            out.push(.Closed { session: s.clone(), deleted: false })
+        }
+        .Delete { session: s } => {
+            l.old.retain(|o| o.session != s)
+            out.push(.Closed { session: s.clone(), deleted: true })
+        }
+        .Option { session: s } => {
+            let options: Vec<ConfigOption> = if old {
+                agents.v1.options_of(std.json.decode<acp.v1.SetSessionConfigOptionResponse>(raw)?.config_options)
+            } else { agents.v2.options_of(std.json.decode<acp.SetSessionConfigOptionResponse>(raw)?.config_options) }
+            out.push(.Update { session: s.clone(), update: .Options(options) })
+        }
+        .Mode { session: s, value } => out.push(.Update { session: s.clone(), update: .OptionSet { id: agents.v1.MODE, value: value.clone() } })
+        .SignIn => out.push(.Connected(l.info.clone()))
+    }
+}

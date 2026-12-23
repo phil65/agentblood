@@ -1,0 +1,9 @@
+Workspace {
+    members: ["core", "cli", "app"]
+    toolchain: "0.0.19"
+    grants: [
+        Grant { via: ["acp", "http", "schedule"], caps: [.Clock] }
+        Grant { via: ["acp", "tls"], caps: [.Fs] }
+        Grant { via: ["acp", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

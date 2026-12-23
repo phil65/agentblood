@@ -1,0 +1,160 @@
+namespace agents.link_tests
+
+/// A connection whose other end is this test.
+linear struct Wire {
+    client: acp.Client
+    input: std.sync.Sink<Vec<u8>>
+    output: std.sync.Channel<Vec<u8>>
+}
+
+fn wire() -> Wire {
+    let input: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    let output: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    let sink = input.sink()
+    let client = acp.Client.over(acp.Pipe { input: move input, output: output.sink(), waker: .None })
+    Wire { client: move client, input: move sink, output: move output }
+}
+
+fn end(move w: Wire) needs { std.sys.Process } {
+    let Wire { client, input, output } = move w
+    acp.Client.close(move client)
+    std.sync.Sink.release(move input)
+    std.sync.Channel.release(move output)
+}
+
+/// What the client has sent since the last time.
+fn sent(w: Wire) -> str {
+    let out = ""
+    while w.output.try_recv() is .Ok(b) { out.push(std.text.from_utf8_lossy(b)) }
+    out
+}
+
+/// The agent says `lines`, which use `'` for `"`.
+fn says(mut w: Wire, mut l: agents.Link, lines: str) -> Vec<agents.Event> needs { std.sys.Clock } fails { std.sys.IoError } {
+    let _ = w.input.send(std.bytes.of_str(lines.replace("'", "\"")).view_of().to_vec())
+    let out: Vec<agents.Event> = Vec.new()
+    while w.client.next(1_000_000)? is .Some(e) { l.hear(mut w.client, e, mut out)? }
+    out
+}
+
+fn tell(mut w: Wire, mut l: agents.Link, r: agents.Request) -> Vec<agents.Event> fails { std.sys.IoError } {
+    let out: Vec<agents.Event> = Vec.new()
+    l.tell(mut w.client, r, mut out)?
+    out
+}
+
+fn opened(mut w: Wire, answer: str) -> agents.Link needs { std.sys.Clock } fails { std.sys.IoError, acp.CallError } {
+    let id = agents.greet(mut w.client, "t", "1")?
+    let _ = w.input.send(std.bytes.of_str(answer.replace("'", "\"")).view_of().to_vec())
+    let e = w.client.next(1_000_000_000)?
+    let .Some(.Reply(r)) = e else { fail acp.CallError.Closed }
+    assert r.id == id
+    let l = agents.Link.open(w.client, r)?
+    let _ = sent(w)
+    l
+}
+
+const NEW: str = "{'jsonrpc':'2.0','id':1,'result':{'protocolVersion':2,'info':{'name':'n','title':'Agent','version':'3'},'capabilities':{'session':{'delete':{}}}}}\n"
+const OLD: str = "{'jsonrpc':'2.0','id':1,'result':{'protocolVersion':1,'agentCapabilities':{'loadSession':true}}}\n"
+
+fn update(session: str, u: str) -> str {
+    "{'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'$session','update':$u}}\n"
+}
+
+fn old_text(t: str) -> str { update("s", "{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'$t'}}") }
+
+test "a v2 session" {
+    provide { std.sys.Host } {
+        let w = wire()
+        defer end(move w)
+        let l = opened(mut w, NEW)?
+        assert l.info.name == "Agent" && l.info.protocol == 2 && l.info.can.delete && l.info.can.load
+        assert tell(mut w, mut l, .New { cwd: "/x" })?.len() == 0
+        assert sent(w).contains("\"cwd\":\"/x\"")
+        let e = says(mut w, mut l, "{'jsonrpc':'2.0','id':2,'result':{'sessionId':'s'}}\n")?
+        assert e.len() == 1 && e[0] is .Opened { session, cwd, .. } && session == "s" && cwd == "/x"
+        let _ = tell(mut w, mut l, .Prompt { session: "s", text: "hi" })?
+        let answers = says(mut w, mut l, "{'jsonrpc':'2.0','id':3,'result':{'messageId':'u'}}\n${update("s", "{'sessionUpdate':'state_update','state':'running'}")}${update("s", "{'sessionUpdate':'agent_message_chunk','messageId':'m','content':{'type':'text','text':'yo'}}")}${update("s", "{'sessionUpdate':'state_update','state':'idle','stopReason':'end_turn'}")}")?
+        assert answers == [
+            .Update { session: "s", update: .Accepted { message: "u" } }
+            .Update { session: "s", update: .State(.Running) }
+            .Update { session: "s", update: .Chunk { role: .Agent, message: "m", text: "yo" } }
+            .Update { session: "s", update: .State(.Idle { stop: .None }) }
+        ]
+    }
+}
+
+test "a v1 session has turns, message IDs and modes all the same" {
+    provide { std.sys.Host } {
+        let w = wire()
+        defer end(move w)
+        let l = opened(mut w, OLD)?
+        assert l.info.protocol == 1 && l.info.can.load && !l.info.can.list
+        let _ = tell(mut w, mut l, .New { cwd: "/x" })?
+        let e = says(mut w, mut l, "{'jsonrpc':'2.0','id':2,'result':{'sessionId':'s','modes':{'currentModeId':'ask','availableModes':[{'id':'ask','name':'Ask'},{'id':'code','name':'Code'}]}}}\n")?
+        assert e[0] is .Opened { options, .. } && options.len() == 1 && options[0].id == agents.v1.MODE && options[0].shown() == "Ask"
+        assert tell(mut w, mut l, .Prompt { session: "s", text: "hi" })? == [.Update { session: "s", update: .State(.Running) }]
+        let a = says(mut w, mut l, "${update("s", "{'sessionUpdate':'user_message_chunk','content':{'type':'text','text':'hi'}}")}${old_text("a")}${old_text("b")}${update("s", "{'sessionUpdate':'tool_call','toolCallId':'c','title':'T','kind':'edit','content':[{'type':'diff','path':'p','oldText':'x','newText':'y'}]}")}${old_text("c")}{'jsonrpc':'2.0','id':3,'result':{'stopReason':'cancelled'}}\n")?
+        assert a.len() == 5
+        assert a[0] is .Update { update: .Chunk { message: first, .. }, .. } && a[1] is .Update { update: .Chunk { message: same, .. }, .. } && first == same
+        assert a[2] is .Update { update: .Tool(t), .. } && t.blocks is .Set(b) && b[0] is .Diff { added, removed, .. } && added == 1 && removed == 1
+        assert a[3] is .Update { update: .Chunk { message: later, .. }, .. } && a[0] is .Update { update: .Chunk { message: first, .. }, .. } && first != later
+        assert a[4] == .Update { session: "s", update: .State(.Idle { stop: .Some("cancelled") }) }
+        let _ = sent(w)
+        let _ = tell(mut w, mut l, .SetOption { session: "s", id: agents.v1.MODE, value: "code" })?
+        assert sent(w).contains("session/set_mode")
+        assert says(mut w, mut l, "{'jsonrpc':'2.0','id':4,'result':{}}\n")? == [.Update { session: "s", update: .OptionSet { id: agents.v1.MODE, value: "code" } }]
+    }
+}
+
+const ASK: str = "{'jsonrpc':'2.0','id':77,'method':'session/request_permission','params':{'sessionId':'s','title':'May I?','subject':{'type':'tool_call','toolCall':{'toolCallId':'c','title':'rm'}},'options':[{'optionId':'y','name':'Yes','kind':'allow_once'}]}}\n"
+
+test "a question is answered once, and a cancelled turn answers it" {
+    provide { std.sys.Host } {
+        let w = wire()
+        defer end(move w)
+        let l = opened(mut w, NEW)?
+        let e = says(mut w, mut l, ASK)?
+        assert e.len() == 2 && e[0] is .Update { update: .Tool(t), .. } && t.id == "c"
+        assert e[1] is .Update { update: .Permission(p), .. } && p.request == 1 && p.title == "May I?" && p.options[0].kind is .AllowOnce
+        let gone: agents.Event = .Update { session: "s", update: .PermissionGone { request: 1 } }
+        assert tell(mut w, mut l, .Answer { session: "s", request: 1, option: .Some("y") })? == [gone]
+        let out = sent(w)
+        assert out.contains("\"id\":77") && out.contains("\"optionId\":\"y\"")
+        assert tell(mut w, mut l, .Answer { session: "s", request: 1, option: .Some("y") })?.len() == 0 && sent(w) == ""
+        let _ = says(mut w, mut l, ASK)?
+        assert tell(mut w, mut l, .Cancel { session: "s" })?.len() == 1
+        let cancelled = sent(w)
+        assert cancelled.contains("session/cancel") && cancelled.contains("\"outcome\":\"cancelled\"")
+    }
+}
+
+test "refusals and answers that make no sense are failures" {
+    provide { std.sys.Host } {
+        let w = wire()
+        defer end(move w)
+        let l = opened(mut w, NEW)?
+        let _ = tell(mut w, mut l, .New { cwd: "/x" })?
+        let e = says(mut w, mut l, "{'jsonrpc':'2.0','id':2,'error':{'code':-32000,'message':'sign in first'}}\n")?
+        assert e.len() == 1 && e[0] is .Failed { doing, sign_in, error, .. } && doing is .Start && sign_in && error == "sign in first"
+        let _ = tell(mut w, mut l, .List { more: .None })?
+        let f = says(mut w, mut l, "{'jsonrpc':'2.0','id':3,'result':7}\n")?
+        assert f.len() == 1 && f[0] is .Failed { doing, .. } && doing is .List
+        // Something it was not offered.
+        let _ = says(mut w, mut l, "{'jsonrpc':'2.0','id':5,'method':'_x/y','params':{}}\n")?
+        assert sent(w).contains("-32601")
+    }
+}
+
+test "an agent with another version is refused" {
+    provide { std.sys.Host } {
+        let w = wire()
+        defer end(move w)
+        let failed = false
+        try { let _ = opened(mut w, "{'jsonrpc':'2.0','id':1,'result':{'protocolVersion':3,'info':{'name':'n','version':'1'}}}\n")? } catch {
+            acp.CallError.Malformed(why) => failed = why.contains("version 3")
+            _ => {}
+        }
+        assert failed
+    }
+}

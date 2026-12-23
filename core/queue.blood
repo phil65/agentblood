@@ -1,0 +1,54 @@
+/// Prompts that wait for the running turn to end.
+namespace agents
+
+@derive(std.Eq)
+pub struct Queued { pub id: u64, pub text: str }
+
+pub struct Queue {
+    pub waiting: Vec<Queued> = Vec.new()
+    /// Sent as soon as the turn that is being cancelled for it has ended.
+    pub urgent: Option<Queued> = .None
+    pub paused: bool = false
+    priv next: u64 = 0
+}
+
+pub fn Queue.new() -> Queue { Queue {} }
+
+pub fn Queue.add(mut q: Queue, text: str) -> u64 {
+    q.next += 1
+    q.waiting.push(Queued { id: q.next, text: text.clone() })
+    q.next
+}
+
+pub fn Queue.remove(mut q: Queue, id: u64) -> Option<Queued> {
+    if q.urgent is .Some(u) && u.id == id { return std.mem.take(mut q.urgent) }
+    let .Some(i) = q.waiting.find_index(|w| w.id == id) else { return .None }
+    (try q.waiting.remove(i)).ok()
+}
+
+/// Sends nothing by itself until [[Queue.resume]]. What was urgent waits first in line again.
+pub fn Queue.pause(mut q: Queue) {
+    q.paused = true
+    q.calm()
+}
+
+pub fn Queue.resume(mut q: Queue) { q.paused = false }
+
+/// Nothing is urgent any more, for example since cancelling failed.
+pub fn Queue.calm(mut q: Queue) {
+    let u = std.mem.take(mut q.urgent)
+    if move u is .Some(w) { q.waiting.insert(0, w) ?? () }
+}
+
+/// The first prompt, to send now. While a turn is running it is `.None`; cancel the turn then, and
+/// [[Queue.idle]] gives the prompt.
+pub fn Queue.now(mut q: Queue, running: bool) -> Option<Queued> {
+    if q.urgent.is_none() { q.urgent = (try q.waiting.remove(0)).ok() }
+    if running { .None } else { std.mem.take(mut q.urgent) }
+}
+
+/// What to send now that a turn has ended.
+pub fn Queue.idle(mut q: Queue) -> Option<Queued> {
+    if q.urgent.is_some() { return std.mem.take(mut q.urgent) }
+    if q.paused { .None } else { (try q.waiting.remove(0)).ok() }
+}

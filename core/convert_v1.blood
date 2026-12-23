@@ -1,0 +1,278 @@
+/// ACP v1 to this program's own events. v1 knows no message IDs for sure, no running state and no
+/// patches; what is missing is made up here, so that nothing later has to ask for the version.
+namespace agents.v1
+
+/// The option that stands for v1's session modes.
+pub const MODE: str = "_mode"
+
+/// What is needed to give chunks an ID when the agent does not.
+pub struct Naming {
+    priv next: u64 = 0
+    priv role: Option<agents.Role> = .None
+    priv id: str = ""
+}
+
+pub fn Naming.new() -> Naming { Naming {} }
+
+/// The ID for a chunk. Chunks of the same role that follow each other are one message.
+pub fn Naming.of(mut n: Naming, role: agents.Role, given: Option<str>) -> str {
+    if given is .Some(id) {
+        n.role = .None
+        return id.clone()
+    }
+    if n.role == .Some(role) { return n.id.clone() }
+    n.next += 1
+    n.role = .Some(role)
+    n.id = "v1-${n.next}"
+    n.id.clone()
+}
+
+/// What comes next is a new message.
+pub fn Naming.cut(mut n: Naming) { n.role = .None }
+
+pub fn text_of(b: acp.v1.ContentBlock) -> str {
+    match b {
+        .Text(t) => t.text.clone()
+        .Image(i) => "[image ${i.mime_type}]"
+        .Audio(a) => "[audio ${a.mime_type}]"
+        .ResourceLink(l) => "[${l.name}](${l.uri})"
+        .Resource(_) => "[attached resource]"
+        .Other(u) => "[${u.tag}]"
+    }
+}
+
+priv fn joined(blocks: Vec<acp.v1.ContentBlock>) -> str {
+    let out = ""
+    for b in blocks { out.push(text_of(b)) }
+    out
+}
+
+priv fn chunk(mut n: Naming, role: agents.Role, c: acp.v1.ContentChunk) -> agents.Update {
+    let given: Option<str> = if c.message_id is .Some(id) { .Some(id.value.clone()) } else { .None }
+    .Chunk { role, message: n.of(role, given), text: text_of(c.content) }
+}
+
+priv fn kind_of(k: acp.v1.ToolKind) -> agents.ToolKind {
+    match k {
+        .Read => .Read
+        .Edit => .Edit
+        .Delete => .Delete
+        .Move => .Move
+        .Search => .Search
+        .Execute => .Execute
+        .Think => .Think
+        .Fetch => .Fetch
+        .SwitchMode => .SwitchMode
+        .Other => .Other
+    }
+}
+
+priv fn status_of(s: acp.v1.ToolCallStatus) -> agents.ToolStatus {
+    match s {
+        .Pending => .Pending
+        .InProgress => .Running
+        .Completed => .Done
+        .Failed => .Failed
+    }
+}
+
+priv fn block_of(c: acp.v1.ToolCallContent) -> agents.Block {
+    match c {
+        .Content(x) => if x.content is .Image(i) { .Other { kind: i.mime_type.clone() } } else { .Text(text_of(x.content)) }
+        .Diff(d) => agents.diff_block(d.path, d.old_text ?? "", d.new_text)
+        .Terminal(t) => .Terminal { id: t.terminal_id.value.clone() }
+        .Session(s) => .Session { id: s.session_id.value.clone() }
+        .Other(u) => .Other { kind: u.tag.clone() }
+    }
+}
+
+priv fn places_of(l: Vec<acp.v1.ToolCallLocation>) -> Vec<agents.Place> {
+    [agents.Place { path: x.path.clone(), line: x.line } for x in l]
+}
+
+priv fn json(v: Option<std.json.Value>) -> std.FieldPatch<str> {
+    match v { .Some(x) => .Set(agents.pretty(x)), .None => .Unchanged }
+}
+
+priv fn new_tool(t: acp.v1.ToolCall) -> agents.ToolPatch {
+    agents.ToolPatch {
+        id: t.tool_call_id.value.clone()
+        name: t.name.clone()
+        title: .Set(t.title.clone())
+        kind: .Set(if t.kind is .Some(k) { kind_of(k) } else { .Other })
+        status: .Set(if t.status is .Some(s) { status_of(s) } else { .Pending })
+        blocks: .Set([block_of(x) for x in t.content])
+        places: .Set(places_of(t.locations))
+        input: json(t.raw_input)
+        output: json(t.raw_output)
+    }
+}
+
+pub fn tool_of(t: acp.v1.ToolCallUpdate) -> agents.ToolPatch {
+    agents.ToolPatch {
+        id: t.tool_call_id.value.clone()
+        name: t.name.clone()
+        title: if t.title is .Some(s) { .Set(s.clone()) } else { .Unchanged }
+        kind: if t.kind is .Some(k) { .Set(kind_of(k)) } else { .Unchanged }
+        status: if t.status is .Some(s) { .Set(status_of(s)) } else { .Unchanged }
+        blocks: if t.content is .Some(c) { .Set([block_of(x) for x in c]) } else { .Unchanged }
+        places: if t.locations is .Some(l) { .Set(places_of(l)) } else { .Unchanged }
+        input: json(t.raw_input)
+        output: json(t.raw_output)
+    }
+}
+
+/// Why a turn ended, unless it simply was done.
+pub fn stop_of(s: acp.v1.StopReason) -> Option<str> {
+    match s {
+        .EndTurn => .None
+        .MaxTokens => .Some("the token limit was reached")
+        .MaxTurnRequests => .Some("the limit of requests in a turn was reached")
+        .Refusal => .Some("the agent refused")
+        .Cancelled => .Some("cancelled")
+    }
+}
+
+priv fn steps_of(entries: Vec<acp.v1.PlanEntry>) -> Vec<agents.Step> {
+    [agents.Step {
+        text: e.content.clone()
+        status: match e.status { .Pending => .Pending, .InProgress => .Running, .Completed => .Done }
+    } for e in entries]
+}
+
+priv fn plan_of(p: acp.v1.PlanUpdateContent) -> agents.Update {
+    match p {
+        .Items(i) => .Plan(agents.Plan { id: i.plan_id.value.clone(), steps: steps_of(i.entries) })
+        .Markdown(m) => .Plan(agents.Plan { id: m.plan_id.value.clone(), text: .Some(m.content.clone()) })
+        .Other(u) => .Notice { text: "a plan of an unknown kind: ${u.tag}" }
+    }
+}
+
+priv fn commands_of(list: Vec<acp.v1.AvailableCommand>) -> Vec<agents.Command> {
+    [agents.Command {
+        name: c.name.clone()
+        about: c.description.clone()
+        hint: if c.input is .Some(.Unstructured(u)) { .Some(u.hint.clone()) } else { .None }
+    } for c in list]
+}
+
+priv fn category_of(c: Option<acp.v1.SessionConfigOptionCategory>) -> Option<str> {
+    let .Some(x) = c else { return .None }
+    match x {
+        .Mode => .Some("mode")
+        .Model => .Some("model")
+        .ModelConfig => .Some("model_config")
+        .Speed => .Some("speed")
+        .ThoughtLevel => .Some("thought_level")
+        .Unrecognized(s) => .Some(s.clone())
+    }
+}
+
+priv fn choice_of(o: acp.v1.SessionConfigSelectOption, group: Option<str>) -> agents.Choice {
+    agents.Choice { id: o.value.value.clone(), name: o.name.clone(), about: o.description.clone(), group: group.clone() }
+}
+
+pub fn options_of(list: Vec<acp.v1.SessionConfigOption>) -> Vec<agents.ConfigOption> {
+    let out: Vec<agents.ConfigOption> = Vec.new()
+    for o in list {
+        let choices: Vec<agents.Choice> = Vec.new()
+        let value = ""
+        match o.kind {
+            .Select(s) => {
+                value = s.current_value.value.clone()
+                match s.options {
+                    .Ungrouped(all) => for x in all { choices.push(choice_of(x, .None)) }
+                    .Grouped(groups) => for g in groups { for x in g.options { choices.push(choice_of(x, .Some(g.name.clone()))) } }
+                }
+            }
+            .Boolean(b) => value = "${b.current_value}"
+            .Other(_) => continue
+        }
+        out.push(agents.ConfigOption {
+            id: o.id.value.clone(), name: o.name.clone(), about: o.description.clone()
+            category: category_of(o.category), value: move value, choices: move choices
+        })
+    }
+    out
+}
+
+/// The options of a new session. Its modes are one of them, unless the agent has an option for that.
+pub fn session_options(options: Option<Vec<acp.v1.SessionConfigOption>>, modes: Option<acp.v1.SessionModeState>) -> Vec<agents.ConfigOption> {
+    let out: Vec<agents.ConfigOption> = if options is .Some(o) { options_of(o) } else { Vec.new() }
+    for o in out { if o.category == .Some("mode") { return out } }
+    if modes is .Some(m) {
+        out.push(agents.ConfigOption {
+            id: MODE, name: "Mode", category: .Some("mode"), value: m.current_mode_id.value.clone()
+            choices: [agents.Choice { id: x.id.value.clone(), name: x.name.clone(), about: x.description.clone() } for x in m.available_modes]
+        })
+    }
+    out
+}
+
+/// The question, and what it says about its tool call.
+pub fn permission_of(request: u64, r: acp.v1.RequestPermissionRequest) -> (agents.Permission, agents.ToolPatch) {
+    let tool = tool_of(r.tool_call)
+    let p = agents.Permission {
+        request
+        title: r.tool_call.title.clone() ?? "Allow this?"
+        tool: .Some(tool.id.clone())
+        options: [agents.PermissionOption {
+            id: o.option_id.value.clone()
+            name: o.name.clone()
+            kind: match o.kind {
+                .AllowOnce => .AllowOnce
+                .AllowAlways => .AllowAlways
+                .RejectOnce => .RejectOnce
+                .RejectAlways => .RejectAlways
+            }
+        } for o in r.options]
+    }
+    (p, tool)
+}
+
+priv fn compaction_status(s: acp.v1.CompactionStatus) -> str {
+    match s {
+        .InProgress => "in_progress"
+        .Completed => "completed"
+        .Failed => "failed"
+        .Cancelled => "cancelled"
+        .Unrecognized(o) => o.clone()
+    }
+}
+
+/// `.None` for what this program has no use for yet.
+pub fn update_of(mut n: Naming, u: acp.v1.SessionUpdate) -> Option<agents.Update> {
+    match u {
+        .UserMessageChunk(c) => .Some(chunk(mut n, .User, c))
+        .AgentMessageChunk(c) => .Some(chunk(mut n, .Agent, c))
+        .AgentThoughtChunk(c) => .Some(chunk(mut n, .Thought, c))
+        .ToolCall(t) => {
+            n.cut()
+            .Some(.Tool(new_tool(t)))
+        }
+        .ToolCallUpdate(t) => .Some(.Tool(tool_of(t)))
+        .Plan(p) => .Some(.Plan(agents.Plan { id: "", steps: steps_of(p.entries) }))
+        .PlanUpdate(p) => .Some(plan_of(p.plan))
+        .PlanRemoved(p) => .Some(.PlanGone { id: p.plan_id.value.clone() })
+        .AvailableCommandsUpdate(c) => .Some(.Commands(commands_of(c.available_commands)))
+        .CurrentModeUpdate(m) => .Some(.OptionSet { id: MODE, value: m.current_mode_id.value.clone() })
+        .ConfigOptionUpdate(c) => .Some(.Options(options_of(c.config_options)))
+        .SessionInfoUpdate(i) => if i.title is .Unchanged { .None } else { .Some(.Title(i.title.clone())) }
+        .UsageUpdate(x) => .Some(.Usage {
+            used: .Set(x.used), size: .Set(x.size)
+            cost: if x.cost is .Some(c) { .Set(agents.Cost { amount: c.amount, currency: c.currency.clone() }) } else { .Unchanged }
+        })
+        .Notice(x) => .Some(.Notice { text: if x.description is .Some(d) { "${x.title}: $d" } else { x.title.clone() } })
+        .CompactionUpdate(c) => {
+            n.cut()
+            .Some(.Compaction {
+                id: c.compaction_id.value.clone(), status: .Set(compaction_status(c.status))
+                summary: match c.summary { .Set(b) => .Set(joined(b)), .Clear => .Clear, .Unchanged => .Unchanged }
+                error: c.error.clone()
+            })
+        }
+        .CompactionSummaryChunk(c) => .Some(.CompactionChunk { id: c.compaction_id.value.clone(), text: text_of(c.content) })
+        .PromptSuggestionsUpdate(_) | .CursorUpdate(_) | .TokenUsage(_) | .SubagentUpdate(_) | .SessionMessage(_)
+            | .SessionMessageChunk(_) | .Other(_) => .None
+    }
+}

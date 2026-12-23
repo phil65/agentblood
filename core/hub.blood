@@ -1,0 +1,178 @@
+/// Runs the agents. One task per agent moves requests in and events out, so that whoever shows them
+/// never waits.
+namespace agents
+
+/// How long an agent may take to answer `initialize`; some install themselves first.
+const START_SECONDS: u64 = 120
+
+/// How long a task waits for the agent before it looks for new requests.
+const TURN_NS: u64 = 20_000_000
+
+/// The most events handed over at once.
+const BATCH: u64 = 256
+
+@derive(std.Eq)
+pub enum Order {
+    /// Starts or reaches an agent, from then on known as `agent`.
+    Start { agent: u64, profile: Profile, cwd: str }
+    Tell { agent: u64, request: Request }
+}
+
+/// What `agent` said.
+@derive(std.Eq)
+pub struct Heard { pub agent: u64, pub events: Vec<Event> }
+
+priv linear struct Line {
+    agent: u64
+    inbox: std.sync.Sink<Request>
+    task: std.tasks.Task<(), std.tasks.NoError>
+}
+
+/// What a new task takes over.
+priv linear struct Job { agent: u64, profile: Profile, cwd: str, inbox: std.sync.Channel<Request> }
+
+priv fn drop_job(move j: Job) {
+    let Job { inbox, .. } = move j
+    std.sync.Channel.release(move inbox)
+}
+
+/// Does what `orders` say until it is closed; then all agents are stopped.
+pub fn hub(orders: std.sync.Channel<Order>, out: std.sync.Sink<Heard>)
+    needs {
+        std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks
+        Bell, http.HostLookup
+    }
+{
+    // A task gets what it owns through here.
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.close_drain(move jobs) { move j => drop_job(move j) }
+    scope {
+        let lines: Vec<Line> = Vec.new_linear()
+        while (try orders.recv()) is .Ok(o) {
+            match o {
+                .Start { agent, profile, cwd } => {
+                    let inbox: std.sync.Channel<Request> = std.sync.Channel.unbounded()
+                    let sink = inbox.sink()
+                    match move jobs.send(Job { agent, profile: profile.clone(), cwd: cwd.clone(), inbox: move inbox }) {
+                        .Ok(_) => {}
+                        .Err(.Full { item }) | .Err(.Closed { item }) => drop_job(move item)
+                    }
+                    let task = fork { if (try jobs.recv()) is .Ok(j) { work(move j, out) } }
+                    lines.push_linear(Line { agent, inbox: move sink, task: move task })
+                }
+                .Tell { agent, request } => for i in 0..lines.len_linear() {
+                    if lines[i].agent == agent { let _ = lines[i].inbox.send(request.clone()) }
+                }
+            }
+        }
+        (move lines).drain_with { move l =>
+            let Line { inbox, task, .. } = move l
+            std.sync.Sink.release(move inbox)
+            // An agent that has not even answered `initialize` would be waited for otherwise.
+            std.tasks.Task.cancel(move task)
+        }
+    }
+}
+
+priv fn work(move j: Job, out: std.sync.Sink<Heard>)
+    needs {
+        std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks
+        Bell, http.HostLookup
+    }
+{
+    let Job { agent, profile: p, cwd, inbox } = move j
+    defer std.sync.Channel.release(move inbox)
+    let end: Option<str> = try {
+        if p.url.len() > 0 {
+            let options = acp.remote.Options { headers: p.headers.entries() }
+            acp.remote.connect(p.url, options) { mut c => talk(mut c, agent, inbox, out) }?
+        } else {
+            let cmd = std.sys.command(p.command)
+            cmd.args = p.args.clone()
+            cmd.cwd = cwd.clone()
+            cmd.env = .Some(environment(p.env))
+            let c = acp.Client.open(cmd)?
+            defer acp.Client.close(move c)
+            talk(mut c, agent, inbox, out)
+        }
+    } catch { std.sys.IoError { path, kind } => .Some(if path.len() > 0 { "$path: $kind" } else { "$kind" }) }
+    let _ = out.send(Heard { agent, events: [.Disconnected { reason: end }] })
+    Bell.ring()
+}
+
+/// This program's own environment with `more` in it, as `KEY=VALUE`.
+priv fn environment(more: Map<str, str>) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = Vec.new()
+    for e in std.sys.Env.vars_bytes() {
+        let key = std.text.from_utf8_lossy(e.key.view_of())
+        if !more.contains_str(key) { out.push("$key=${std.text.from_utf8_lossy(e.value.view_of())}") }
+    }
+    for e in more.entries() { out.push("${e.0}=${e.1}") }
+    out
+}
+
+/// Until one side ends it. Gives the reason unless that was this side.
+priv fn talk(mut c: acp.Client, agent: u64, inbox: std.sync.Channel<Request>, out: std.sync.Sink<Heard>) -> Option<str>
+    needs { std.sys.Clock, std.tasks.Tasks, Bell }
+{
+    try {
+        let asked = greet(mut c, "agentblood", "0.1.0")?
+        let start = std.sys.Clock.now()
+        let answer: Option<jsonrpc.Response> = .None
+        while answer.is_none() {
+            if c.next(TURN_NS)? is .Some(.Reply(r)) && r.id == asked { answer = .Some(r.clone()) }
+            if inbox.is_closed() { return .None }
+            if answer.is_none() && !c.is_open() { fail acp.CallError.Closed }
+            if std.sys.Clock.now() - start > START_SECONDS * 1_000_000_000 {
+                return .Some("the agent did not answer within $START_SECONDS seconds")
+            }
+        }
+        let .Some(first) = answer else { return .None }
+        let l = Link.open(c, first)?
+        let _ = out.send(Heard { agent, events: [.Connected(l.info.clone())] })
+        Bell.ring()
+        loop {
+            let events: Vec<Event> = Vec.new()
+            loop {
+                match inbox.try_recv() {
+                    .Ok(.Disconnect) | .Err(.Closed) => return .None
+                    .Ok(r) => l.tell(mut c, r, mut events)?
+                    .Err(.Empty) => break
+                }
+            }
+            // The first wait is what paces this loop; after it only what is there already is taken.
+            let wait = if events.len() > 0 { 0 } else { TURN_NS }
+            while events.len() < BATCH && c.next(wait)? is .Some(e) {
+                l.hear(mut c, e, mut events)?
+                wait = 0
+            }
+            if events.len() > 0 {
+                if out.send(Heard { agent, events: joined(events) }) is .Err(_) { return .None }
+                Bell.ring()
+            } else if !c.is_open() { return .Some("the agent stopped") }
+        }
+    } catch {
+        acp.CallError.Refused(e) => .Some("the agent refused to start: ${e.message}")
+        acp.CallError.Malformed(why) => .Some("the agent's answer is malformed: $why")
+        acp.CallError.Closed => .Some("the agent stopped before it was ready")
+        std.sys.IoError { path, kind } => .Some(if path.len() > 0 { "$path: $kind" } else { "$kind" })
+    }
+}
+
+/// The same with chunks of one message that follow each other made one.
+pub fn joined(events: Vec<Event>) -> Vec<Event> {
+    let out: Vec<Event> = Vec.new()
+    let text = ""
+    for i in 0..events.len() {
+        let .Update { session: s, update: .Chunk { role, message, text: more } } = events[i] else {
+            out.push(events[i].clone())
+            continue
+        }
+        text.push(more)
+        if i + 1 < events.len() && events[i + 1] is .Update { session: s2, update: .Chunk { role: r2, message: m2, .. } }
+            && s2 == s && r2 == role && m2 == message { continue }
+        out.push(.Update { session: s.clone(), update: .Chunk { role, message: message.clone(), text: text.clone() } })
+        text = ""
+    }
+    out
+}

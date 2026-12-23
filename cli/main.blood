@@ -1,0 +1,129 @@
+/// One prompt to an agent, from the command line; the same core as the window without the window.
+///
+///     agentblood-cli [--cwd DIR] [--allow] AGENT PROMPT
+///
+/// AGENT is the ID of a profile, a URL, or a program with its arguments in one word. Questions of
+/// the agent are refused unless `--allow` is given.
+namespace agentblood.cli
+
+struct Options {
+    cwd: str
+    allow: bool = false
+    agent: str = ""
+    prompt: str = ""
+}
+
+fn options() -> Option<Options> needs { std.sys.Env } {
+    let o = Options { cwd: std.sys.Env.var("PWD") ?? "/" }
+    let args = std.os.args()
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--allow" { o.allow = true } else if args[i] == "--cwd" && i + 1 < args.len() {
+            i += 1
+            o.cwd = args[i].clone()
+        } else if o.agent.len() == 0 { o.agent = args[i].clone() } else if o.prompt.len() == 0 { o.prompt = args[i].clone() } else { return .None }
+        i += 1
+    }
+    if o.prompt.len() == 0 { .None } else { .Some(o) }
+}
+
+/// The profile for `agent`, which need not be a known one.
+fn profile_of(known: agents.Profiles, agent: str) -> agents.Profile {
+    if known.find(agent) is .Some(p) { return p }
+    if agent.contains("://") { return agents.Profile { id: agent.clone(), name: agent.clone(), url: agent.clone() } }
+    let words: Vec<str> = [w.clone() for w in agent.split(" ") if w.len() > 0]
+    let args: Vec<str> = [words[i].clone() for i in 1..words.len()]
+    agents.Profile { id: agent.clone(), name: words[0].clone(), command: words[0].clone(), args: move args }
+}
+
+fn show(p: agents.Pool) -> str {
+    let out = ""
+    let t = p.open[0].thread
+    for r in p.open[0].rows.rows {
+        if r.group is .Some(g) {
+            out.push("* ${g.verb} ${g.detail}\n")
+            continue
+        }
+        let e = t.entries[r.first]
+        match e.kind {
+            .User => out.push("> ${e.text}\n")
+            .Agent => out.push("${e.text}\n")
+            .Thought => out.push("~ ${agents.first_line(e.text, 100)}\n")
+            .Tool => out.push("* ${t.tools[e.tool].title} (${t.tools[e.tool].status})\n")
+            .Compaction => out.push("* compaction: ${e.status}\n")
+            .Notice => out.push("! ${e.text}\n")
+            .Error => out.push("!! ${e.text}\n")
+        }
+    }
+    if t.context_percent() is .Some(n) { out.push("[context $n%]\n") }
+    out
+}
+
+/// Runs until the turn is over. Gives the exit code.
+fn turn(mut p: agents.Pool, o: Options, orders: std.sync.Channel<agents.Order>, heard: std.sync.Channel<agents.Heard>) -> u8
+    needs { std.sys.Stdio } fails { std.sys.IoError }
+{
+    let sent = false
+    loop {
+        for x in move p.take_orders() { let _ = orders.send(move x) }
+        let .Ok(h) = try heard.recv() else { return 1 }
+        p.hear(h)
+        for problem in p.problems { std.sys.Stdio.eprintln(problem) }
+        if p.problems.len() > 0 && p.open.len() == 0 { return 1 }
+        p.problems.clear()
+        if p.open.len() == 0 { continue }
+        if !sent && p.current.is_some() {
+            sent = true
+            p.prompt(0, o.prompt)
+            continue
+        }
+        for q in p.open[0].thread.questions.clone() {
+            let choice: Option<str> = .None
+            for x in q.options { if choice.is_none() && x.kind.allows() == o.allow { choice = .Some(x.id.clone()) } }
+            p.answer(0, q.request, choice)
+        }
+        if sent && !p.open[0].thread.is_running() {
+            std.sys.Stdio.write_out(show(p))?
+            return if p.agents[0].state is .Gone { .. } { 1 } else { 0 }
+        }
+    }
+}
+
+fn run(o: Options) -> u8
+    needs {
+        std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots
+        std.tasks.Tasks, agents.Bell, http.HostLookup
+    }
+    fails { std.sys.IoError, agents.ProfileError }
+{
+    let known = agents.Profiles.load("${agents.config_dir()}/agents.json")?
+    let profile = profile_of(known, o.agent)
+    let p = agents.Pool.new(agents.Profiles { agents: [profile.clone()] })
+    let _ = p.connect(profile.id, o.cwd)
+    let orders: std.sync.Channel<agents.Order> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move orders)
+    let heard: std.sync.Channel<agents.Heard> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move heard)
+    let out = heard.sink()
+    defer std.sync.Sink.release(move out)
+    scope {
+        let task = fork { agents.hub(orders, out) }
+        let code = try turn(mut p, o, orders, heard)
+        orders.close()
+        std.tasks.Task.join_ok(move task)
+        code?
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, agents.Bell.Silent } {
+        let .Some(o) = options() else {
+            std.sys.Stdio.eprintln("usage: agentblood-cli [--cwd DIR] [--allow] AGENT PROMPT")
+            return 2
+        }
+        try { run(o)? } catch {
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$path: $kind"); 1 }
+            agents.ProfileError.Broken { path, why } => { std.sys.Stdio.eprintln("$path: $why"); 1 }
+        }
+    }
+}

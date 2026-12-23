@@ -1,0 +1,215 @@
+/// A thread's entries as rows of a transcript. Tool calls that follow each other fold into one row
+/// that says what the agent did: "Read 3 files, searched twice and ran 1 command".
+///
+/// After agentpool-rs' `thread/rows.rs`, which follows opencode's timeline.
+namespace agents
+
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub enum Work { Read, List, Edit, Delete, Move, Search, Execute, Think, Fetch, SwitchMode, Subagent, Other }
+
+@derive(std.Eq)
+pub struct Row {
+    /// The same for as long as the row starts with the same entry.
+    pub key: str
+    pub first: u64
+    /// Inclusive.
+    pub last: u64
+    /// For two and more tool calls.
+    pub group: Option<Group> = .None
+    /// The newest revision of its entries.
+    pub rev: u64 = 0
+}
+
+@derive(std.Eq)
+pub struct Group {
+    /// "Read"
+    pub verb: str
+    /// "3 files, searched twice and ran 1 command"
+    pub detail: str
+    pub running: u64
+    pub failed: u64
+    /// The title of the newest call that runs.
+    pub current: Option<str>
+}
+
+priv fn starts_with_word(title: str, words: [str]) -> bool {
+    let end = std.text.find_byte_from(title, 0, |b| b == ' ' || b == ':' || b == '\n' || b == '\t') ?? title.len()
+    let first = title[0..end]
+    for w in words { if first == w { return true } }
+    false
+}
+
+/// Agents mark other tools as `execute` too; a command it is only when there is one.
+priv fn is_command(t: Tool, title: str) -> bool {
+    for b in t.blocks { if b is .Terminal { .. } { return true } }
+    let .Some(input) = t.input else { return true }
+    title == "terminal" || title.starts_with("`") || input.contains("\"command\"") || input.contains("\"cmd\"")
+}
+
+pub fn Work.of(t: Tool) -> Work {
+    for b in t.blocks { if b is .Session { .. } { return .Subagent } }
+    let title = std.text.lower(t.title.trim_start())
+    match t.kind {
+        .Read => if starts_with_word(title, ["list", "listed", "listing", "ls"]) { .List } else { .Read }
+        .Edit => .Edit
+        .Delete => .Delete
+        .Move => .Move
+        .Search => .Search
+        .Execute => if is_command(t, title) { .Execute } else { .Other }
+        .Think => .Think
+        // claude-agent-acp sends its web search as `fetch`.
+        .Fetch => if starts_with_word(title, ["search", "searching", "web"]) { .Search } else { .Fetch }
+        .SwitchMode => .SwitchMode
+        .Other => .Other
+    }
+}
+
+pub fn Work.verb(w: Work) -> str {
+    match w {
+        .Read => "Read"
+        .List => "Listed"
+        .Edit => "Edited"
+        .Delete => "Deleted"
+        .Move => "Moved"
+        .Search => "Searched"
+        .Execute => "Ran"
+        .Fetch => "Fetched"
+        .Think => "Thought"
+        .SwitchMode => "Switched"
+        .Subagent => "Started"
+        .Other => "Used"
+    }
+}
+
+/// What follows the verb.
+priv fn Work.count(w: Work, n: u64) -> str {
+    match w {
+        .Search | .Think => return if n == 1 { "once" } else if n == 2 { "twice" } else { "$n times" }
+        _ => {}
+    }
+    let (one, many) = match w {
+        .Read | .Edit | .Delete | .Move | .Search | .Think => ("file", "files")
+        .List => ("folder", "folders")
+        .Execute => ("command", "commands")
+        .Fetch => ("page", "pages")
+        .SwitchMode => ("mode", "modes")
+        .Subagent => ("subagent", "subagents")
+        .Other => ("tool", "tools")
+    }
+    "$n ${if n == 1 { one } else { many }}"
+}
+
+/// Which clauses stay when there are too many; lower ones do.
+priv fn Work.rank(w: Work) -> u64 {
+    match w {
+        .Edit | .Delete | .Move => 0
+        .Execute | .Subagent => 1
+        .Fetch | .Search | .Other => 2
+        .Read | .List => 3
+        .Think | .SwitchMode => 4
+    }
+}
+
+/// The most kinds of work a label names before it says "and 3 more".
+const CLAUSES: u64 = 4
+
+/// The verb and the rest of what `kinds` were, in the order they came first.
+pub fn label(kinds: Vec<Work>) -> (str, str) {
+    let counts: Vec<(Work, u64)> = Vec.new()
+    for w in kinds {
+        if counts.find_index(|c| c.0 == w) is .Some(i) { counts[i] = (w, counts[i].1 + 1) } else { counts.push((w, 1)) }
+    }
+    let rest: u64 = 0
+    while counts.len() > CLAUSES {
+        let worst: u64 = 0
+        for i in 0..counts.len() { if counts[i].0.rank() >= counts[worst].0.rank() { worst = i } }
+        rest += counts[worst].1
+        let _ = (try counts.remove(worst)).ok()
+    }
+    if counts.len() == 0 { return ("Used", "nothing") }
+    let clauses: Vec<str> = Vec.new()
+    for i in 0..counts.len() {
+        let (w, n) = counts[i]
+        if i == 0 { clauses.push(w.count(n)) } else { clauses.push("${std.text.lower(w.verb())} ${w.count(n)}") }
+    }
+    if rest > 0 { clauses.push("$rest more") }
+    let detail = ""
+    for i in 0..clauses.len() {
+        if i > 0 { detail.push(if i + 1 == clauses.len() { " and " } else { ", " }) }
+        detail.push(clauses[i])
+    }
+    (counts[0].0.verb(), detail)
+}
+
+/// The rows of one thread, kept up to date with little work: a new token redoes the last row only.
+pub struct Rows {
+    pub rows: Vec<Row> = Vec.new()
+    /// Goes up when a row is added, removed or replaced by another one.
+    pub shape: u64 = 0
+    priv seen: u64 = 0
+    priv count: u64 = 0
+}
+
+pub fn Rows.new() -> Rows { Rows {} }
+
+/// Whether the entry folds with its neighbours. Subagents stand alone.
+priv fn folds(t: Thread, i: u64) -> bool {
+    t.entries[i].kind is .Tool && Work.of(t.tools[t.entries[i].tool]) != .Subagent
+}
+
+pub fn Rows.update(mut r: Rows, t: Thread) {
+    if r.seen == t.rev && r.count == t.entries.len() { return }
+    // The first entry that is new or changed.
+    let from = r.count
+    if t.entries.len() < r.count { from = 0 } else if t.settled > r.seen {
+        for i in 0..r.count { if t.entries[i].rev > r.seen { from = i; break } }
+    } else if r.count > 0 { from = r.count - 1 }
+    // The row before it may grow, or fall apart when a call turns out to be a subagent.
+    let keep = r.rows.len()
+    while keep > 0 && r.rows[keep - 1].last + 1 >= from { keep -= 1 }
+    let old: Vec<str> = Vec.new()
+    while r.rows.len() > keep { if (try r.rows.pop()) is .Ok(x) { old.push(x.key.clone()) } }
+    let at: u64 = if keep > 0 { r.rows[keep - 1].last + 1 } else { 0 }
+    let same = true
+    while at < t.entries.len() {
+        let row = row_at(t, at)
+        at = row.last + 1
+        // `old` is in reverse.
+        if (try old.pop()) is .Ok(k) { if k != row.key { same = false } } else { same = false }
+        r.rows.push(row)
+    }
+    if !same || old.len() > 0 { r.shape += 1 }
+    r.seen = t.rev
+    r.count = t.entries.len()
+}
+
+priv fn row_at(t: Thread, first: u64) -> Row {
+    let end = first
+    while end < t.entries.len() && folds(t, end) { end += 1 }
+    let e = t.entries[first]
+    if end < first + 2 {
+        let key: str = if e.kind is .Tool { "t${e.id}" } else { "e$first" }
+        return Row { key: move key, first, last: first, rev: e.rev }
+    }
+    let kinds: Vec<Work> = Vec.new()
+    let running: u64 = 0
+    let failed: u64 = 0
+    let current: Option<str> = .None
+    let rev: u64 = 0
+    for i in first..end {
+        let call = t.tools[t.entries[i].tool]
+        kinds.push(Work.of(call))
+        rev = std.num.max(rev, t.entries[i].rev)
+        if !call.status.is_over() {
+            running += 1
+            current = .Some(call.title.clone())
+        }
+        if call.status is .Failed { failed += 1 }
+    }
+    let (verb, detail) = label(kinds)
+    Row {
+        // A single call that gets company keeps its key.
+        key: "t${e.id}", first, last: end - 1, rev
+        group: .Some(Group { verb: move verb, detail: move detail, running, failed, current: move current })
+    }
+}
