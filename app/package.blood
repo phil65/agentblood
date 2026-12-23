@@ -1,5 +1,12 @@
+/// The window. It draws [[agents.Pool]] and turns input into messages; what agents do is decided in
+/// `agents`.
 Package {
     name: "agentblood"
     version: "0.1.0"
-    deps: [Dep { name: "agents", source: .Path { path: "../core" }, allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }]
+    entry: "agentblood.main"
+    deps: [
+        Dep { name: "agents", source: .Path { path: "../core" }, allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "ui", source: .Path { path: "../pkg/ui" }, allow_ffi: true }
+        Dep { name: "ui.app", source: .Path { path: "../pkg/ui/app" }, allow_ffi: true }
+    ]
 }

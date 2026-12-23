@@ -1,0 +1,202 @@
+/// What the window knows, and how a message changes it. No drawing and no input or output: what
+/// needs the outside is left in [[State]] for the loop in `main.blood`.
+namespace agentblood
+
+@derive(std.Eq)
+pub enum Msg {
+    Nothing
+    Quit
+    Resized { w: f32, h: f32 }
+    Scroll { by: f32 }
+    /// Shows or hides what is folded in a row.
+    Fold { key: str }
+    Connect { profile: str }
+    SignIn { agent: u64, method: str }
+    New { agent: u64 }
+    Look { at: u64 }
+    Close { at: u64 }
+    Visit { agent: u64, at: u64 }
+    Answer { request: u64, option: str }
+    Cancel
+    Steer
+    Unqueue { id: u64 }
+    /// Opens or closes the choices of an option.
+    Menu { id: str }
+    Choose { id: str, value: str }
+    Dismiss
+    Write { text: str }
+    Erase { back: agents.Move }
+    Go { to: agents.Move, select: bool }
+    Place { at: u64, select: bool }
+    SelectAll
+    Undo
+    Copy { cut: bool }
+    Paste
+    Submit
+    /// Whether keys go to the composer.
+    Focus { on: bool }
+}
+
+/// What the clipboard is wanted for.
+@derive(std.Eq)
+pub enum Clip { Read, Write(str) }
+
+pub struct State {
+    pub pool: agents.Pool
+    pub cwd: str
+    pub draft: agents.Draft = agents.Draft.new()
+    pub list: ui.VList = empty_list()
+    /// Stays at the newest row.
+    pub follow: bool = true
+    /// Keys of rows that are unfolded.
+    pub unfolded: Vec<str> = Vec.new()
+    pub menu: Option<str> = .None
+    pub focused: bool = false
+    /// The composer is to get the keys, once it is drawn.
+    pub wants_focus: bool = false
+    pub w: f32 = 1100.0
+    pub h: f32 = 760.0
+    pub clip: Option<Clip> = .None
+    /// The session [[State.list]] was made for, and the shape of its rows then.
+    priv listed: Option<(u64, str)> = .None
+    priv shape: u64 = 0
+    /// Goes up when the list is about other rows, so that nothing drawn for the old ones is kept.
+    pub epoch: u64 = 0
+}
+
+fn empty_list() -> ui.VList { ui.VList.from(64, 0, Vec.new(), Vec.new(), 600.0, 300.0) }
+
+pub fn State.new(move pool: agents.Pool, cwd: str) -> State { State { pool, cwd: cwd.clone() } }
+
+/// How wide the transcript and the composer are.
+pub fn State.column(s: State) -> f32 {
+    let w = s.w - SIDEBAR - 2.0 * GUTTER
+    if w > COLUMN { COLUMN } else if w < 200.0 { 200.0 } else { w }
+}
+
+pub fn State.is_unfolded(s: State, key: str) -> bool { s.unfolded.any(|k| k == key) }
+
+pub fn State.on(mut s: State, move m: Msg) {
+    match m {
+        .Nothing | .Quit => {}
+        .Resized { w, h } => {
+            s.w = w
+            s.h = h
+        }
+        .Scroll { by } => {
+            let _ = s.list.scroll_by(by)
+            s.follow = s.at_end()
+        }
+        .Fold { key } => {
+            if s.unfolded.find_index(|k| k == key) is .Some(i) { let _ = (try s.unfolded.remove(i)).ok() } else { s.unfolded.push(key) }
+            // What was clicked stays where it is.
+            s.follow = false
+            s.epoch += 1
+        }
+        .Connect { profile } => { let _ = s.pool.connect(profile, s.cwd) }
+        .SignIn { agent, method } => s.pool.sign_in(agent, method)
+        .New { agent } => s.pool.start(agent, s.cwd)
+        .Look { at } => s.pool.look(at)
+        .Close { at } => s.pool.close(at)
+        .Visit { agent, at } => if s.pool.agent(agent) is .Some(a) && at < s.pool.agents[a].sessions.len() {
+            s.pool.visit(agent, s.pool.agents[a].sessions[at].clone())
+        }
+        .Answer { request, option } => if s.pool.current is .Some(i) { s.pool.answer(i, request, .Some(option)) }
+        .Cancel => if s.pool.current is .Some(i) { s.pool.cancel(i) }
+        .Steer => if s.pool.current is .Some(i) { s.pool.steer(i) }
+        .Unqueue { id } => if s.pool.current is .Some(i) {
+            // Its text comes back unless something else is being written.
+            let gone = s.pool.open[i].queue.remove(id)
+            if gone is .Some(q) && s.draft.text.len() == 0 { s.draft.insert(q.text) }
+        }
+        .Menu { id } => s.menu = if s.menu == .Some(id.clone()) { .None } else { .Some(id) }
+        .Choose { id, value } => {
+            s.menu = .None
+            if s.pool.current is .Some(i) { s.pool.set_option(i, id, value) }
+        }
+        .Focus { on } => s.focused = on
+        .Dismiss => s.pool.problems.clear()
+        .Write { text } => s.draft.insert(text)
+        .Erase { back } => s.draft.erase(back)
+        .Go { to, select } => s.draft.go(to, select)
+        .Place { at, select } => s.draft.place(at, select)
+        .SelectAll => s.draft.select_all()
+        .Undo => s.draft.undo()
+        .Copy { cut } => {
+            let text = s.draft.selected()
+            if text.len() == 0 { return }
+            s.clip = .Some(.Write(text))
+            if cut { s.draft.insert("") }
+        }
+        .Paste => s.clip = .Some(.Read)
+        .Submit => if s.pool.current is .Some(i) {
+            let text = s.draft.take()
+            s.pool.prompt(i, text)
+            s.follow = true
+        }
+    }
+}
+
+/// Whether an agent is at work, so that news come often.
+pub fn State.is_busy(s: State) -> bool {
+    s.pool.agents.any(|a| a.state is .Starting) || s.pool.open.any(|c| c.thread.is_running() || c.thread.replaying)
+}
+
+priv fn State.at_end(s: State) -> bool {
+    let slack = ui.engine.units(4.0)
+    s.list.offset() + s.list.view + slack >= s.list.rows.total()
+}
+
+/// Brings the list in line with the rows of the session looked at. To be called before drawing.
+pub fn State.arrange(mut s: State) {
+    let .Some(i) = s.pool.current else {
+        if s.listed.is_some() {
+            s.list = empty_list()
+            s.listed = .None
+            s.epoch += 1
+        }
+        return
+    }
+    // Rows after a prompt that was sent from the queue, or by the agent itself.
+    s.pool.open[i].rows.update(s.pool.open[i].thread)
+    let now = (s.pool.open[i].agent, s.pool.open[i].thread.session.clone())
+    let other = s.listed != .Some(now.clone())
+    let n = s.pool.open[i].rows.rows.len()
+    if other || n < s.list.len() || n > s.list.rows.each.len() || (s.pool.open[i].rows.shape != s.shape && n == s.list.len()) {
+        // Known heights stay; the others are guesses until they are drawn.
+        let heights: Vec<i64> = Vec.new()
+        let heads: Vec<bool> = Vec.new()
+        for k in 0..n {
+            heights.push(if !other && k < s.list.len() { s.list.rows.height(k) } else { ui.engine.units(60.0) })
+            heads.push(false)
+        }
+        let at = s.list.offset()
+        let view = s.list.view
+        s.list = ui.VList.from(n * 2 + 64, 0, heights, heads, 600.0, 300.0)
+        s.list.view = view
+        if other {
+            s.follow = true
+            s.wants_focus = true
+        } else { let _ = s.list.scroll_to(at) }
+        s.epoch += 1
+    }
+    while s.list.len() < n { if !s.list.push(60.0, false) { break } }
+    s.shape = s.pool.open[i].rows.shape
+    s.listed = .Some(move now)
+    if s.follow { let _ = s.list.scroll_to(s.list.rows.total()) }
+}
+
+/// Takes the sizes a frame turned out to have. True when another frame is needed for them.
+pub fn State.settle(mut s: State, scene: ui.Scene<Msg>) -> bool {
+    let id = ui.key("root").child("main").child("list")
+    let .Some(r) = scene.rect_of(id) else { return false }
+    let changed = false
+    let view = ui.engine.units(r.h)
+    if view != s.list.view {
+        s.list.view = view
+        changed = true
+    }
+    if scene.slab.v.decl.find(id) is .Some(node) && s.list.measured(scene.slab.v.decl, scene.slab.laid, node) { changed = true }
+    if s.follow && s.list.scroll_to(s.list.rows.total()) { changed = true }
+    changed
+}

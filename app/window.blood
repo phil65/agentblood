@@ -1,0 +1,99 @@
+/// The window's parts: the agents and their sessions on the left, one session on the right.
+namespace agentblood
+
+fn draw(s: State, mut v: ui.View<Msg>) {
+    let k = ink()
+    v.row("root", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(k.bg) }) }) { mut v =>
+        sidebar(mut v, s, k)
+        v.col("main", ui.Box { h: .Fill }) { mut v =>
+            if s.pool.problems.len() > 0 { problem(mut v, s, k) }
+            if s.pool.current is .Some(i) {
+                timeline(mut v, s, i)
+                foot(mut v, s, i)
+            } else { welcome(mut v, s, k) }
+        }
+        v.on_input { move e => if e.kind is .Wheel { dy, precise, .. } { .Send(.Scroll { by: if precise { dy } else { dy * 3.0 } }) } else { .Pass } }
+        v.key(.Char { ch: 113 }, ui.Mods { cmd: true }, .Quit)
+        v.key(.PageUp, ui.Mods {}, .Scroll { by: 0.0 - s.h * 0.7 })
+        v.key(.PageDown, ui.Mods {}, .Scroll { by: s.h * 0.7 })
+    }
+}
+
+priv fn problem(mut v: ui.View<Msg>, s: State, k: Ink) {
+    let last = s.pool.problems[s.pool.problems.len() - 1]
+    v.row("problem", ui.Box { gap: 12.0, align: .Center, style: v.style(ui.Style { bg: .Some(ui.Color.mix_srgb(k.bg, k.bad, 0.16)), pad: ui.Insets.xy(GUTTER, 8.0) }) }) { mut v =>
+        v.text("text", agents.first_line(last, 110), v.style(words(BODY, ui.FACE_REGULAR, k.bad)))
+        v.space()
+        v.button_styled("ok", "Dismiss", quiet(mut v, k), .Dismiss)
+    }
+}
+
+priv fn welcome(mut v: ui.View<Msg>, s: State, k: Ink) {
+    v.col("welcome", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 10.0 }) { mut v =>
+        v.text("title", if s.pool.agents.len() == 0 { "Start an agent" } else { "Waiting for a session" }, v.style(words(18.0, ui.FACE_SEMIBOLD, k.text)))
+        v.text("cwd", s.cwd, v.style(words(BODY, ui.FACE_REGULAR, k.faint)))
+    }
+}
+
+priv fn title(mut v: ui.View<Msg>, key: str, text: str, k: Ink) {
+    v.text(key, text, v.style(ui.Style { pad: ui.Insets { left: 10.0, top: 14.0, right: 10.0, bottom: 4.0 }, ..words(SMALL, ui.FACE_SEMIBOLD, k.faint) }))
+}
+
+/// `text` in one line that is no wider than `width`.
+priv fn fitted(mut v: ui.View<Msg>, text: str, width: f32, f: ui.Font) -> str {
+    let n: u64 = 60
+    let out = agents.first_line(text, n)
+    while n > 4 && v.measure_text(out, f) > width {
+        n -= 1
+        out = agents.first_line(text, n)
+    }
+    out
+}
+
+/// One line of the sidebar that can be clicked.
+priv fn item(mut v: ui.View<Msg>, ix: u64, text: str, on: bool, mark: Option<ui.Color>, k: Ink, move m: Msg) {
+    v.row_ix(ix, ui.Box { gap: 8.0, align: .Center, style: v.style(ui.Style { clip_children: true, ..pressable(k, if on { k.raised } else { k.side }, 10.0, 6.0) }) }) { mut v =>
+        if mark is .Some(c) { v.rect("mark", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: v.style(ui.Style { bg: .Some(c), radius: 3.5 }) }) }
+        v.text("text", fitted(mut v, text, SIDEBAR - 36.0 - if mark.is_some() { 15.0 } else { 0.0 }, ui.Font.sized(BODY, ui.FACE_REGULAR)), v.style(words(BODY, ui.FACE_REGULAR, if on { k.text } else { k.muted })))
+    }
+    v.on_click(move m)
+}
+
+priv fn sidebar(mut v: ui.View<Msg>, s: State, k: Ink) {
+    v.scroll("side", ui.Box { w: .Fixed { pt: SIDEBAR }, h: .Fill, gap: 1.0, style: v.style(ui.Style { bg: .Some(k.side), pad: ui.Insets.all(8.0) }) }) { mut v =>
+        for a in 0..s.pool.agents.len() {
+            let g = s.pool.agents[a]
+            v.col_at("agent", a, ui.Box { gap: 1.0 }) { mut v =>
+                let state = match g.state {
+                    .Starting => " · starting"
+                    .Ready(_) => ""
+                    .Gone { .. } => " · ended"
+                }
+                title(mut v, "name", "${g.profile.name}$state", k)
+                if g.sign_in && g.state is .Ready(info) {
+                    for w in info.sign_in { v.button_styled("in${w.0}", "Sign in: ${w.1}", quiet(mut v, k), .SignIn { agent: g.key, method: w.0.clone() }) }
+                }
+                for i in 0..s.pool.open.len() {
+                    let c = s.pool.open[i]
+                    if c.agent != g.key { continue }
+                    let mark: Option<ui.Color> = if c.thread.questions.len() > 0 { .Some(k.warn) } else if c.thread.is_running() { .Some(k.accent) } else if c.unread { .Some(k.good) } else { .None }
+                    item(mut v, i, c.thread.shown(), s.pool.current == .Some(i), mark, k, .Look { at: i })
+                }
+                if g.state is .Ready(_) { v.button_styled("new", "+ New session", quiet(mut v, k), .New { agent: g.key }) }
+                let older: u64 = 0
+                for i in 0..g.sessions.len() {
+                    let x = g.sessions[i]
+                    if older == 12 || s.pool.open.any(|c| c.agent == g.key && c.thread.session == x.id) { continue }
+                    if older == 0 { title(mut v, "older", "Earlier", k) }
+                    older += 1
+                    item(mut v, 100_000 + i, x.title ?? x.id, false, .None, k, .Visit { agent: g.key, at: i })
+                }
+            }
+        }
+        title(mut v, "start", "Start an agent", k)
+        for i in 0..s.pool.profiles.agents.len() {
+            let p = s.pool.profiles.agents[i]
+            item(mut v, i, p.name, false, .None, k, .Connect { profile: p.id.clone() })
+        }
+    }
+}

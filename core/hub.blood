@@ -41,7 +41,7 @@ priv fn drop_job(move j: Job) {
 pub fn hub(orders: std.sync.Channel<Order>, out: std.sync.Sink<Heard>, env: Vec<(str, str)>)
     needs {
         std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks
-        Bell, http.HostLookup
+        http.HostLookup
     }
 {
     // A task gets what it owns through here.
@@ -78,7 +78,7 @@ pub fn hub(orders: std.sync.Channel<Order>, out: std.sync.Sink<Heard>, env: Vec<
 priv fn work(move j: Job, out: std.sync.Sink<Heard>, env: Vec<(str, str)>)
     needs {
         std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks
-        Bell, http.HostLookup
+        http.HostLookup
     }
 {
     let Job { agent, profile: p, cwd, inbox } = move j
@@ -98,7 +98,6 @@ priv fn work(move j: Job, out: std.sync.Sink<Heard>, env: Vec<(str, str)>)
         }
     } catch { std.sys.IoError { path, kind } => .Some(if path.len() > 0 { "$path: $kind" } else { "$kind" }) }
     let _ = out.send(Heard { agent, events: [.Disconnected { reason: end }] })
-    Bell.ring()
 }
 
 /// This program's own environment.
@@ -116,7 +115,7 @@ priv fn with(env: Vec<(str, str)>, more: Map<str, str>) -> Vec<str> {
 
 /// Until one side ends it. Gives the reason unless that was this side.
 priv fn talk(mut c: acp.Client, agent: u64, inbox: std.sync.Channel<Request>, out: std.sync.Sink<Heard>) -> Option<str>
-    needs { std.sys.Clock, Bell }
+    needs { std.sys.Clock }
 {
     try {
         let asked = greet(mut c, "agentblood", "0.1.0")?
@@ -133,7 +132,6 @@ priv fn talk(mut c: acp.Client, agent: u64, inbox: std.sync.Channel<Request>, ou
         let .Some(first) = answer else { return .None }
         let l = Link.open(c, first)?
         let _ = out.send(Heard { agent, events: [.Connected(l.info.clone())] })
-        Bell.ring()
         loop {
             let events: Vec<Event> = Vec.new()
             loop {
@@ -151,7 +149,6 @@ priv fn talk(mut c: acp.Client, agent: u64, inbox: std.sync.Channel<Request>, ou
             }
             if events.len() > 0 {
                 if out.send(Heard { agent, events: joined(events) }) is .Err(_) { return .None }
-                Bell.ring()
             } else if !c.is_open() { return .Some("the agent stopped") }
         }
     } catch {

@@ -1,0 +1,198 @@
+/// Where a prompt is written, with what belongs to it: the agent's question, prompts that wait, the
+/// plan, and the session's options. The toolkit's own editor cannot be written in by a program that
+/// is not the toolkit, so keys are turned into changes of [[agents.Draft]] here.
+namespace agentblood
+
+/// The most lines of the prompt on the screen.
+const MOST: u64 = 10
+
+const COMPOSER_PAD: f32 = 12.0
+
+fn composer_id() -> ui.Id { ui.key("root").child("main").child("foot").child("column").child("composer") }
+
+fn foot(mut v: ui.View<Msg>, s: State, i: u64) {
+    let k = ink()
+    let c = s.pool.open[i]
+    v.col("foot", ui.Box { align: .Center, pad: ui.Insets { left: GUTTER, top: 6.0, right: GUTTER, bottom: 12.0 } }) { mut v =>
+        v.col("column", ui.Box { w: .Fixed { pt: s.column() }, gap: 8.0 }) { mut v =>
+            plan(mut v, c.thread, k)
+            for q in c.thread.questions { question(mut v, q, s.column(), k) }
+            queue(mut v, c.queue, k)
+            writer(mut v, s, c.thread.is_running(), k)
+            if s.menu is .Some(id) && c.thread.options.find(|o| o.id == id) is .Some(o) { choices(mut v, o, k) }
+            settings(mut v, c, k)
+        }
+    }
+}
+
+priv fn plan(mut v: ui.View<Msg>, t: agents.Thread, k: Ink) {
+    for p in t.plans {
+        let done: u64 = 0
+        let now: Option<str> = .None
+        for x in p.steps { if x.status is .Done { done += 1 } else if x.status is .Running && now.is_none() { now = .Some(x.text.clone()) } }
+        if p.steps.len() == 0 || done == p.steps.len() { continue }
+        v.row(p.id, ui.Box { gap: 8.0, align: .Center, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+            v.text("count", "Step ${done + 1} of ${p.steps.len()}", v.style(words(SMALL, ui.FACE_MEDIUM, k.muted)))
+            v.text("now", agents.first_line(now ?? "", 90), v.style(words(SMALL, ui.FACE_REGULAR, k.faint)))
+        }
+    }
+}
+
+priv fn question(mut v: ui.View<Msg>, q: agents.Permission, width: f32, k: Ink) {
+    v.col("q${q.request}", ui.Box { gap: 8.0, style: v.style(ui.Style { bg: .Some(k.raised), border: .Some(k.warn), border_w: 1.0, radius: 8.0, pad: ui.Insets.all(12.0) }) }) { mut v =>
+        prose(mut v, "title", q.title, width - 24.0, k.text)
+        if q.about is .Some(x) { prose(mut v, "about", x, width - 24.0, k.muted) }
+        v.row("options", ui.Box { gap: 8.0 }) { mut v =>
+            for o in q.options {
+                let bg = if o.kind.allows() { ui.Color.mix_srgb(k.raised, k.good, 0.25) } else { k.hover }
+                v.button_styled(o.id, o.name, v.style(ui.Style { color: .Some(k.text), font: ui.Font.sized(BODY, ui.FACE_MEDIUM), ..pressable(k, bg, 12.0, 6.0) }), .Answer { request: q.request, option: o.id.clone() })
+            }
+        }
+    }
+}
+
+priv fn queue(mut v: ui.View<Msg>, q: agents.Queue, k: Ink) {
+    for w in q.waiting {
+        v.row("w${w.id}", ui.Box { gap: 8.0, align: .Center, style: v.style(card(k.raised, 12.0, 6.0)) }) { mut v =>
+            v.text("what", if q.paused { "Held" } else { "Next" }, v.style(words(SMALL, ui.FACE_MEDIUM, k.faint)))
+            v.text("text", agents.first_line(w.text, 80), v.style(words(BODY, ui.FACE_REGULAR, k.muted)))
+            v.space()
+            v.button_styled("now", "Send now", quiet(mut v, k), .Steer)
+            v.button_styled("away", "Remove", quiet(mut v, k), .Unqueue { id: w.id })
+        }
+    }
+}
+
+fn quiet(mut v: ui.View<Msg>, k: Ink) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(k.muted), font: ui.Font.sized(SMALL, ui.FACE_REGULAR), hover_bg: .Some(k.hover), bg: .Some(ui.Color.clear()), radius: 6.0, pad: ui.Insets.xy(8.0, 3.0) })
+}
+
+/// Which byte of a line is nearest to `x`; `stops` holds where each character starts, and the end.
+fn nearest(stops: Vec<(u64, f32)>, x: f32) -> u64 {
+    let best = 0
+    for i in 0..stops.len() { if std.f32.abs(stops[i].1 - x) < std.f32.abs(stops[best].1 - x) { best = i } }
+    stops[best].0
+}
+
+/// Where the characters of `text[a..b]` start.
+priv fn stops_of(mut v: ui.View<Msg>, text: str, a: u64, b: u64, f: ui.Font) -> Vec<(u64, f32)> {
+    let out: Vec<(u64, f32)> = [(a, 0.0)]
+    for i in a + 1..b + 1 { if i == b || text.byte(i) & 0xc0 != 0x80 { out.push((i, v.measure_text(text[a..i].clone(), f))) } }
+    out
+}
+
+priv fn writer(mut v: ui.View<Msg>, s: State, running: bool, k: Ink) {
+    let d = s.draft
+    let f = ui.Font.sized(BODY, ui.FACE_REGULAR)
+    let width = s.column() - 2.0 * COMPOSER_PAD
+    let lines = agents.visual(d.text, width - 2.0, |x| v.measure_text(x, f))
+    let on = agents.line_of(lines, d.caret)
+    // The lines around the caret, when there are too many.
+    let first = if on >= MOST { on + 1 - MOST } else { 0 }
+    let end = std.num.min(lines.len(), first + MOST)
+    // One line more on each side, for the arrow keys.
+    let from = if first > 0 { first - 1 } else { 0 }
+    let to = std.num.min(lines.len(), end + 1)
+    let stops: Vec<Vec<(u64, f32)>> = [stops_of(mut v, d.text, lines[n].0, lines[n].1, f) for n in from..to]
+    let focused = s.focused
+    let shown = std.num.max(end - first, 2)
+    let (a, b) = d.selection()
+    let box = ui.Box {
+        h: .Fixed { pt: shown.to_f32() * LINE + 2.0 * COMPOSER_PAD }
+        style: v.style(ui.Style { bg: .Some(k.raised), border: .Some(if focused { k.faint } else { k.line }), border_w: 1.0, radius: 10.0 })
+    }
+    v.stack("composer", box) { mut v =>
+        for n in first..end {
+            let y = COMPOSER_PAD + (n - first).to_f32() * LINE
+            let (la, lb) = lines[n]
+            if a < b && a <= lb && b >= la {
+                let x0 = x_at(stops[n - from], std.num.max(a, la))
+                // A selected end of line shows as a little more.
+                let x1 = x_at(stops[n - from], std.num.min(b, lb)) + if b > lb { 6.0 } else { 0.0 }
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(COMPOSER_PAD + x0, y, x1 - x0, LINE), fill: k.select, radius: 2.0 })
+            }
+            line(mut v, d.text[la..lb].clone(), COMPOSER_PAD, y, width + 4.0, LINE, f, k.text)
+        }
+        if d.text.len() == 0 { line(mut v, if running { "Add to the queue…" } else { "Ask for something…" }, COMPOSER_PAD + 3.0, COMPOSER_PAD, width, LINE, f, k.faint) }
+        if focused {
+            let x = COMPOSER_PAD + x_at(stops[on - from], d.caret)
+            let y = COMPOSER_PAD + (on - first).to_f32() * LINE + 2.0
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, 1.5, LINE - 4.0), fill: k.accent })
+        }
+    }
+    v.on_input { move e => heard(move e, lines, stops, from, first, end, on, d, running) }
+}
+
+priv fn x_at(stops: Vec<(u64, f32)>, at: u64) -> f32 {
+    let x: f32 = 0.0
+    for p in stops { if p.0 <= at { x = p.1 } }
+    x
+}
+
+/// The line that is drawn at `y`.
+fn line_at(y: f32, first: u64, end: u64) -> u64 {
+    if y <= COMPOSER_PAD { return first }
+    std.num.min(first + ((y - COMPOSER_PAD) / LINE).to_u64(), end - 1)
+}
+
+/// What a key or click in the composer means. Messages rather than changes, as drawing changes nothing.
+priv fn heard(move e: ui.InputEvent, lines: Vec<(u64, u64)>, stops: Vec<Vec<(u64, f32)>>, from: u64, first: u64, end: u64, on: u64, d: agents.Draft, running: bool) -> ui.Reply<Msg> {
+    let m = e.mods
+    match e.kind {
+        .Focus => .Send(.Focus { on: true })
+        .Blur => .Send(.Focus { on: false })
+        .Text { text } => .Send(.Write { text: text.clone() })
+        .Down { clicks, .. } => if clicks >= 3 { .Send(.SelectAll) } else { .Send(.Place { at: nearest(stops[line_at(e.y, first, end) - from], e.x - COMPOSER_PAD), select: m.shift }) }
+        .Key { key, .. } => match key {
+            .Enter => if m.shift || m.opt { .Send(.Write { text: "\n" }) } else { .Send(.Submit) }
+            // It comes as a key only, never as text.
+            .Space => .Send(.Write { text: " " })
+            .Backspace => .Send(.Erase { back: if m.cmd { .WordLeft } else { .Left } })
+            .Delete => .Send(.Erase { back: if m.cmd { .WordRight } else { .Right } })
+            .Left => .Send(.Go { to: if m.cmd { .WordLeft } else { .Left }, select: m.shift })
+            .Right => .Send(.Go { to: if m.cmd { .WordRight } else { .Right }, select: m.shift })
+            .Home => .Send(.Go { to: if m.cmd { .Start } else { .LineStart }, select: m.shift })
+            .End => .Send(.Go { to: if m.cmd { .End } else { .LineEnd }, select: m.shift })
+            .Up => if on == 0 { .Send(.Go { to: .Start, select: m.shift }) } else {
+                .Send(.Place { at: nearest(stops[on - 1 - from], x_at(stops[on - from], d.caret)), select: m.shift })
+            }
+            .Down => if on + 1 >= lines.len() { .Send(.Go { to: .End, select: m.shift }) } else {
+                .Send(.Place { at: nearest(stops[on + 1 - from], x_at(stops[on - from], d.caret)), select: m.shift })
+            }
+            .Escape => if running { .Send(.Cancel) } else { .Pass }
+            .Char { ch } => {
+                if !m.cmd { return .Pass }
+                if ch == 97 { .Send(.SelectAll) } else if ch == 99 { .Send(.Copy { cut: false }) } else if ch == 120 { .Send(.Copy { cut: true }) } else if ch == 118 { .Send(.Paste) } else if ch == 122 { .Send(.Undo) } else { .Pass }
+            }
+            _ => .Pass
+        }
+        _ => .Pass
+    }
+}
+
+priv fn choices(mut v: ui.View<Msg>, o: agents.ConfigOption, k: Ink) {
+    v.col("choices", ui.Box { gap: 1.0, style: v.style(card(k.raised, 6.0, 6.0)) }) { mut v =>
+        for i in 0..o.choices.len() {
+            let c = o.choices[i]
+            v.row_ix(i, ui.Box { gap: 10.0, style: v.style(pressable(k, if c.id == o.value { k.hover } else { k.raised }, 10.0, 5.0)) }) { mut v =>
+                v.text("name", c.name, v.style(words(BODY, ui.FACE_MEDIUM, k.text)))
+                if c.about is .Some(x) { v.text("about", agents.first_line(x, 80), v.style(words(SMALL, ui.FACE_REGULAR, k.faint))) }
+            }
+            v.on_click(.Choose { id: o.id.clone(), value: c.id.clone() })
+        }
+    }
+}
+
+priv fn settings(mut v: ui.View<Msg>, c: agents.Conversation, k: Ink) {
+    v.row("options", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+        for o in c.thread.options {
+            let quiet = quiet(mut v, k)
+            if o.choices.len() == 0 {
+                v.button_styled(o.id, "${o.name}: ${if o.value == "true" { "on" } else { "off" }}", quiet, .Choose { id: o.id.clone(), value: if o.value == "true" { "false" } else { "true" } })
+            } else { v.button_styled(o.id, o.shown(), quiet, .Menu { id: o.id.clone() }) }
+        }
+        v.space()
+        if c.thread.context_percent() is .Some(n) { v.text("context", "Context $n%", v.style(words(SMALL, ui.FACE_REGULAR, k.faint))) }
+        if c.thread.is_running() { v.button_styled("stop", "Stop", quiet(mut v, k), .Cancel) }
+    }
+}

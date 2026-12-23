@@ -230,8 +230,8 @@ pub fn Thread.apply(mut t: Thread, u: Update) -> bool {
         .Commands(c) => t.commands = c.clone()
         .Title(x) => x.clone().apply(mut t.title)
         .Usage { used, size, cost } => {
-            used.clone().apply(mut t.used)
-            size.clone().apply(mut t.size)
+            used.apply(mut t.used)
+            size.apply(mut t.size)
             cost.clone().apply(mut t.cost)
         }
         .Compaction { id, status, summary, error } => {

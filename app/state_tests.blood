@@ -1,0 +1,89 @@
+namespace agentblood.tests
+
+fn frame(mut s: agentblood.State, mut view: ui.Scene<agentblood.Msg>) {
+    let sh = ui.FakeShell {}
+    for _ in 0..8 {
+        s.arrange()
+        view.invalidate()
+        let _ = view.step_with(s, mut sh, ui.OutlineText {}, agentblood.draw)
+        if !s.settle(view) { return }
+    }
+}
+
+test "the list starts at its end, and stays there while text arrives" {
+    let s = agentblood.demo("long")
+    let view = ui.Scene.open<agentblood.Msg>(1024, 1100.0, 760.0)
+    defer view.close()
+    frame(mut s, mut view)
+    let rows = s.pool.open[0].rows.rows.len()
+    assert rows > 800
+    assert s.list.shown().end == rows
+    // Only what is on the screen is drawn.
+    assert s.list.shown().end - s.list.shown().first < 30
+    let before = s.list.offset()
+    s.pool.hear(agents.Heard { agent: 1, events: [.Update { session: "demo", update: .Chunk { role: .Agent, message: "z", text: "One more.\n\nAnd another.\n\nAnd a third." } }] })
+    frame(mut s, mut view)
+    assert s.list.len() == rows + 1 && s.list.offset() > before && s.follow
+}
+
+test "scrolling up lets go of the end, and going back takes hold of it" {
+    let s = agentblood.demo("long")
+    let view = ui.Scene.open<agentblood.Msg>(1024, 1100.0, 760.0)
+    defer view.close()
+    frame(mut s, mut view)
+    s.on(.Scroll { by: -2000.0 })
+    assert !s.follow
+    frame(mut s, mut view)
+    let row = s.list.anchor.row
+    s.pool.hear(agents.Heard { agent: 1, events: [.Update { session: "demo", update: .Chunk { role: .Agent, message: "z", text: "One more." } }] })
+    frame(mut s, mut view)
+    assert s.list.anchor.row == row
+    s.on(.Scroll { by: 1_000_000.0 })
+    assert s.follow
+}
+
+test "unfolding a row keeps the place" {
+    let s = agentblood.demo("long")
+    let view = ui.Scene.open<agentblood.Msg>(1024, 1100.0, 760.0)
+    defer view.close()
+    frame(mut s, mut view)
+    s.on(.Scroll { by: -5000.0 })
+    frame(mut s, mut view)
+    let at = s.list.anchor
+    let key = "t:x399"
+    s.on(.Fold { key: key.clone() })
+    frame(mut s, mut view)
+    assert s.is_unfolded(key) && s.list.anchor == at
+    s.on(.Fold { key: key.clone() })
+    assert !s.is_unfolded(key)
+}
+
+test "the composer writes, sends and queues" {
+    let s = agentblood.demo("chat")
+    s.on(.Write { text: "Thanks" })
+    s.on(.Submit)
+    let sent = s.pool.take_orders()
+    assert s.draft.text == "" && s.pool.open[0].thread.is_running()
+    assert sent[sent.len() - 1] == .Tell { agent: 1, request: .Prompt { session: "demo", text: "Thanks" } }
+    s.on(.Write { text: "And then" })
+    s.on(.Submit)
+    assert s.pool.open[0].queue.waiting.len() == 1
+    s.on(.Unqueue { id: s.pool.open[0].queue.waiting[0].id })
+    assert s.draft.text == "And then"
+    s.on(.SelectAll)
+    s.on(.Copy { cut: true })
+    assert s.clip == .Some(.Write("And then")) && s.draft.text == ""
+}
+
+test "without a session nothing is sent, and what was written stays" {
+    let s = agentblood.demo("welcome")
+    s.on(.Write { text: "Hello" })
+    s.on(.Submit)
+    assert s.draft.text == "Hello" && s.pool.take_orders().len() == 0
+}
+
+test "the nearest character to a click" {
+    let stops: Vec<(u64, f32)> = [(4, 0.0), (5, 8.0), (7, 20.0)]
+    assert agentblood.nearest(stops, -5.0) == 4 && agentblood.nearest(stops, 5.0) == 5 && agentblood.nearest(stops, 900.0) == 7
+    assert agentblood.line_at(0.0, 2, 6) == 2 && agentblood.line_at(12.0 + 21.0 * 1.5, 2, 6) == 3 && agentblood.line_at(999.0, 2, 6) == 5
+}

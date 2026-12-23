@@ -1,0 +1,114 @@
+/// The transcript: a list that draws only the rows on the screen, each kept until it changes.
+namespace agentblood
+
+fn timeline(mut v: ui.View<Msg>, s: State, i: u64) {
+    let width = s.column()
+    let t = s.pool.open[i].thread
+    let rows = s.pool.open[i].rows.rows
+    let at = s.list.shown()
+    v.list("list", ui.Box { h: .Fill }, at) { mut v =>
+        for n in at.first..std.num.min(at.end, rows.len()) {
+            let r = rows[n]
+            let open = s.is_unfolded(r.key)
+            // Everything a row looks like depends on.
+            let stamp = (s.epoch << 44) | (r.rev << 13) | (width.to_u64() << 1) | (if open { 1 } else { 0 })
+            if v.begin_memo_prefixed("row", n, stamp) is .Some(g) {
+                v.col("row", ui.Box { align: .Center, pad: ui.Insets { left: GUTTER, top: if n == 0 { 24.0 } else { 7.0 }, right: GUTTER, bottom: if n + 1 == rows.len() { 24.0 } else { 7.0 } } }) { mut v =>
+                    v.col("column", ui.Box { w: .Fixed { pt: width } }) { mut v => row(mut v, s, t, r, width) }
+                }
+                v.end_memo(move g)
+            }
+        }
+    }
+}
+
+priv fn row(mut v: ui.View<Msg>, s: State, t: agents.Thread, r: agents.Row, width: f32) {
+    let k = ink()
+    if r.group is .Some(g) {
+        let open = s.is_unfolded(r.key)
+        let note = if g.current is .Some(c) { plain(c) } else if g.failed > 0 { "${g.failed} failed" } else { "" }
+        let mark = if g.running > 0 { k.accent } else if g.failed > 0 { k.bad } else { k.good }
+        head(mut v, r.key, mark, g.verb, g.detail, note, open)
+        if open {
+            v.col("inside", ui.Box { gap: 2.0, pad: ui.Insets { left: 16.0, top: 4.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                for n in r.first..r.last + 1 {
+                    v.col_ix(n, ui.Box {}) { mut v => tool(mut v, s, t.tools[t.entries[n].tool], width - 16.0) }
+                }
+            }
+        }
+        return
+    }
+    let e = t.entries[r.first]
+    match e.kind {
+        .User => v.col("user", ui.Box { style: v.style(card(k.raised, 14.0, 11.0)) }) { mut v => prose(mut v, "text", e.text, width - 28.0, k.text) }
+        .Agent => prose(mut v, "text", e.text, width, k.text)
+        .Thought => {
+            let open = s.is_unfolded(r.key)
+            head(mut v, r.key, k.faint, "Thought", if open { "" } else { agents.first_line(e.text, 90) }, "", open)
+            if open { v.col("inside", ui.Box { pad: ui.Insets { left: 16.0, top: 4.0, right: 0.0, bottom: 0.0 } }) { mut v => prose(mut v, "text", e.text, width - 16.0, k.muted) } }
+        }
+        .Tool => tool(mut v, s, t.tools[e.tool], width)
+        .Compaction => head(mut v, r.key, k.faint, "Context compacted", e.status, "", false)
+        .Notice => boxed(mut v, e.text, width, k.warn)
+        .Error => boxed(mut v, e.text, width, k.bad)
+    }
+}
+
+priv fn boxed(mut v: ui.View<Msg>, text: str, width: f32, color: ui.Color) {
+    let k = ink()
+    v.col("boxed", ui.Box { style: v.style(ui.Style { bg: .Some(ui.Color.mix_srgb(k.bg, color, 0.12)), radius: 8.0, pad: ui.Insets.xy(14.0, 10.0) }) }) { mut v =>
+        prose(mut v, "text", text, width - 28.0, color)
+    }
+}
+
+/// A line that says what happened, and folds what there is to it.
+priv fn head(mut v: ui.View<Msg>, key: str, mark: ui.Color, verb: str, detail: str, note: str, open: bool) {
+    let k = ink()
+    v.row("head", ui.Box { gap: 8.0, align: .Center, style: v.style(ui.Style { hover_bg: .Some(k.raised), radius: 6.0, pad: ui.Insets.xy(6.0, 4.0) }) }) { mut v =>
+        v.rect("mark", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: v.style(ui.Style { bg: .Some(mark), radius: 3.5 }) })
+        v.text("verb", verb, v.style(words(BODY, ui.FACE_MEDIUM, k.text)))
+        if detail.len() > 0 { v.text("detail", detail, v.style(words(BODY, ui.FACE_REGULAR, k.muted))) }
+        if note.len() > 0 { v.text("note", note, v.style(words(SMALL, ui.FACE_REGULAR, k.faint))) }
+        v.space()
+        v.text("fold", if open { "–" } else { "+" }, v.style(words(BODY, ui.FACE_REGULAR, k.faint)))
+    }
+    v.on_click(.Fold { key: key.clone() })
+}
+
+/// A title in one line, without the marks that some agents put around commands.
+fn plain(title: str) -> str { agents.first_line(title.replace("`", ""), 80) }
+
+priv fn tool(mut v: ui.View<Msg>, s: State, t: agents.Tool, width: f32) {
+    let k = ink()
+    let key = "t:${t.id}"
+    let open = s.is_unfolded(key)
+    let mark = match t.status {
+        .Pending | .Running => k.accent
+        .Done => k.good
+        .Failed => k.bad
+        .Cancelled => k.faint
+    }
+    let note = ""
+    for b in t.blocks { if b is .Diff { added, removed, .. } { note = "+$added −$removed" } }
+    head(mut v, key, mark, plain(if t.title.len() > 0 { t.title } else { t.name ?? "Tool" }), "", note, open)
+    if !open { return }
+    v.col("inside", ui.Box { gap: 6.0, pad: ui.Insets { left: 16.0, top: 4.0, right: 0.0, bottom: 6.0 } }) { mut v =>
+        let w = width - 16.0
+        for i in 0..t.blocks.len() {
+            v.col_ix(i, ui.Box {}) { mut v =>
+                match t.blocks[i] {
+                    .Text(x) => prose(mut v, "text", x, w, k.muted)
+                    .Diff { path, patch, .. } => {
+                        v.text("path", path, v.style(words(SMALL, ui.FACE_MEDIUM, k.muted)))
+                        code_block(mut v, "diff", patch, w, k.side, |x| if x.starts_with("+") { k.good } else if x.starts_with("-") { k.bad } else if x.starts_with("@@") { k.accent } else { k.muted })
+                    }
+                    .Terminal { id } => v.text("terminal", "Terminal $id", v.style(words(SMALL, ui.FACE_REGULAR, k.faint)))
+                    .Session { id } => v.text("session", "Subagent $id", v.style(words(SMALL, ui.FACE_REGULAR, k.faint)))
+                    .Other { kind } => v.text("other", "Cannot show $kind", v.style(words(SMALL, ui.FACE_REGULAR, k.faint)))
+                }
+            }
+        }
+        if t.input is .Some(x) && t.blocks.len() == 0 { code_block(mut v, "input", x, w, k.side, |_s| k.muted) }
+        if t.output is .Some(x) && t.blocks.len() == 0 { code_block(mut v, "output", x, w, k.side, |_s| k.text) }
+    }
+}

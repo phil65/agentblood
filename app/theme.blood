@@ -1,0 +1,62 @@
+/// Colors, fonts and measures. Nothing else in the window names a color or a size of text.
+namespace agentblood
+
+const BODY: f32 = 14.0
+const SMALL: f32 = 12.0
+const LINE: f32 = 21.0
+const CODE: f32 = 12.5
+const CODE_LINE: f32 = 18.0
+const SIDEBAR: f32 = 248.0
+/// The widest a transcript gets; longer lines are hard to read.
+const COLUMN: f32 = 760.0
+const GUTTER: f32 = 24.0
+
+@derive(std.Copy)
+struct Ink {
+    bg: ui.Color
+    side: ui.Color
+    raised: ui.Color
+    hover: ui.Color
+    line: ui.Color
+    text: ui.Color
+    muted: ui.Color
+    faint: ui.Color
+    accent: ui.Color
+    good: ui.Color
+    bad: ui.Color
+    warn: ui.Color
+    select: ui.Color
+}
+
+fn ink() -> Ink {
+    Ink {
+        bg: ui.Color.from_rgb(0x16171a, 1.0)
+        side: ui.Color.from_rgb(0x101113, 1.0)
+        raised: ui.Color.from_rgb(0x212328, 1.0)
+        hover: ui.Color.from_rgb(0x2a2d33, 1.0)
+        line: ui.Color.from_rgb(0x2e3138, 1.0)
+        text: ui.Color.from_rgb(0xe4e6eb, 1.0)
+        muted: ui.Color.from_rgb(0xa0a5b0, 1.0)
+        faint: ui.Color.from_rgb(0x6d7380, 1.0)
+        accent: ui.Color.from_rgb(0x7aa2f7, 1.0)
+        good: ui.Color.from_rgb(0x8fc47f, 1.0)
+        bad: ui.Color.from_rgb(0xf07f86, 1.0)
+        warn: ui.Color.from_rgb(0xe0b56a, 1.0)
+        select: ui.Color.from_rgb(0x7aa2f7, 0.32)
+    }
+}
+
+fn font(look: agents.Look, pt: f32) -> ui.Font {
+    if look.code { ui.Font.sized(pt - 1.0, ui.FACE_MONO) } else if look.bold { ui.Font.sized(pt, ui.FACE_SEMIBOLD) } else { ui.Font.sized(pt, ui.FACE_REGULAR) }
+}
+
+/// Plain text in one color.
+fn words(pt: f32, face: u8, color: ui.Color) -> ui.Style { ui.Style { color: .Some(color), font: ui.Font.sized(pt, face) } }
+
+/// A filled box with round corners.
+fn card(bg: ui.Color, x: f32, y: f32) -> ui.Style { ui.Style { bg: .Some(bg), radius: 8.0, pad: ui.Insets.xy(x, y) } }
+
+/// A card that shows it can be clicked.
+fn pressable(k: Ink, bg: ui.Color, x: f32, y: f32) -> ui.Style {
+    ui.Style { bg: .Some(bg), hover_bg: .Some(k.hover), radius: 6.0, pad: ui.Insets.xy(x, y) }
+}

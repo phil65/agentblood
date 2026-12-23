@@ -1,0 +1,100 @@
+/// Made-up sessions, told to the same core as real ones, to look at the window without an agent.
+namespace agentblood
+
+const SCENES: [str; 4] = ["welcome", "chat", "question", "long"]
+
+priv fn said(mut p: agents.Pool, move u: agents.Update) {
+    p.hear(agents.Heard { agent: 1, events: [.Update { session: "demo", update: move u }] })
+}
+
+priv fn call(id: str, title: str, kind: agents.ToolKind, status: agents.ToolStatus, move blocks: Vec<agents.Block>) -> agents.Update {
+    .Tool(agents.ToolPatch { id: id.clone(), title: .Set(title.clone()), kind: .Set(kind), status: .Set(status), blocks: .Set(blocks) })
+}
+
+const ANSWER: str = "## What was wrong\n\nThe reader took a **partial line** for a whole one, so `parse` was called with half a message whenever a frame ended inside a character. The fix keeps the rest until the next read:\n\n```blood\nlet end = buf.last_index('\\n') else { return .Wait }\nfor line in buf[0..end].split(\"\\n\") { out.push(parse(line)?) }\nbuf.drain(0..end + 1)\n```\n\nThree things changed:\n\n1. `Reader.fill` no longer decodes; it only appends bytes.\n2. Lines are decoded *once they are complete*, see [the framing notes](https://example.com/framing).\n3. A line over 16 MiB is refused, with a test:\n   - for one that ends in time\n   - and for one that never does\n\n> The old behaviour was never documented, so nobody should rely on it.\n"
+
+const DIFF: str = "@@ -41,4 +41,5 @@\n fn Reader.fill(mut r: Reader) {\n-    r.text.push(decode(r.next()))\n+    r.bytes.append(r.next())\n+    if r.bytes.len() > MOST { fail TooLong }\n }"
+
+fn demo(scene: str) -> State {
+    let p = agents.Pool.new(agents.Profiles.usual())
+    let first = p.profiles.agents[0].id.clone()
+    let s = State.new(move p, "/home/me/project")
+    if scene == "welcome" { return s }
+    let _ = s.pool.connect(first, "/home/me/project")
+    s.pool.hear(agents.Heard { agent: 1, events: [
+        .Connected(agents.AgentInfo { name: "demo", version: "1.0", protocol: 2, can: agents.Abilities { list: true, load: true } })
+        .Listed { first: true, more: .None, sessions: [
+            agents.SessionInfo { id: "a", cwd: "/home/me/project", title: .Some("Release notes for 2.4") }
+            agents.SessionInfo { id: "b", cwd: "/home/me/project", title: .Some("Why is the start so slow, and what can be done about it") }
+        ] }
+        .Opened { session: "demo", cwd: "/home/me/project", title: .Some("Broken framing"), commands: Vec.new(), options: [
+            agents.ConfigOption { id: "mode", name: "Mode", value: "ask", choices: [
+                agents.Choice { id: "ask", name: "Ask first", about: .Some("Asks before it changes a file") }
+                agents.Choice { id: "auto", name: "Edit freely", about: .Some("Asks only before it runs a command") }
+            ] }
+            agents.ConfigOption { id: "model", name: "Model", value: "large", choices: [agents.Choice { id: "large", name: "Large" }] }
+            agents.ConfigOption { id: "web", name: "Web", value: "true" }
+        ] }
+    ] })
+    s.pool.prompt(0, "The client drops messages when an answer is long. Can you find out why, and fix it?")
+    said(mut s.pool, .Accepted { message: "p1" })
+    said(mut s.pool, .Chunk { role: .Thought, message: "t", text: "Long answers arrive in several reads. The reader may well decode each one by itself." })
+    said(mut s.pool, .Chunk { role: .Agent, message: "m1", text: "I'll look at how the reader splits what it gets." })
+    said(mut s.pool, call("c1", "Read src/reader.blood", .Read, .Done, Vec.new()))
+    said(mut s.pool, call("c2", "Read src/client.blood", .Read, .Done, Vec.new()))
+    said(mut s.pool, call("c3", "Search for `decode(`", .Search, .Done, Vec.new()))
+    said(mut s.pool, .Chunk { role: .Agent, message: "m2", text: "It decodes every read by itself. A character that is cut in two is lost, and the line with it." })
+    said(mut s.pool, call("c4", "Edit src/reader.blood", .Edit, .Done, [.Diff { path: "src/reader.blood", patch: DIFF, added: 2, removed: 1 }]))
+    s.unfolded.push("t:c4")
+    said(mut s.pool, .Usage { used: .Set(48_200), size: .Set(200_000), cost: .Unchanged })
+    if scene == "question" {
+        said(mut s.pool, .Plan(agents.Plan { id: "p", steps: [
+            agents.Step { text: "Find the cause", status: .Done }
+            agents.Step { text: "Run the tests", status: .Running }
+            agents.Step { text: "Write down what changed", status: .Pending }
+        ] }))
+        said(mut s.pool, .Permission(agents.Permission { request: 7, title: "Run `blood test core`?", about: .Some("It takes about a minute."), options: [
+            agents.PermissionOption { id: "y", name: "Allow", kind: .AllowOnce }
+            agents.PermissionOption { id: "a", name: "Always allow", kind: .AllowAlways }
+            agents.PermissionOption { id: "n", name: "Reject", kind: .RejectOnce }
+        ] }))
+        s.pool.prompt(0, "Then write the release notes, too.")
+        s.draft.insert("Also check that a line may be 16 MiB long at most, and that whoever sends a longer one is told so.\nThe tests for it can go ")
+        s.focused = true
+        return s
+    }
+    said(mut s.pool, .Chunk { role: .Agent, message: "m3", text: ANSWER })
+    if scene == "long" {
+        for i in 0..400 {
+            said(mut s.pool, call("x$i", "Run `test $i`", .Execute, if i % 7 == 0 { .Failed } else { .Done }, Vec.new()))
+            said(mut s.pool, .Chunk { role: .Agent, message: "n$i", text: "Answer number $i.\n\n$ANSWER" })
+        }
+    }
+    said(mut s.pool, .State(.Idle { stop: .None }))
+    s
+}
+
+/// Draws `scene` without a window and writes it to `path`. The file is a PNG.
+fn picture(scene: str, path: str, w: f32, h: f32) -> bool needs { ui.WindowHost } {
+    let s = demo(scene)
+    s.w = w
+    s.h = h
+    let sh = ui.Window.open(w, h, "agentblood", .Dark, ui.SurfaceMode.Headless {})
+    defer sh.close()
+    if !sh.is_open() { return false }
+    let view = ui.Scene.open<Msg>(1024, w, h)
+    defer view.close()
+    // Heights are known only once drawn, and then the rows move.
+    for _ in 0..8 {
+        s.arrange()
+        view.invalidate()
+        let kind = view.step_host_with(s, mut sh, draw)
+        let _ = sh.present_offscreen(mut view, kind, view.wants_frame())
+        if !s.settle(view) { break }
+    }
+    s.arrange()
+    view.invalidate()
+    let kind = view.step_host_with(s, mut sh, draw)
+    let _ = sh.present_offscreen(mut view, kind, view.wants_frame())
+    sh.screenshot(path)
+}

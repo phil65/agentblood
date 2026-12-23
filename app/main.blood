@@ -1,3 +1,151 @@
+/// The program: a window on one side, the hub with the agents on the other.
+///
+///     agentblood [--cwd DIR] [--agent ID] [--demo SCENE] [--shot FILE [--size WxH]]
+///
+/// `--demo` shows a made-up session, `--shot` writes it as a PNG instead of opening a window.
 namespace agentblood
 
-pub fn main() -> u8 { 0 }
+@derive(std.Copy, std.Eq)
+enum Win { Main }
+
+struct Options {
+    cwd: str
+    agent: Option<str> = .None
+    demo: Option<str> = .None
+    shot: Option<str> = .None
+    w: f32 = 1100.0
+    h: f32 = 760.0
+}
+
+/// How long the window waits before it looks for something from the agents, while one is at work and
+/// otherwise. It would rather be woken, but on Linux Blood's windows cannot wait for anything else
+/// than input yet (https://github.com/anomalyco/blood/issues/782).
+const BUSY_MS: u64 = 20
+
+const IDLE_MS: u64 = 100
+
+priv fn options() -> Option<Options> needs { std.sys.Env } {
+    let o = Options { cwd: std.sys.Env.var("PWD") ?? "/" }
+    let args = std.os.args()
+    let i: u64 = 0
+    while i + 1 < args.len() {
+        let x = args[i + 1].clone()
+        match args[i] {
+            "--cwd" => o.cwd = x
+            "--agent" => o.agent = .Some(x)
+            "--demo" => o.demo = .Some(x)
+            "--shot" => o.shot = .Some(x)
+            "--size" => {
+                let parts: Vec<str> = [p.clone() for p in x.split("x")]
+                if parts.len() != 2 { return .None }
+                let .Some(w) = (try parts[0].parse_u64()).ok() else { return .None }
+                let .Some(h) = (try parts[1].parse_u64()).ok() else { return .None }
+                o.w = w.to_f32()
+                o.h = h.to_f32()
+            }
+            _ => return .None
+        }
+        i += 2
+    }
+    if i < args.len() { .None } else { .Some(o) }
+}
+
+/// Runs until the window is closed.
+priv fn window(mut s: State, orders: std.sync.Channel<agents.Order>, heard: std.sync.Channel<agents.Heard>) -> bool
+    needs { ui.WindowHost }
+{
+    let r = ui.app.Runner.open<Win, Msg>()
+    defer r.close()
+    let ready = false
+    let w = s.w
+    let h = s.h
+    loop {
+        for x in move s.pool.take_orders() { let _ = orders.send(move x) }
+        s.arrange()
+        r.set_idle_wait_ms(if s.is_busy() { BUSY_MS } else { IDLE_MS })
+        let go = r.next(
+            mut s
+            |_s, mut sh| {
+                sh.window(.Main, "agentblood", w, h)
+                sh.on_close(.Quit)
+                sh.on_change { i => .Resized { w: i.w, h: i.h } }
+            }
+            |_w, st, mut v| draw(st, mut v)
+            |mut st, move m, mut cmds| {
+                if m is .Quit { cmds.quit() }
+                if m is .Resized { .. } { ready = true }
+                st.on(move m)
+                st.arrange()
+            }
+        )
+        if !go { return ready }
+        let news = false
+        while heard.try_recv() is .Ok(x) {
+            s.pool.hear(x)
+            news = true
+        }
+        if std.mem.take(mut s.clip) is .Some(c) {
+            let _ = r.with_window(.Main) { mut sh =>
+                match c {
+                    .Write(text) => { let _ = sh.clipboard_write(text) }
+                    .Read => if sh.clipboard_read() is .Some(text) { s.draft.insert(text) }
+                }
+            }
+            news = true
+        }
+        if r.find_slot(.Main) is .Some(ix) && r.take_slot(ix) is .Some(slot) {
+            if s.settle(slot.session.scene) { news = true }
+            let there = slot.session.scene.rect_of(composer_id()).is_some()
+            r.restore_slot(ix, move slot)
+            if there && s.wants_focus {
+                s.wants_focus = false
+                let _ = r.send(mut s, .Main, .Nothing) { mut _st, move _m, mut cmds => cmds.focus(composer_id()) }
+                news = true
+            }
+        }
+        if news { r.invalidate(.Main) }
+    }
+}
+
+priv fn run(o: Options) -> u8
+    needs {
+        std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots
+        std.tasks.Tasks, http.HostLookup, ui.WindowHost
+    }
+    fails { std.sys.IoError, agents.ProfileError }
+{
+    if o.shot is .Some(path) { return if picture(o.demo ?? "chat", path, o.w, o.h) { 0 } else { 2 } }
+    let s = if o.demo is .Some(d) { demo(d) } else { State.new(agents.Pool.new(agents.Profiles.load("${agents.config_dir()}/agents.json")?), o.cwd) }
+    s.w = o.w
+    s.h = o.h
+    if o.agent is .Some(a) { let _ = s.pool.connect(a, o.cwd) }
+    // A demo's agents do not exist.
+    if o.demo.is_some() { let _ = s.pool.take_orders() }
+    let orders: std.sync.Channel<agents.Order> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move orders)
+    let heard: std.sync.Channel<agents.Heard> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move heard)
+    let out = heard.sink()
+    defer std.sync.Sink.release(move out)
+    let env = agents.environment()
+    scope {
+        let task = fork { agents.hub(orders, out, env) }
+        let ok = window(mut s, orders, heard)
+        orders.close()
+        std.tasks.Task.join_ok(move task)
+        if ok { 0 } else { 2 }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, ui.WindowHost } {
+        let .Some(o) = options() else {
+            std.sys.Stdio.eprintln("usage: agentblood [--cwd DIR] [--agent ID] [--demo SCENE] [--shot FILE [--size WxH]]")
+            return 2
+        }
+        try { run(o)? } catch {
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$path: $kind"); 1 }
+            agents.ProfileError.Broken { path, why } => { std.sys.Stdio.eprintln("$path: $why"); 1 }
+        }
+    }
+}

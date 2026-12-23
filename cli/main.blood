@@ -92,7 +92,7 @@ fn turn(mut p: agents.Pool, o: Options, orders: std.sync.Channel<agents.Order>, 
 fn run(o: Options) -> u8
     needs {
         std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots
-        std.tasks.Tasks, agents.Bell, http.HostLookup
+        std.tasks.Tasks, http.HostLookup
     }
     fails { std.sys.IoError, agents.ProfileError }
 {
@@ -117,7 +117,7 @@ fn run(o: Options) -> u8
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, agents.Bell.Silent } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
         let .Some(o) = options() else {
             std.sys.Stdio.eprintln("usage: agentblood-cli [--cwd DIR] [--allow] AGENT PROMPT")
             return 2
