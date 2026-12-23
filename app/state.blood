@@ -18,7 +18,8 @@ pub enum Msg {
     Visit { agent: u64, at: u64 }
     Answer { request: u64, option: str }
     Cancel
-    Steer
+    /// Sends a waiting prompt now.
+    Steer { id: u64 }
     Unqueue { id: u64 }
     /// Opens or closes the choices of an option.
     Menu { id: str }
@@ -78,7 +79,7 @@ pub fn State.is_unfolded(s: State, key: str) -> bool { s.unfolded.any(|k| k == k
 
 pub fn State.on(mut s: State, move m: Msg) {
     // Whoever has clicked something goes on writing.
-    if m is .Fold { .. } | .Look { .. } | .Answer { .. } | .Cancel | .Steer | .Unqueue { .. } | .Choose { .. } | .Dismiss { s.wants_focus = true }
+    if m is .Fold { .. } | .Look { .. } | .Answer { .. } | .Cancel | .Steer { .. } | .Unqueue { .. } | .Choose { .. } | .Dismiss { s.wants_focus = true }
     match m {
         .Nothing | .Quit => {}
         .Resized { w, h } => {
@@ -105,7 +106,7 @@ pub fn State.on(mut s: State, move m: Msg) {
         }
         .Answer { request, option } => if s.pool.current is .Some(i) { s.pool.answer(i, request, .Some(option)) }
         .Cancel => if s.pool.current is .Some(i) { s.pool.cancel(i) }
-        .Steer => if s.pool.current is .Some(i) { s.pool.steer(i) }
+        .Steer { id } => if s.pool.current is .Some(i) { s.pool.steer(i, id) }
         .Unqueue { id } => if s.pool.current is .Some(i) {
             // Its text comes back unless something else is being written.
             let gone = s.pool.open[i].queue.remove(id)
@@ -132,9 +133,11 @@ pub fn State.on(mut s: State, move m: Msg) {
         }
         .Paste => s.clip = .Some(.Read)
         .Submit => if s.pool.current is .Some(i) {
-            let text = s.draft.take()
-            s.pool.prompt(i, text)
-            s.follow = true
+            // What cannot be sent stays to be copied.
+            if s.pool.prompt(i, s.draft.text.clone()) {
+                let _ = s.draft.take()
+                s.follow = true
+            }
         }
     }
 }
@@ -164,7 +167,7 @@ pub fn State.arrange(mut s: State) {
     let now = (s.pool.open[i].agent, s.pool.open[i].thread.session.clone())
     let other = s.listed != .Some(now.clone())
     let n = s.pool.open[i].rows.rows.len()
-    if other || n < s.list.len() || n > s.list.rows.each.len() || (s.pool.open[i].rows.shape != s.shape && n == s.list.len()) {
+    if other || n < s.list.len() || n > s.list.rows.each.len() || s.pool.open[i].rows.shape != s.shape {
         // Known heights stay; the others are guesses until they are drawn.
         let heights: Vec<i64> = Vec.new()
         let heads: Vec<bool> = Vec.new()

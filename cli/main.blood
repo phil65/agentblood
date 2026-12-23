@@ -24,7 +24,7 @@ fn options() -> Option<Options> needs { std.sys.Env } {
         } else if o.agent.len() == 0 { o.agent = args[i].clone() } else if o.prompt.len() == 0 { o.prompt = args[i].clone() } else { return .None }
         i += 1
     }
-    if o.prompt.len() == 0 { .None } else { .Some(o) }
+    if o.prompt.trim_view().len() == 0 || o.agent.trim_view().len() == 0 { .None } else { .Some(o) }
 }
 
 /// The profile for `agent`, which need not be a known one.
@@ -70,11 +70,15 @@ fn turn(mut p: agents.Pool, o: Options, orders: std.sync.Channel<agents.Order>, 
         p.hear(h)
         for problem in p.problems { std.sys.Stdio.eprintln(problem) }
         if p.problems.len() > 0 && p.open.len() == 0 { return 1 }
+        if p.open.len() == 0 && p.agents[0].state is .Gone { .. } {
+            std.sys.Stdio.eprintln("the agent ended before there was a session")
+            return 1
+        }
         p.problems.clear()
         if p.open.len() == 0 { continue }
         if !sent && p.current.is_some() {
             sent = true
-            p.prompt(0, o.prompt)
+            let _ = p.prompt(0, o.prompt)
             continue
         }
         for q in p.open[0].thread.questions.clone() {

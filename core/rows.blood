@@ -144,7 +144,8 @@ pub fn label(kinds: Vec<Work>) -> (str, str) {
 /// The rows of one thread, kept up to date with little work: a new token redoes the last row only.
 pub struct Rows {
     pub rows: Vec<Row> = Vec.new()
-    /// Goes up when a row is added, removed or replaced by another one.
+    /// Goes up when a row that was there is gone, or another one is in its place; not for a new one
+    /// at the end.
     pub shape: u64 = 0
     priv seen: u64 = 0
     priv count: u64 = 0
@@ -175,7 +176,7 @@ pub fn Rows.update(mut r: Rows, t: Thread) {
         let row = row_at(t, at)
         at = row.last + 1
         // `old` is in reverse.
-        if (try old.pop()) is .Ok(k) { if k != row.key { same = false } } else { same = false }
+        if (try old.pop()) is .Ok(k) && k != row.key { same = false }
         r.rows.push(row)
     }
     if !same || old.len() > 0 { r.shape += 1 }

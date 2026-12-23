@@ -7,9 +7,9 @@ fn line(mut v: ui.View<Msg>, text: str, x: f32, y: f32, w: f32, h: f32, f: ui.Fo
     let _ = v.paint_text(text, ui.PaintText { at: ui.Rect.new(x, y, w, h), color, font: f })
 }
 
-/// Text in a fixed width, broken where the line ends; `ends` says the color of a line.
+/// Where the lines of `text` start and end when a character is `advance` wide.
 fn code_lines(text: str, width: f32, advance: f32) -> Vec<(u64, u64)> {
-    agents.visual(text, width, |s| if s.byte(0) < 0x80 { advance } else { advance * 2.0 })
+    agents.visual(text, width, |s| std.text.str_width(s).to_f32() * advance)
 }
 
 /// How wide a character of code is.

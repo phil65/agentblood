@@ -52,12 +52,20 @@ priv fn question(mut v: ui.View<Msg>, q: agents.Permission, width: f32, k: Ink) 
 }
 
 priv fn queue(mut v: ui.View<Msg>, q: agents.Queue, k: Ink) {
+    if q.urgent is .Some(u) {
+        v.row("urgent", ui.Box { gap: 8.0, align: .Center, style: v.style(card(k.raised, 12.0, 6.0)) }) { mut v =>
+            v.text("what", "Sending", v.style(words(SMALL, ui.FACE_MEDIUM, k.accent)))
+            v.text("text", agents.first_line(u.text, 80), v.style(words(BODY, ui.FACE_REGULAR, k.muted)))
+            v.space()
+            v.button_styled("away", "Remove", quiet(mut v, k), .Unqueue { id: u.id })
+        }
+    }
     for w in q.waiting {
         v.row("w${w.id}", ui.Box { gap: 8.0, align: .Center, style: v.style(card(k.raised, 12.0, 6.0)) }) { mut v =>
             v.text("what", if q.paused { "Held" } else { "Next" }, v.style(words(SMALL, ui.FACE_MEDIUM, k.faint)))
             v.text("text", agents.first_line(w.text, 80), v.style(words(BODY, ui.FACE_REGULAR, k.muted)))
             v.space()
-            v.button_styled("now", "Send now", quiet(mut v, k), .Steer)
+            v.button_styled("now", "Send now", quiet(mut v, k), .Steer { id: w.id })
             v.button_styled("away", "Remove", quiet(mut v, k), .Unqueue { id: w.id })
         }
     }
@@ -175,10 +183,10 @@ priv fn choices(mut v: ui.View<Msg>, o: agents.ConfigOption, k: Ink) {
         for i in 0..o.choices.len() {
             let c = o.choices[i]
             v.row_ix(i, ui.Box { gap: 10.0, style: v.style(pressable(k, if c.id == o.value { k.hover } else { k.raised }, 10.0, 5.0)) }) { mut v =>
+                v.on_click(.Choose { id: o.id.clone(), value: c.id.clone() })
                 v.text("name", c.name, v.style(words(BODY, ui.FACE_MEDIUM, k.text)))
                 if c.about is .Some(x) { v.text("about", agents.first_line(x, 80), v.style(words(SMALL, ui.FACE_REGULAR, k.faint))) }
             }
-            v.on_click(.Choose { id: o.id.clone(), value: c.id.clone() })
         }
     }
 }

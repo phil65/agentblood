@@ -37,9 +37,9 @@ test "an agent that is ready gets a session" {
 test "a prompt while a turn runs waits for its end" {
     let p = working()
     assert p.current == .Some(0)
-    p.prompt(0, "one")
-    p.prompt(0, "two")
-    p.prompt(0, "  ")
+    let _ = p.prompt(0, "one")
+    let _ = p.prompt(0, "two")
+    let _ = p.prompt(0, "  ")
     assert prompts(p.take_orders()) == "one"
     say(mut p, .Accepted { message: "u" })
     say(mut p, .State(.Idle { stop: .None }))
@@ -48,16 +48,16 @@ test "a prompt while a turn runs waits for its end" {
 
 test "stopping keeps what waits, steering sends it" {
     let p = working()
-    p.prompt(0, "one")
+    let _ = p.prompt(0, "one")
     say(mut p, .State(.Running))
-    p.prompt(0, "two")
+    let _ = p.prompt(0, "two")
     p.cancel(0)
     assert prompts(p.take_orders()) == "one <cancel>"
     say(mut p, .State(.Idle { stop: .Some("cancelled") }))
     assert prompts(p.take_orders()) == "" && p.open[0].queue.waiting.len() == 1
-    p.prompt(0, "three")
+    let _ = p.prompt(0, "three")
     say(mut p, .State(.Running))
-    p.steer(0)
+    p.steer(0, p.open[0].queue.waiting[0].id)
     assert prompts(p.take_orders()) == "three <cancel>"
     say(mut p, .State(.Idle { stop: .Some("cancelled") }))
     assert prompts(p.take_orders()) == "two"
@@ -65,8 +65,8 @@ test "stopping keeps what waits, steering sends it" {
 
 test "a prompt that fails ends the turn and keeps the rest" {
     let p = working()
-    p.prompt(0, "one")
-    p.prompt(0, "two")
+    let _ = p.prompt(0, "one")
+    let _ = p.prompt(0, "two")
     let _ = p.take_orders()
     p.hear(agents.Heard { agent: 1, events: [.Failed { doing: .Prompt, session: .Some("s"), error: "no", sign_in: false }] })
     assert !p.open[0].thread.is_running() && p.open[0].queue.paused && prompts(p.take_orders()) == ""
@@ -75,7 +75,7 @@ test "a prompt that fails ends the turn and keeps the rest" {
 
 test "a lost connection leaves the session to be read" {
     let p = working()
-    p.prompt(0, "one")
+    let _ = p.prompt(0, "one")
     p.hear(agents.Heard { agent: 1, events: [.Disconnected { reason: .Some("the agent stopped") }] })
     assert p.open.len() == 1 && !p.open[0].thread.is_running() && p.problems.len() == 1
     assert p.agents[0].state is .Gone { .. }
@@ -109,4 +109,35 @@ test "events of an unknown agent are nobody's" {
     let p = working()
     p.hear(agents.Heard { agent: 9, events: [.Update { session: "s", update: .Notice { text: "x" } }] })
     assert p.open[0].thread.entries.len() == 0
+}
+
+test "a session whose agent is gone takes no prompts" {
+    let p = working()
+    p.hear(agents.Heard { agent: 1, events: [.Disconnected { reason: .None }] })
+    assert !p.prompt(0, "one")
+    assert !p.open[0].thread.is_running() && p.open[0].thread.entries.len() == 0
+    assert p.take_orders().len() == 0 && p.problems.len() == 1
+}
+
+test "a closed session does not come back by itself, and its questions are answered" {
+    let p = working()
+    let _ = p.prompt(0, "one")
+    p.close(0)
+    let _ = p.take_orders()
+    say(mut p, .Chunk { role: .Agent, message: "m", text: "late" })
+    say(mut p, .Permission(agents.Permission { request: 4, title: "May I?", options: Vec.new() }))
+    assert p.open.len() == 0
+    assert p.take_orders() == [.Tell { agent: 1, request: .Answer { session: "s", request: 4, option: .None } }]
+    // Asked for, it does.
+    p.hear(agents.Heard { agent: 1, events: [.Loading { session: "s", cwd: "/w", title: .None }] })
+    say(mut p, .Chunk { role: .Agent, message: "m", text: "old" })
+    assert p.open.len() == 1 && p.open[0].thread.entries.len() == 1
+}
+
+test "nothing is steered into a history that is still arriving" {
+    let p = working()
+    p.hear(agents.Heard { agent: 1, events: [.Loading { session: "s", cwd: "/w", title: .None }] })
+    let _ = p.prompt(0, "one")
+    p.steer(0, p.open[0].queue.waiting[0].id)
+    assert p.take_orders().len() == 0 && p.open[0].queue.waiting.len() == 1
 }

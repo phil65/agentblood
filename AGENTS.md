@@ -10,8 +10,8 @@ Desktop client for ACP agents in Blood. Read `docs/architecture.md` first.
 - A row's memo stamp (`app/timeline.blood`) must hold everything its look depends on.
 - Do not open test windows on somebody's desktop: use `--shot`, or Xvfb with the software renderer
   (`VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json`).
-- The `acp` dependency points at a local clone until acp-blood keeps its programs in a package of
-  their own (Blood refuses a dependency with a `main`). It must be the GitHub URL before a push.
+- Programs (`main`) never go into `core/`: Blood refuses a dependency that has one.
+- `acp-blood` and `mcp-blood` are the owner's too: problems in them are fixed there, not here.
 
 ## Specs
 

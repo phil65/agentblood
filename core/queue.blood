@@ -40,10 +40,14 @@ pub fn Queue.calm(mut q: Queue) {
     if move u is .Some(w) { q.waiting.insert(0, w) ?? () }
 }
 
-/// The first prompt, to send now. While a turn is running it is `.None`; cancel the turn then, and
-/// [[Queue.idle]] gives the prompt.
-pub fn Queue.now(mut q: Queue, running: bool) -> Option<Queued> {
-    if q.urgent.is_none() { q.urgent = (try q.waiting.remove(0)).ok() }
+/// The prompt `id`, to send now. While a turn is running it is `.None`; cancel the turn then, and
+/// [[Queue.idle]] gives the prompt. One that was urgent before waits first in line again.
+pub fn Queue.now(mut q: Queue, id: u64, running: bool) -> Option<Queued> {
+    if q.waiting.find_index(|w| w.id == id) is .Some(i) {
+        let found = (try q.waiting.remove(i)).ok()
+        q.calm()
+        q.urgent = move found
+    }
     if running { .None } else { std.mem.take(mut q.urgent) }
 }
 

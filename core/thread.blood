@@ -49,6 +49,8 @@ pub struct Thread {
     pub activity: Activity = .Idle { stop: .None }
     /// A prompt is on its way; being idle does not count until the agent has it.
     priv sending: bool = false
+    /// The prompt of this turn, until the agent has given it an ID.
+    priv unbound: Option<u64> = .None
     /// Its history is still arriving.
     pub replaying: bool = false
     pub questions: Vec<Permission> = Vec.new()
@@ -116,7 +118,7 @@ priv fn Thread.add(mut t: Thread, move e: Entry) -> u64 {
 
 /// Shows a prompt before the agent has it.
 pub fn Thread.prompt(mut t: Thread, text: str) {
-    let _ = t.add(Entry { kind: .User, text: text.clone(), own: true })
+    t.unbound = .Some(t.add(Entry { kind: .User, text: text.clone(), own: true }))
     t.activity = .Running
     t.sending = true
 }
@@ -131,6 +133,7 @@ pub fn Thread.fail(mut t: Thread, why: str, ends: bool) {
 pub fn Thread.stop(mut t: Thread) {
     t.activity = .Idle { stop: .None }
     t.sending = false
+    t.unbound = .None
     t.questions.clear()
     for i in 0..t.entries.len() {
         if !(t.entries[i].kind is .Tool) { continue }
@@ -146,8 +149,8 @@ priv fn role_kind(r: Role) -> EntryKind {
     match r { .User => .User, .Agent => .Agent, .Thought => .Thought }
 }
 
-/// Where the message is. A user's message with an unknown ID is the oldest prompt from here that has
-/// none yet, if there is one.
+/// Where the message is. A user's message with an unknown ID is this turn's prompt, if that has
+/// none yet.
 priv fn Thread.message(mut t: Thread, role: Role, id: str) -> u64 {
     // Thoughts and answers may share an ID.
     let key = "${role_mark(role)}$id"
@@ -162,9 +165,9 @@ priv fn role_mark(r: Role) -> str {
     match r { .User => "u", .Agent => "a", .Thought => "t" }
 }
 
-/// Gives the oldest prompt without an ID this one.
+/// Gives the prompt of this turn its ID.
 priv fn Thread.bind(mut t: Thread, id: str) -> Option<u64> {
-    let .Some(i) = t.entries.find_index(|e| e.own && e.id.len() == 0) else { return .None }
+    let .Some(i) = std.mem.take(mut t.unbound) else { return .None }
     t.entries[i].id = id.clone()
     t.messages.insert("u$id", i)
     .Some(i)

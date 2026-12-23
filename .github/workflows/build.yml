@@ -1,0 +1,34 @@
+name: Build
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    env:
+      # Draws the pictures without a graphics card.
+      VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.json
+    steps:
+      - uses: actions/checkout@v7
+      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.19
+      - name: Install what Blood's ui needs
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy libwayland-dev libxcb1-dev libxcb-randr0-dev libxkbcommon-dev \
+            libfreetype-dev libharfbuzz-dev libfontconfig-dev libdbus-1-dev fonts-noto-core fonts-dejavu-core \
+            mesa-vulkan-drivers
+          curl -fsSL -o /tmp/wgpu.zip https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-x86_64-release.zip
+          sudo unzip -q /tmp/wgpu.zip -d /usr/local
+          sudo ldconfig
+          ls /usr/share/vulkan/icd.d
+      - run: tools/vendor-ui.sh
+      - run: blood pkg fetch
+      - run: tools/check.sh
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: pictures
+          path: build/*.png

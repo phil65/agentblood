@@ -114,8 +114,7 @@ test "tool calls that follow each other are one row" {
     let shape = r.shape
     let _ = t.apply(call("a", "Read x", .Read, .Done))
     r.update(t)
-    assert keys(r) == "e0 ta" && r.shape > shape
-    shape = r.shape
+    assert keys(r) == "e0 ta" && r.shape == shape
     let _ = t.apply(call("b", "grep y", .Search, .Running))
     r.update(t)
     // The row takes the call in, so the list keeps its shape.
@@ -129,7 +128,7 @@ test "tool calls that follow each other are one row" {
     // An old call turns out to be a subagent, which stands alone.
     let _ = t.apply(.ToolBlock { id: "b", block: .Session { id: "child" } })
     r.update(t)
-    assert keys(r) == "e0 ta tb e3 tc" && r.rows[1].group.is_none()
+    assert keys(r) == "e0 ta tb e3 tc" && r.rows[1].group.is_none() && r.shape > shape
 }
 
 /// Rows kept up to date in any steps are the rows made at once.
@@ -186,16 +185,18 @@ test "the queue sends one prompt per turn, the urgent one first" {
     let b = q.add("b")
     let _ = q.add("c")
     assert q.idle() is .Some(x) && x.text == "a"
-    assert q.now(true).is_none() && q.urgent is .Some(u) && u.id == b
+    assert q.now(b, true).is_none() && q.urgent is .Some(u) && u.id == b
     q.pause()
     assert q.idle().is_none() && q.waiting[0].text == "b"
-    assert q.now(true).is_none()
+    let c = q.waiting[1].id
+    assert q.now(c, true).is_none() && q.now(b, true).is_none()
+    assert q.urgent is .Some(u) && u.id == b && q.waiting[0].id == c
     // Urgent ones go even when the rest is paused.
     assert q.idle() is .Some(x) && x.text == "b"
     assert q.idle().is_none()
     q.resume()
     assert q.idle() is .Some(x) && x.text == "c"
-    assert q.idle().is_none() && q.now(false).is_none()
+    assert q.idle().is_none() && q.now(b, false).is_none()
 }
 
 fn said(t: str) -> agents.Event { .Update { session: "s", update: chunk(.Agent, "m", t) } }
@@ -209,4 +210,14 @@ test "profiles" {
     let p = agents.Profiles.read("{\"agents\":[{\"id\":\"a\",\"name\":\"A\",\"command\":\"x\",\"env\":{\"K\":\"V\"}}]}")?
     assert p.agents.len() == 1 && p.agents[0].args.len() == 0 && p.agents[0].env.get_str("K")? == "V"
     assert (try agents.Profiles.read("[]")).is_err()
+}
+
+test "a prompt that failed does not take the next one's ID" {
+    let t = thread()
+    t.prompt("first")
+    t.fail("no", true)
+    t.prompt("second")
+    let _ = t.apply(.Accepted { message: "u2" })
+    let _ = t.apply(.Text { role: .User, message: "u2", text: .Set("second") })
+    assert t.entries[0].text == "first" && t.entries[0].id == "" && t.entries[2].id == "u2"
 }

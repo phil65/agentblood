@@ -11,9 +11,10 @@ fn timeline(mut v: ui.View<Msg>, s: State, i: u64) {
             let r = rows[n]
             let open = s.is_unfolded(r.key)
             // Everything a row looks like depends on.
-            let stamp = (s.epoch << 44) | (r.rev << 13) | (width.to_u64() << 1) | (if open { 1 } else { 0 })
+            let last = n + 1 == rows.len()
+            let stamp = (s.epoch << 44) | (r.rev << 14) | (width.to_u64() << 2) | (if open { 2 } else { 0 }) | (if last { 1 } else { 0 })
             if v.begin_memo_prefixed("row", n, stamp) is .Some(g) {
-                v.col("row", ui.Box { align: .Center, pad: ui.Insets { left: GUTTER, top: if n == 0 { 24.0 } else { 7.0 }, right: GUTTER, bottom: if n + 1 == rows.len() { 24.0 } else { 7.0 } } }) { mut v =>
+                v.col_at("row", n, ui.Box { align: .Center, pad: ui.Insets { left: GUTTER, top: if n == 0 { 24.0 } else { 7.0 }, right: GUTTER, bottom: if last { 24.0 } else { 7.0 } } }) { mut v =>
                     v.col("column", ui.Box { w: .Fixed { pt: width } }) { mut v => row(mut v, s, t, r, width) }
                 }
                 v.end_memo(move g)
@@ -65,6 +66,8 @@ priv fn boxed(mut v: ui.View<Msg>, text: str, width: f32, color: ui.Color) {
 priv fn head(mut v: ui.View<Msg>, key: str, mark: ui.Color, verb: str, detail: str, note: str, open: bool) {
     let k = ink()
     v.row("head", ui.Box { gap: 8.0, align: .Center, style: v.style(ui.Style { hover_bg: .Some(k.raised), radius: 6.0, pad: ui.Insets.xy(6.0, 4.0) }) }) { mut v =>
+        // Before the first child: it belongs to what was declared last.
+        v.on_click(.Fold { key: key.clone() })
         v.rect("mark", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: v.style(ui.Style { bg: .Some(mark), radius: 3.5 }) })
         v.text("verb", verb, v.style(words(BODY, ui.FACE_MEDIUM, k.text)))
         if detail.len() > 0 { v.text("detail", detail, v.style(words(BODY, ui.FACE_REGULAR, k.muted))) }
@@ -72,7 +75,6 @@ priv fn head(mut v: ui.View<Msg>, key: str, mark: ui.Color, verb: str, detail: s
         v.space()
         v.text("fold", if open { "–" } else { "+" }, v.style(words(BODY, ui.FACE_REGULAR, k.faint)))
     }
-    v.on_click(.Fold { key: key.clone() })
 }
 
 /// A title in one line, without the marks that some agents put around commands.

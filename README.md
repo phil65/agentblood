@@ -8,6 +8,8 @@ A small desktop window for coding agents that speak the
 It starts agents as programs or reaches them over HTTP and WebSocket, shows several sessions at
 once, folds tool calls, shows diffs, asks for permission, and lets prompts wait while a turn runs.
 
+![A session with a folded tool call, a diff and an answer](docs/chat.png)
+
 ## Build
 
 Needs Blood 0.0.19, and on Linux what [its `ui` package lists](https://github.com/anomalyco/blood/tree/v0.0.19/pkg/ui#install):
@@ -49,3 +51,7 @@ and opencode.
 | Ctrl+Q | quit |
 
 What is inside: [docs/architecture.md](docs/architecture.md).
+
+## License
+
+MIT

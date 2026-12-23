@@ -58,6 +58,36 @@ test "unfolding a row keeps the place" {
     assert !s.is_unfolded(key)
 }
 
+test "a click anywhere on a row is for that row" {
+    let s = agentblood.demo("chat")
+    s.unfolded.clear()
+    let view = ui.Scene.open<agentblood.Msg>(1024, 1100.0, 760.0)
+    defer view.close()
+    frame(mut s, mut view)
+    let list = ui.key("root").child("main").child("list")
+    let hit: Vec<str> = Vec.new()
+    for n in 0..s.pool.open[0].rows.rows.len() {
+        let .Some(r) = view.rect_of(list.child("row").index(n).child("column").child("head")) else { continue }
+        // Far from any text.
+        let .Some(p) = view.pick(.Control, r.x + r.w * 0.8, r.y + r.h * 0.5) else { continue }
+        view.dispatch_pick_with(mut s, p, agentblood.draw) { mut st, move m, move c =>
+            st.on(move m)
+            c
+        }
+        hit.append_cloned(s.unfolded)
+        s.unfolded.clear()
+        s.epoch += 1
+        frame(mut s, mut view)
+    }
+    assert std.text.join(hit, " ") == "e1 tc1 t:c4"
+}
+
+test "code is broken where the line ends" {
+    let lines = agentblood.code_lines("a bbbbbbbbbccccccccc", 10.0, 1.0)
+    for l in lines { assert l.1 - l.0 <= 10 }
+    assert lines.len() == 3
+}
+
 test "the composer writes, sends and queues" {
     let s = agentblood.demo("chat")
     s.on(.Write { text: "Thanks" })

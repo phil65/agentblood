@@ -53,10 +53,11 @@ priv fn fitted(mut v: ui.View<Msg>, text: str, width: f32, f: ui.Font) -> str {
 /// One line of the sidebar that can be clicked.
 priv fn item(mut v: ui.View<Msg>, ix: u64, text: str, on: bool, mark: Option<ui.Color>, k: Ink, move m: Msg) {
     v.row_ix(ix, ui.Box { gap: 8.0, align: .Center, style: v.style(ui.Style { clip_children: true, ..pressable(k, if on { k.raised } else { k.side }, 10.0, 6.0) }) }) { mut v =>
+        // Before the first child: it belongs to what was declared last.
+        v.on_click(move m)
         if mark is .Some(c) { v.rect("mark", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: v.style(ui.Style { bg: .Some(c), radius: 3.5 }) }) }
         v.text("text", fitted(mut v, text, SIDEBAR - 36.0 - if mark.is_some() { 15.0 } else { 0.0 }, ui.Font.sized(BODY, ui.FACE_REGULAR)), v.style(words(BODY, ui.FACE_REGULAR, if on { k.text } else { k.muted })))
     }
-    v.on_click(move m)
 }
 
 priv fn sidebar(mut v: ui.View<Msg>, s: State, k: Ink) {

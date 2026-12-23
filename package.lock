@@ -2,11 +2,11 @@ Lock {
   deps: [
     LockedDep {
       name: "acp"
-      url: "file:///home/phil65/dev/.oss-worktrees/acp-blood-packaging"
+      url: "https://github.com/phil65/acp-blood"
       version: "0.1.0"
-      ref: "refs/heads/packaging"
-      commit: "0c189bd9ae1231a0d16f3270e9ac9c37a23fbee3"
-      hash: "blake3:b6ff2ef08858dfce875597674cd2e8b2707add513b4f76fb782a1f8eba1ee5d8"
+      ref: "refs/heads/main"
+      commit: "c4d918617a3a9d82aa57f664d8c0ca39483aa41f"
+      hash: "blake3:4a044c62ea43de315b7de19c5fe30114c8924d8e77472815d7dc8f6e10a221f3"
       deps: ["http", "jsonrpc", "tls", "tls.io"]
       caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     }

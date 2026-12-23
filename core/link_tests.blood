@@ -126,6 +126,8 @@ test "a question is answered once, and a cancelled turn answers it" {
         assert tell(mut w, mut l, .Cancel { session: "s" })?.len() == 1
         let cancelled = sent(w)
         assert cancelled.contains("session/cancel") && cancelled.contains("\"outcome\":\"cancelled\"")
+        let _ = says(mut w, mut l, ASK)?
+        assert tell(mut w, mut l, .Close { session: "s" })?.len() == 1 && sent(w).contains("\"outcome\":\"cancelled\"")
     }
 }
 

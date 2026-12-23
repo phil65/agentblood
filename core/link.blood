@@ -164,19 +164,17 @@ pub fn Link.tell(mut l: Link, mut c: acp.Client, r: Request, mut out: Vec<Event>
             if old { c.notify("session/cancel", acp.v1.CancelNotification { session_id: old_session(s) })? } else {
                 c.notify("session/cancel", acp.CancelSessionNotification { session_id: session(s) })?
             }
-            // Open questions of a cancelled turn have to be answered.
-            for q in l.take_questions(s) {
-                l.choose(mut c, q.id, .None)?
-                out.push(.Update { session: s.clone(), update: .PermissionGone { request: q.request } })
-            }
+            l.leave_questions(mut c, s, mut out)?
         }
         .Close { session: s } => {
+            l.leave_questions(mut c, s, mut out)?
             let id: jsonrpc.Id = if old { c.send("session/close", acp.v1.CloseSessionRequest { session_id: old_session(s) })? } else {
                 c.send("session/close", acp.CloseSessionRequest { session_id: session(s) })?
             }
             l.wait(move id, .Close { session: s.clone() })
         }
         .Delete { session: s } => {
+            l.leave_questions(mut c, s, mut out)?
             let id: jsonrpc.Id = if old { c.send("session/delete", acp.v1.DeleteSessionRequest { session_id: old_session(s) })? } else {
                 c.send("session/delete", acp.DeleteSessionRequest { session_id: session(s) })?
             }
@@ -224,6 +222,14 @@ priv fn Link.set_option(mut l: Link, mut c: acp.Client, s: str, option: str, val
         kind: if switch { .Boolean(value == "true") } else { .ValueId(acp.v1.SessionConfigValueId { value: value.clone() }) }
     })?
     l.wait(move id, .Option { session: s.clone() })
+}
+
+/// Tells the agent that nobody will answer what it still asks in session `s`; it may wait for that.
+priv fn Link.leave_questions(mut l: Link, mut c: acp.Client, s: str, mut out: Vec<Event>) fails { std.sys.IoError } {
+    for q in l.take_questions(s) {
+        l.choose(mut c, q.id, .None)?
+        out.push(.Update { session: s.clone(), update: .PermissionGone { request: q.request } })
+    }
 }
 
 /// Answers a question; `.None` for nobody having chosen.
