@@ -142,11 +142,6 @@ pub fn State.on(mut s: State, move m: Msg) {
     }
 }
 
-/// Whether an agent is at work, so that news come often.
-pub fn State.is_busy(s: State) -> bool {
-    s.pool.agents.any(|a| a.state is .Starting) || s.pool.open.any(|c| c.thread.is_running() || c.thread.replaying)
-}
-
 priv fn State.at_end(s: State) -> bool {
     let slack = ui.engine.units(4.0)
     s.list.offset() + s.list.view + slack >= s.list.rows.total()

@@ -28,7 +28,7 @@ agents (tasks) ──Heard──▶ Pool ──draw──▶ window
 ## Window
 
 - `state.blood`: `State`, `Msg`, `State.on`. Nothing is drawn and nothing waited for.
-- `main.blood`: the loop. Orders out, news in, clipboard, sizes.
+- `main.blood`: the loop. Orders out, news in, clipboard, sizes. A task passes the news on and wakes the window.
 - `window.blood`, `timeline.blood`, `prose_view.blood`, `composer.blood`: the view.
 - `demo.blood`: made-up sessions, told to the real `Pool`. `--shot` draws them without a window.
 
@@ -36,12 +36,11 @@ The transcript is a virtual list. A row's height is known only once it is drawn,
 takes the heights after a frame and asks for another one if they changed. Rows are memoised by
 revision, width and fold.
 
-## What Blood 0.0.19 made us do
+## What Blood 0.0.21 makes us do
 
 | | |
 |---|---|
 | `ui` does not build on Linux as a dependency ([#229](https://github.com/anomalyco/blood/issues/229)) | It is a workspace member, `tools/vendor-ui.sh`. |
-| A window cannot wait for file descriptors on Linux ([#782](https://github.com/anomalyco/blood/issues/782)) | It looks for news every 20 ms while an agent works, else every 100 ms. About 2 % of a core. |
 | `ui`'s multi-line editor takes no input from a program | Own composer: `draft.blood`, `composer.blood`. |
 | Text has one look per piece | Own line breaking: `prose.blood`. |
 | No italics, no input methods under Wayland, no screen readers on Linux | Missing here too. |

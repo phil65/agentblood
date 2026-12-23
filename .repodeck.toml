@@ -8,7 +8,7 @@ repo = "anomalyco/blood"
 prefix = "v"
 include_prereleases = true
 pin_regex = { file = "workspace.blood", pattern = 'toolchain: "([^"]+)"' }
-notes = "No compatibility before 1.0: read the release's UPGRADE.md. See whether #229 and #782 are fixed, which docs/architecture.md works around."
+notes = "No compatibility before 1.0: read the release's UPGRADE.md. See whether #229 is fixed, which docs/architecture.md works around."
 
 [[tasks]]
 id = "check"

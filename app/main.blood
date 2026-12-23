@@ -17,12 +17,23 @@ struct Options {
     h: f32 = 760.0
 }
 
-/// How long the window waits before it looks for something from the agents, while one is at work and
-/// otherwise. It would rather be woken, but on Linux Blood's windows cannot wait for anything else
-/// than input yet (https://github.com/anomalyco/blood/issues/782).
-const BUSY_MS: u64 = 20
+/// The event that says there is something from the agents. `ui` has 0x4001 for itself.
+const NEWS: u64 = 0x4002
 
-const IDLE_MS: u64 = 100
+/// `ui.WindowHost` belongs to the window's task. This one call of it is for any task, and does nothing
+/// once the window is gone.
+priv shareable extern service Bell {
+    fn ring(host: u64, kind: u64, mods: u64, a: i64, b: i64) -> u64 = "blood_ui_post_event"
+}
+
+/// Hands on what the agents say, and wakes the window for it. `host` is the window, 0 before it is open:
+/// it looks at `news` right after it has set that.
+priv fn pass_on(heard: std.sync.Channel<agents.Heard>, news: std.sync.Sink<agents.Heard>, host: std.sync.Atomic<u64>) needs { Bell } {
+    while (try heard.recv()) is .Ok(x) {
+        let _ = news.send(x)
+        let _ = Bell.ring(host.load(.SeqCst), NEWS, 0, 0, 0)
+    }
+}
 
 priv fn options() -> Option<Options> needs { std.sys.Env } {
     let o = Options { cwd: std.sys.Env.var("PWD") ?? "/" }
@@ -51,7 +62,7 @@ priv fn options() -> Option<Options> needs { std.sys.Env } {
 }
 
 /// Runs until the window is closed.
-priv fn window(mut s: State, orders: std.sync.Channel<agents.Order>, heard: std.sync.Channel<agents.Heard>) -> bool
+priv fn window(mut s: State, orders: std.sync.Channel<agents.Order>, heard: std.sync.Channel<agents.Heard>, host: std.sync.Atomic<u64>) -> bool
     needs { ui.WindowHost }
 {
     let r = ui.app.Runner.open<Win, Msg>()
@@ -62,7 +73,8 @@ priv fn window(mut s: State, orders: std.sync.Channel<agents.Order>, heard: std.
     loop {
         for x in move s.pool.take_orders() { let _ = orders.send(move x) }
         s.arrange()
-        r.set_idle_wait_ms(if s.is_busy() { BUSY_MS } else { IDLE_MS })
+        // Before its handle is known nobody can wake the window.
+        r.set_idle_wait_ms(if host.load(.SeqCst) == 0 { 20 } else { ui.app.DEFAULT_IDLE_WAIT_MS })
         let go = r.next(
             mut s
             |_s, mut sh| {
@@ -79,6 +91,7 @@ priv fn window(mut s: State, orders: std.sync.Channel<agents.Order>, heard: std.
             }
         )
         if !go { return ready }
+        let _ = r.with_window(.Main) { mut sh => host.store(sh.host_handle(), .SeqCst) }
         let news = false
         while heard.try_recv() is .Ok(x) {
             s.pool.hear(x)
@@ -110,7 +123,7 @@ priv fn window(mut s: State, orders: std.sync.Channel<agents.Order>, heard: std.
 priv fn run(o: Options) -> u8
     needs {
         std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots
-        std.tasks.Tasks, http.HostLookup, ui.WindowHost
+        std.tasks.Tasks, http.HostLookup, ui.WindowHost, Bell
     }
     fails { std.sys.IoError, agents.ProfileError }
 {
@@ -127,18 +140,26 @@ priv fn run(o: Options) -> u8
     defer std.sync.Channel.release(move heard)
     let out = heard.sink()
     defer std.sync.Sink.release(move out)
+    let news: std.sync.Channel<agents.Heard> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move news)
+    let passed = news.sink()
+    defer std.sync.Sink.release(move passed)
+    let host: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
     let env = agents.environment()
     scope {
         let task = fork { agents.hub(orders, out, env) }
-        let ok = window(mut s, orders, heard)
+        let bell = fork { pass_on(heard, passed, host) }
+        let ok = window(mut s, orders, news, host)
         orders.close()
         std.tasks.Task.join_ok(move task)
+        heard.close()
+        std.tasks.Task.join_ok(move bell)
         if ok { 0 } else { 2 }
     }
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, ui.WindowHost } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, ui.WindowHost, Bell } {
         let .Some(o) = options() else {
             std.sys.Stdio.eprintln("usage: agentblood [--cwd DIR] [--agent ID] [--demo SCENE] [--shot FILE [--size WxH]]")
             return 2

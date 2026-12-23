@@ -12,7 +12,7 @@ once, folds tool calls, shows diffs, asks for permission, and lets prompts wait 
 
 ## Build
 
-Needs Blood 0.0.19, and on Linux what [its `ui` package lists](https://github.com/anomalyco/blood/tree/v0.0.19/pkg/ui#install):
+Needs Blood 0.0.21, and on Linux what [its `ui` package lists](https://github.com/anomalyco/blood/tree/v0.0.21/pkg/ui#install):
 Clang, the development packages of Wayland, XCB, xkbcommon, FreeType, HarfBuzz and Fontconfig, and
 wgpu-native v29. Headers outside `/usr/include` and `/usr/local/include` are only found when
 `BLOOD_CC` names a Clang (or a wrapper of it) in the `bin/` next to their `include/`.

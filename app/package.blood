@@ -4,6 +4,7 @@ Package {
     name: "agentblood"
     version: "0.1.0"
     entry: "agentblood.main"
+    ffi: Ffi { symbols: ["blood_ui_post_event"] }
     deps: [
         Dep { name: "agents", source: .Path { path: "../core" }, allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "ui", source: .Path { path: "../pkg/ui" }, allow_ffi: true }
