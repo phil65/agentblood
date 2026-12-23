@@ -1,0 +1,240 @@
+/// The text a person is writing, with a caret and a selection. Offsets are in bytes and always
+/// between characters.
+namespace agents
+
+/// How many steps back there are.
+const UNDO: u64 = 200
+
+@derive(std.Eq)
+pub struct Draft {
+    pub text: str = ""
+    pub caret: u64 = 0
+    /// The other end of the selection; the caret's place when nothing is selected.
+    pub anchor: u64 = 0
+    priv past: Vec<(str, u64)> = Vec.new()
+    /// The last change was typing, which is undone in one step.
+    priv typing: bool = false
+}
+
+pub fn Draft.new() -> Draft { Draft {} }
+
+@derive(std.Copy, std.Eq)
+pub enum Move { Left, Right, WordLeft, WordRight, LineStart, LineEnd, Up, Down, Start, End }
+
+/// The selected bytes, `start..end`.
+pub fn Draft.selection(d: Draft) -> (u64, u64) { (std.num.min(d.caret, d.anchor), std.num.max(d.caret, d.anchor)) }
+
+pub fn Draft.selected(d: Draft) -> str {
+    let (a, b) = d.selection()
+    d.text[a..b].clone()
+}
+
+/// Keeps the text as it is now, to come back to with the caret at `caret`.
+priv fn Draft.remember(mut d: Draft, caret: u64, typing: bool) {
+    if typing && d.typing { return }
+    d.typing = typing
+    if d.past.len() == UNDO { d.past.drop_front(1) }
+    d.past.push((d.text.clone(), caret))
+}
+
+/// Puts `text` in place of the selection.
+pub fn Draft.insert(mut d: Draft, text: str) {
+    let (a, b) = d.selection()
+    // A word is a step.
+    d.remember(d.caret, a == b && text.len() == 1 && text != " " && text != "\n")
+    d.text = "${d.text[0..a]}$text${d.text[b..d.text.len()]}"
+    d.caret = a + text.len()
+    d.anchor = d.caret
+}
+
+pub fn Draft.undo(mut d: Draft) {
+    let .Ok(last) = try d.past.pop() else { return }
+    d.text = last.0.clone()
+    d.caret = last.1
+    d.anchor = last.1
+    d.typing = false
+}
+
+/// Takes the text out and starts anew.
+pub fn Draft.take(mut d: Draft) -> str {
+    let out = d.text.clone()
+    d = Draft {}
+    out
+}
+
+pub fn Draft.set(mut d: Draft, text: str) {
+    d.remember(d.caret, false)
+    d.text = text.clone()
+    d.caret = text.len()
+    d.anchor = d.caret
+}
+
+pub fn Draft.select_all(mut d: Draft) {
+    d.anchor = 0
+    d.caret = d.text.len()
+}
+
+/// Removes the selection, or else what lies between the caret and where `m` leads.
+pub fn Draft.erase(mut d: Draft, m: Move) {
+    let was = d.caret
+    if d.caret == d.anchor { d.go(m, true) }
+    let (a, b) = d.selection()
+    if a == b { return }
+    d.remember(was, false)
+    d.text = "${d.text[0..a]}${d.text[b..d.text.len()]}"
+    d.caret = a
+    d.anchor = a
+}
+
+/// Moves the caret, and with `select` leaves the other end of the selection where it is.
+pub fn Draft.go(mut d: Draft, m: Move, select: bool) {
+    d.typing = false
+    let (a, b) = d.selection()
+    if !select && a != b && (m is .Left | .Right) {
+        // Leaves the selection at its edge.
+        d.caret = if m is .Left { a } else { b }
+        d.anchor = d.caret
+        return
+    }
+    d.caret = d.target(m)
+    if !select { d.anchor = d.caret }
+}
+
+/// Puts the caret at `at`, or at the start of the character that holds it.
+pub fn Draft.place(mut d: Draft, at: u64, select: bool) {
+    d.typing = false
+    let i = std.num.min(at, d.text.len())
+    while i > 0 && !boundary(d.text, i) { i -= 1 }
+    d.caret = i
+    if !select { d.anchor = i }
+}
+
+/// Whether a character starts at `i`.
+priv fn boundary(s: str, i: u64) -> bool { i == 0 || i >= s.len() || s.byte(i) & 0xc0 != 0x80 }
+
+priv fn before(s: str, i: u64) -> u64 {
+    if i == 0 { return 0 }
+    let j = i - 1
+    while !boundary(s, j) { j -= 1 }
+    j
+}
+
+priv fn after(s: str, i: u64) -> u64 {
+    if i >= s.len() { return s.len() }
+    let j = i + 1
+    while !boundary(s, j) { j += 1 }
+    j
+}
+
+/// Letters of other scripts count too: all bytes past ASCII do.
+priv fn wordy(b: u8) -> bool { b >= 128 || b == '_' || (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+
+pub fn Draft.line_start(d: Draft, at: u64) -> u64 {
+    let i = at
+    while i > 0 && d.text.byte(i - 1) != '\n' { i -= 1 }
+    i
+}
+
+pub fn Draft.line_end(d: Draft, at: u64) -> u64 {
+    let i = at
+    while i < d.text.len() && d.text.byte(i) != '\n' { i += 1 }
+    i
+}
+
+priv fn Draft.target(d: Draft, m: Move) -> u64 {
+    let s = d.text
+    match m {
+        .Left => before(s, d.caret)
+        .Right => after(s, d.caret)
+        .WordLeft => {
+            let i = d.caret
+            while i > 0 && !wordy(s.byte(i - 1)) { i -= 1 }
+            while i > 0 && wordy(s.byte(i - 1)) { i -= 1 }
+            i
+        }
+        .WordRight => {
+            let i = d.caret
+            while i < s.len() && !wordy(s.byte(i)) { i += 1 }
+            while i < s.len() && wordy(s.byte(i)) { i += 1 }
+            i
+        }
+        .LineStart => d.line_start(d.caret)
+        .LineEnd => d.line_end(d.caret)
+        .Start => 0
+        .End => s.len()
+        .Up => {
+            let start = d.line_start(d.caret)
+            if start == 0 { return 0 }
+            at_column(s, d.line_start(start - 1), start - 1, column(s, start, d.caret))
+        }
+        .Down => {
+            let end = d.line_end(d.caret)
+            if end == s.len() { return end }
+            at_column(s, end + 1, d.line_end(end + 1), column(s, d.line_start(d.caret), d.caret))
+        }
+    }
+}
+
+/// How many characters are between `from` and `to`.
+priv fn column(s: str, from: u64, to: u64) -> u64 {
+    let n: u64 = 0
+    let i = from
+    while i < to {
+        i = after(s, i)
+        n += 1
+    }
+    n
+}
+
+priv fn at_column(s: str, start: u64, end: u64, n: u64) -> u64 {
+    let i = start
+    let k = n
+    while i < end && k > 0 {
+        i = after(s, i)
+        k -= 1
+    }
+    i
+}
+
+/// The lines of `text` as they are drawn: `(start, end)` in bytes, broken at spaces where `width` ends.
+/// The blanks at a break stay with the line before.
+pub fn visual(text: str, width: f32, measure: (str) -> f32) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = Vec.new()
+    let start: u64 = 0
+    // Where the line could be broken: after its last blank.
+    let last: u64 = 0
+    let x: f32 = 0.0
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == '\n' {
+            out.push((start, i))
+            i += 1
+            start = i
+            last = i
+            x = 0.0
+            continue
+        }
+        let j = after(text, i)
+        let blank = text.byte(i) == ' '
+        let w = measure(text[i..j].clone())
+        if x + w > width && !blank && i > start {
+            let cut = if last > start { last } else { i }
+            out.push((start, cut))
+            start = cut
+            last = cut
+            x = if cut < i { measure(text[cut..i].clone()) } else { 0.0 }
+        }
+        x += w
+        i = j
+        if blank { last = i }
+    }
+    out.push((start, text.len()))
+    out
+}
+
+/// The line that holds the caret, of those [[visual]] made. At a break it is the later one.
+pub fn line_of(lines: Vec<(u64, u64)>, caret: u64) -> u64 {
+    let k: u64 = 0
+    for i in 0..lines.len() { if lines[i].0 <= caret { k = i } }
+    k
+}

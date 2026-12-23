@@ -153,7 +153,7 @@ test "an agent with another version is refused" {
         let failed = false
         try { let _ = opened(mut w, "{'jsonrpc':'2.0','id':1,'result':{'protocolVersion':3,'info':{'name':'n','version':'1'}}}\n")? } catch {
             acp.CallError.Malformed(why) => failed = why.contains("version 3")
-            _ => {}
+            _ => failed = false
         }
         assert failed
     }

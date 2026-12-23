@@ -116,7 +116,7 @@ priv fn with(env: Vec<(str, str)>, more: Map<str, str>) -> Vec<str> {
 
 /// Until one side ends it. Gives the reason unless that was this side.
 priv fn talk(mut c: acp.Client, agent: u64, inbox: std.sync.Channel<Request>, out: std.sync.Sink<Heard>) -> Option<str>
-    needs { std.sys.Clock, std.tasks.Tasks, Bell }
+    needs { std.sys.Clock, Bell }
 {
     try {
         let asked = greet(mut c, "agentblood", "0.1.0")?

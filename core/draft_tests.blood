@@ -1,0 +1,113 @@
+namespace agents.draft_tests
+
+fn at(text: str, caret: u64) -> agents.Draft {
+    let d = agents.Draft.new()
+    d.set(text)
+    d.place(caret, false)
+    d
+}
+
+test "typing, moving and erasing keep to whole characters" {
+    let d = agents.Draft.new()
+    d.insert("aöb")
+    d.go(.Left, false)
+    d.go(.Left, false)
+    assert d.caret == 1
+    d.erase(.Right)
+    assert d.text == "ab" && d.caret == 1
+    d.erase(.Left)
+    d.erase(.Left)
+    assert d.text == "b"
+    d.go(.Right, false)
+    d.go(.Right, false)
+    assert d.caret == 1
+}
+
+test "a selection is replaced, erased and left at its edges" {
+    let d = at("one two three", 4)
+    d.go(.WordRight, true)
+    assert d.selected() == "two"
+    d.go(.Left, false)
+    assert d.caret == 4 && d.selected() == ""
+    d.go(.WordRight, true)
+    d.insert("2")
+    assert d.text == "one 2 three" && d.caret == 5
+    d.select_all()
+    d.erase(.Left)
+    assert d.text == ""
+}
+
+test "up and down keep the column" {
+    let d = at("äbcd\nx\nabcd", 5)
+    assert d.line_end(0) == 5
+    d.place(4, false)
+    d.go(.Down, false)
+    assert d.caret == 7
+    d.go(.Down, false)
+    assert d.caret == 9
+    d.go(.Down, false)
+    assert d.caret == 12
+    d.go(.LineStart, false)
+    d.go(.Up, false)
+    d.go(.Up, false)
+    assert d.caret == 0
+    d.go(.Up, false)
+    assert d.caret == 0
+}
+
+test "a typed word is undone at once" {
+    let d = agents.Draft.new()
+    for c in ["a", "b", " ", "c", "d"] { d.insert(c) }
+    d.undo()
+    assert d.text == "ab "
+    d.undo()
+    assert d.text == "ab"
+    d.undo()
+    d.undo()
+    assert d.text == ""
+}
+
+test "a caret inside a character goes to its start" {
+    let d = at("aö", 0)
+    d.place(2, false)
+    assert d.caret == 1
+    d.place(99, true)
+    assert d.caret == 3 && d.selected() == "ö"
+}
+
+/// Whatever is done, the ends of the selection stay between characters and inside of the text.
+test "any keys" (seed: u64) {
+    let d = agents.Draft.new()
+    let x = seed + 7
+    for _ in 0..300 {
+        x = (x * 1_103 + 12_345) % 1_000_003
+        match x % 9 {
+            0 => d.insert("ö")
+            1 => d.insert("a b")
+            2 => d.insert("\n")
+            3 => d.erase(.Left)
+            4 => d.erase(.WordRight)
+            5 => d.go(.Up, x % 2 == 0)
+            6 => d.go(.Down, x % 2 == 0)
+            7 => d.undo()
+            _ => d.go(.WordLeft, x % 2 == 0)
+        }
+        let (a, b) = d.selection()
+        // Slicing inside a character would stop the test as well.
+        assert "${d.text[0..a]}${d.text[a..b]}${d.text[b..d.text.len()]}" == d.text
+    }
+}
+
+fn seen(text: str, width: f32) -> str {
+    let lines = agents.visual(text, width) { s => s.str_width().to_f32() }
+    std.text.join([text[l.0..l.1].clone() for l in lines], "|")
+}
+
+test "a draft is drawn in lines that cover all of it" {
+    assert seen("", 5.0) == "" && seen("a\n", 5.0) == "a|"
+    assert seen("one two three", 7.0) == "one two |three"
+    assert seen("abcdef", 3.0) == "abc|def"
+    assert seen("ab äöü", 4.0) == "ab |äöü"
+    let lines = agents.visual("one two three", 7.0) { s => s.str_width().to_f32() }
+    assert agents.line_of(lines, 7) == 0 && agents.line_of(lines, 8) == 1 && agents.line_of(lines, 13) == 1
+}

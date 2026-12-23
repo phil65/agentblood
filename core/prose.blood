@@ -1,0 +1,252 @@
+/// Markdown as paragraphs of styled words, and those broken into lines. How wide a text is, is asked
+/// from whoever draws it.
+namespace agents
+
+/// How a piece of text looks.
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct Look { pub bold: bool = false, pub italic: bool = false, pub code: bool = false, pub link: bool = false, pub gone: bool = false }
+
+@derive(std.Eq)
+pub struct Words { pub text: str, pub look: Look = Look {}, pub link: Option<str> = .None }
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum ParaKind {
+    Text
+    Heading { level: u64 }
+    /// Shown as it is, in a fixed width.
+    Code
+    Rule
+}
+
+@derive(std.Eq)
+pub struct Para {
+    pub kind: ParaKind
+    /// How many lists it is in.
+    pub depth: u64 = 0
+    pub quoted: bool = false
+    /// What stands before the first line of a list item, such as `•` or `3.`.
+    pub mark: str = ""
+    /// Closer to the one before.
+    pub tight: bool = false
+    /// For everything but code.
+    pub words: Vec<Words> = Vec.new()
+    /// For code.
+    pub code: str = ""
+}
+
+@derive(std.Copy)
+priv struct List { ordered: bool, next: u64, tight: bool }
+
+priv struct Reader {
+    out: Vec<Para> = Vec.new()
+    lists: Vec<List> = Vec.new()
+    quotes: u64 = 0
+    mark: str = ""
+}
+
+/// `text` as paragraphs. Unfinished Markdown, as in a message that still grows, is fine.
+pub fn paragraphs(text: str) -> Vec<Para> {
+    let r = Reader {}
+    md.parse_events(text, .Gfm) { batch, mut inlines => for e in batch.events { r.block(batch, mut inlines, e) } }
+    r.out
+}
+
+priv fn decoded(b: [u8]) -> str { std.text.from_utf8_lossy(b) }
+
+priv fn Reader.block(mut r: Reader, batch: md.Batch, mut inlines: md.Inlines, e: md.Block) {
+    match e {
+        .Quote { count } => r.quotes += count
+        .EndQuote { count } => r.quotes -= std.num.min(count, r.quotes)
+        .Item { kind, position, task } => {
+            if position is .First { fit } {
+                r.lists.push(List { ordered: kind is .Ordered { .. }, next: if kind is .Ordered { start } { start } else { 0 }, tight: fit is .Tight })
+            }
+            if r.lists.len() == 0 { return }
+            let i = r.lists.len() - 1
+            r.mark = match task {
+                .Unchecked => "☐"
+                .Checked => "☑"
+                .None => if r.lists[i].ordered { "${r.lists[i].next}." } else { "•" }
+            }
+            r.lists[i].next = r.lists[i].next.saturating_add(1)
+        }
+        .EndItem => {}
+        .EndList { count, .. } => for _ in 0..count { let _ = (try r.lists.pop()).ok() }
+        .Heading { level, text } => r.put(.Heading { level }, words(mut inlines, text.slice(batch.text), false))
+        .Para { text, .. } => r.put(.Text, words(mut inlines, text.slice(batch.text), false))
+        .Rule => r.put(.Rule, Vec.new())
+        .Code { text, .. } => r.code(decoded(text.slice(batch.text)))
+        .Raw { text } => r.code(decoded(text.slice(batch.text)))
+        .Table { text, layout } => r.code(table(mut inlines, text.slice(batch.text), batch.columns[layout.start..layout.end], layout.body - layout.start))
+    }
+}
+
+priv fn Reader.add(mut r: Reader, move p: Para) {
+    p.depth = r.lists.len()
+    p.quoted = r.quotes > 0
+    p.mark = std.mem.take(mut r.mark)
+    p.tight = r.lists.len() > 0 && r.lists[r.lists.len() - 1].tight && r.out.len() > 0
+    r.out.push(p)
+}
+
+priv fn Reader.put(mut r: Reader, kind: ParaKind, move w: Vec<Words>) { r.add(Para { kind, words: w }) }
+
+priv fn Reader.code(mut r: Reader, move text: str) {
+    r.add(Para { kind: .Code, code: text.trim_end().clone() })
+}
+
+priv fn words(mut inlines: md.Inlines, text: [u8], cell: bool) -> Vec<Words> {
+    let out: Vec<Words> = Vec.new()
+    let look = Look {}
+    let link: Option<str> = .None
+    if cell { inlines.parse_cell(text) { i => take(mut out, mut look, mut link, i) } } else {
+        inlines.parse(text) { i => take(mut out, mut look, mut link, i) }
+    }
+    out
+}
+
+priv fn take(mut out: Vec<Words>, mut look: Look, mut link: Option<str>, i: md.Inline) {
+    match i {
+        .Text { text } | .Html { text } => out.push(Words { text: decoded(text), look, link: link.clone() })
+        .Code { text } => out.push(Words { text: decoded(text), look: Look { code: true, ..look }, link: link.clone() })
+        .Autolink { text, .. } => out.push(Words { text: decoded(text), look: Look { link: true, ..look }, link: .Some(decoded(text)) })
+        .Open { tag } | .Close { tag } => {
+            let on = i is .Open { .. }
+            match tag { .Em => look.italic = on, .Strong => look.bold = on, .Del => look.gone = on }
+        }
+        .Link { dest, .. } | .Image { dest, .. } => {
+            look.link = true
+            link = .Some(decoded(dest))
+        }
+        .EndLink | .EndImage => {
+            look.link = false
+            link = .None
+        }
+        .Break { kind } => out.push(Words { text: if kind is .Hard { "\n" } else { " " }, look })
+    }
+}
+
+/// A table with its columns lined up, for a font of a fixed width.
+priv fn table(mut inlines: md.Inlines, text: [u8], columns: [md.TableColumn], _body: u64) -> str {
+    let n = columns.len
+    if n == 0 { return decoded(text) }
+    // Head, dashes and rows are lines here; the dashes are made anew.
+    let rows: Vec<Vec<str>> = Vec.new()
+    let k: u64 = 0
+    for line in decoded(text).split("\n") {
+        k += 1
+        if k == 2 || line.trim_view().len() == 0 { continue }
+        let spans: Vec<md.Span> = Vec.new()
+        let bytes = std.bytes.of_str(line)
+        md.split_table_row(bytes.view_of(), mut spans)
+        let row: Vec<str> = Vec.new()
+        for s in spans {
+            let cell = ""
+            for w in words(mut inlines, s.slice(bytes.view_of()), true) { cell.push(w.text) }
+            row.push(cell)
+        }
+        rows.push(row)
+    }
+    let wide: Vec<u64> = Vec.filled(n, 1)
+    for row in rows { for c in 0..std.num.min(n, row.len()) { wide[c] = std.num.max(wide[c], row[c].str_width()) } }
+    let out = ""
+    for i in 0..rows.len() {
+        for c in 0..n {
+            let cell: str = if c < rows[i].len() { rows[i][c].clone() } else { "" }
+            let gap = wide[c] - std.num.min(wide[c], cell.str_width())
+            if c > 0 { out.push("  ") }
+            if columns[c].align is .Right { out.push(std.text.repeat(" ", gap)) }
+            out.push(cell)
+            if c + 1 < n && !(columns[c].align is .Right) { out.push(std.text.repeat(" ", gap)) }
+        }
+        out.push("\n")
+        if i == 0 {
+            for c in 0..n {
+                if c > 0 { out.push("  ") }
+                out.push(std.text.repeat("─", wide[c]))
+            }
+            out.push("\n")
+        }
+    }
+    out
+}
+
+/// Text in one look at its place in a line.
+@derive(std.Eq)
+pub struct Piece { pub x: f32, pub w: f32, pub text: str, pub look: Look, pub link: Option<str> }
+
+/// Breaks `words` into lines no wider than `width`; a word that is wider is cut.
+pub fn broken(words: Vec<Words>, width: f32, measure: (str, Look) -> f32) -> Vec<Vec<Piece>> {
+    let lines: Vec<Vec<Piece>> = Vec.new()
+    let line: Vec<Piece> = Vec.new()
+    let x: f32 = 0.0
+    // Blanks wait for the next word, so that no line starts or ends with them.
+    let gap = Words { text: "" }
+    let gap_w: f32 = 0.0
+    for w in words {
+        let i: u64 = 0
+        while i < w.text.len() {
+            if w.text.byte(i) == '\n' {
+                lines.push(std.mem.take(mut line))
+                x = 0.0
+                gap.text = ""
+                gap_w = 0.0
+                i += 1
+                continue
+            }
+            let blank = w.text.byte(i) == ' '
+            let j = i
+            while j < w.text.len() && w.text.byte(j) != '\n' && (w.text.byte(j) == ' ') == blank { j += 1 }
+            let part = w.text[i..j].clone()
+            i = j
+            let size = measure(part, w.look)
+            if blank {
+                if x > 0.0 && gap.text.len() == 0 {
+                    gap = Words { text: move part, look: w.look, link: w.link.clone() }
+                    gap_w = size
+                }
+                continue
+            }
+            if x > 0.0 && x + gap_w + size > width {
+                lines.push(std.mem.take(mut line))
+                x = 0.0
+            } else if gap.text.len() > 0 { put(mut line, mut x, gap.text.clone(), gap_w, gap) }
+            gap.text = ""
+            gap_w = 0.0
+            while size > width && part.len() > 1 {
+                let end = fitting(part, width, w.look, measure)
+                let head = part[0..end].clone()
+                put(mut line, mut x, head, measure(head, w.look), w)
+                lines.push(std.mem.take(mut line))
+                x = 0.0
+                part = part[end..part.len()].clone()
+                size = measure(part, w.look)
+            }
+            if part.len() > 0 { put(mut line, mut x, part, size, w) }
+        }
+    }
+    if line.len() > 0 || lines.len() == 0 { lines.push(line) }
+    lines
+}
+
+priv fn put(mut line: Vec<Piece>, mut x: f32, text: str, w: f32, from: Words) {
+    let n = line.len()
+    if n > 0 && line[n - 1].look == from.look && line[n - 1].link == from.link {
+        line[n - 1].text.push(text)
+        line[n - 1].w += w
+    } else { line.push(Piece { x, w, text: text.clone(), look: from.look, link: from.link.clone() }) }
+    x += w
+}
+
+/// How many bytes of `s` fit into `width`; at least one character.
+priv fn fitting(s: str, width: f32, look: Look, measure: (str, Look) -> f32) -> u64 {
+    let ends: Vec<u64> = Vec.new()
+    for i in 1..s.len() + 1 { if i == s.len() || s.byte(i) & 0xc0 != 0x80 { ends.push(i) } }
+    let lo: u64 = 0
+    let hi = ends.len() - 1
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2
+        if measure(s[0..ends[mid]].clone(), look) <= width { lo = mid } else { hi = mid - 1 }
+    }
+    ends[lo]
+}
