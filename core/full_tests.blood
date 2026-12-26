@@ -83,6 +83,20 @@ test "a form is asked, checked and answered" {
     }
 }
 
+test "a page that is done answers for itself" {
+    provide { std.sys.Host } {
+        let w = wire()
+        defer end(move w)
+        let l = opened(mut w, FULL)?
+        let e = says(mut w, mut l, "{'jsonrpc':'2.0','id':60,'method':'elicitation/create','params':{'mode':'url','sessionId':'s','message':'Look','url':'https://x','elicitationId':'e'}}\n")?
+        assert e[0] is .Update { update: .Form(f), .. } && f.kind == .Page { url: "https://x", id: "e" }
+        let _ = sent(w)
+        let d = says(mut w, mut l, "{'jsonrpc':'2.0','method':'elicitation/complete','params':{'elicitationId':'e'}}\n")?
+        assert d == [.PageDone { id: "e" }]
+        assert sent(w).contains("\"id\":60") && l.questions.len() == 0
+    }
+}
+
 test "a question that the agent takes back is gone" {
     provide { std.sys.Host } {
         let w = wire()

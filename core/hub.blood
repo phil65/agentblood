@@ -37,10 +37,11 @@ priv fn drop_job(move j: Job) {
 }
 
 /// Does what `orders` say until it is closed; then all agents are stopped. `env` is what they may inherit,
-/// from [[environment]]: tasks may not read it themselves, as C's `getenv` is not safe there.
-pub fn hub(orders: std.sync.Channel<Order>, out: std.sync.Sink<Heard>, env: Vec<(str, str)>)
+/// from [[environment]]: tasks may not read it themselves, as C's `getenv` is not safe there. What agents
+/// write to stderr goes through files in the folder `logs`; when that is empty it is lost.
+pub fn hub(orders: std.sync.Channel<Order>, out: std.sync.Sink<Heard>, env: Vec<(str, str)>, logs: str)
     needs {
-        std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks
+        std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks
         http.HostLookup
     }
 {
@@ -58,7 +59,7 @@ pub fn hub(orders: std.sync.Channel<Order>, out: std.sync.Sink<Heard>, env: Vec<
                         .Ok(_) => {}
                         .Err(.Full { item }) | .Err(.Closed { item }) => drop_job(move item)
                     }
-                    let task = fork { if (try jobs.recv()) is .Ok(j) { work(move j, out, env) } }
+                    let task = fork { if (try jobs.recv()) is .Ok(j) { work(move j, out, env, logs) } }
                     lines.push_linear(Line { agent, inbox: move sink, task: move task })
                 }
                 .Tell { agent, request } => for i in 0..lines.len_linear() {
@@ -75,29 +76,115 @@ pub fn hub(orders: std.sync.Channel<Order>, out: std.sync.Sink<Heard>, env: Vec<
     }
 }
 
-priv fn work(move j: Job, out: std.sync.Sink<Heard>, env: Vec<(str, str)>)
+/// What an agent writes to stderr, by way of a file.
+priv struct Errors { path: str, at: u64 = 0, looked: u64 = 0, last: Vec<str> = Vec.new() }
+
+/// How often the file is looked at.
+const LOOK_NS: u64 = 500_000_000
+
+/// The lines that are new; `now` for not waiting until it is time to look again.
+priv fn Errors.more(mut e: Errors, now: bool) -> Vec<Event> needs { std.sys.Clock, std.sys.Fs } {
+    if e.path.len() == 0 { return Vec.new() }
+    let t = std.sys.Clock.now()
+    if !now && t - e.looked < LOOK_NS { return Vec.new() }
+    e.looked = t
+    let into = std.bytes.Bytes.new()
+    let _ = (try {
+        let size = std.sys.Fs.stat(e.path)?.len
+        if size > e.at {
+            // Of very much only the end.
+            if size - e.at > 65536 { e.at = size - 65536 }
+            let fd = std.sys.Fs.open(e.path, .Read)?
+            defer { let _ = (try std.sys.Fs.close(move fd)).ok() }
+            e.at += std.sys.Fs.read_at(fd, e.at, size - e.at, mut into)?
+        }
+    }).ok()
+    let lines: Vec<str> = [l.clone() for l in std.text.from_utf8_lossy(into.view_of()).lines() if l.trim_view().len() > 0]
+    for l in lines { e.last.push(l.clone()) }
+    if e.last.len() > 5 { e.last = e.last.slice(e.last.len() - 5, e.last.len()) }
+    [.Log(LogLine { kind: .Stderr, text: l.clone() }) for l in lines]
+}
+
+/// The command for an agent's program, whose stderr goes to the file `errors`, if that is not empty.
+priv fn starting(p: Profile, cwd: str, env: Vec<(str, str)>, errors: str) -> std.sys.Command {
+    let cmd = std.sys.command(if errors.len() > 0 { "sh" } else { p.command })
+    // `acp` throws stderr away.
+    if errors.len() > 0 { cmd.args = ["-c", "e=$$1; shift; exec \"$$@\" 2>\"$$e\"", "sh", errors.clone(), p.command.clone()] }
+    cmd.args.append_cloned(p.args)
+    cmd.cwd = cwd.clone()
+    cmd.env = .Some(p.environment(env))
+    cmd
+}
+
+/// Starts an agent, asks it who it is and stops it again. Says what came of it in a line, and whether it
+/// went well.
+pub fn try_out(p: Profile, cwd: str, env: Vec<(str, str)>, errors: str) -> (str, bool)
     needs {
-        std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks
+        std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks
+        http.HostLookup
+    }
+{
+    let e = Errors { path: if p.url.len() > 0 { "" } else { errors.clone() } }
+    let got: Result<AgentInfo, str> = try {
+        if p.url.len() > 0 { acp.remote.connect(p.url, acp.remote.Options { headers: p.headers.entries() }) { mut c => asked(mut c) }? } else {
+            let c = acp.Client.open(starting(p, cwd, env, e.path))?
+            defer acp.Client.close(move c)
+            asked(mut c)
+        }
+    } catch {
+        std.sys.IoError { path, kind } => .Err(if path.len() > 0 { "$path: $kind" } else { "$kind" })
+    }
+    let _ = e.more(true)
+    if e.path.len() > 0 { let _ = (try std.sys.Fs.remove(e.path)).ok() }
+    match got {
+        .Ok(i) => ("${i.name} ${i.version}, ACP v${i.protocol}", true)
+        .Err(why) => (if e.last.len() > 0 { "$why: ${first_line(std.text.join(e.last, " "), 200)}" } else { why.clone() }, false)
+    }
+}
+
+priv fn asked(mut c: acp.Client) -> Result<AgentInfo, str> needs { std.sys.Clock } {
+    try { .Ok(who(mut c)?) } catch {
+        acp.CallError.Refused(x) => .Err("refuses: ${x.message}")
+        acp.CallError.Malformed(why) => .Err("answers with something else: $why")
+        acp.CallError.Closed => .Err("does not speak ACP")
+        std.sys.IoError { path, kind } => .Err(if path.len() > 0 { "$path: $kind" } else { "$kind" })
+    }
+}
+
+priv fn who(mut c: acp.Client) -> AgentInfo needs { std.sys.Clock } fails { std.sys.IoError, acp.CallError } {
+    let id = greet(mut c, "agentblood", "0.1.0")?
+    let start = std.sys.Clock.now()
+    while std.sys.Clock.now() - start < 30_000_000_000 {
+        if c.next(TURN_NS)? is .Some(.Reply(r)) && r.id == id { return Link.open(c, r)?.info.clone() }
+        if !c.is_open() { break }
+    }
+    fail acp.CallError.Closed
+}
+
+priv fn work(move j: Job, out: std.sync.Sink<Heard>, env: Vec<(str, str)>, logs: str)
+    needs {
+        std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks
         http.HostLookup
     }
 {
     let Job { agent, profile: p, cwd, setup, inbox } = move j
     defer std.sync.Channel.release(move inbox)
+    let errors = Errors { path: if logs.len() > 0 && p.url.len() == 0 { "$logs/$agent" } else { "" } }
     let end: Option<str> = try {
         if p.url.len() > 0 {
             let options = acp.remote.Options { headers: p.headers.entries() }
-            acp.remote.connect(p.url, options) { mut c => talk(mut c, agent, setup, inbox, out) }?
+            acp.remote.connect(p.url, options) { mut c => talk(mut c, agent, setup, inbox, out, mut errors) }?
         } else {
-            let cmd = std.sys.command(p.command)
-            cmd.args = p.args.clone()
-            cmd.cwd = cwd.clone()
-            cmd.env = .Some(p.environment(env))
-            let c = acp.Client.open(cmd)?
+            let c = acp.Client.open(starting(p, cwd, env, errors.path))?
             defer acp.Client.close(move c)
-            talk(mut c, agent, setup, inbox, out)
+            talk(mut c, agent, setup, inbox, out, mut errors)
         }
     } catch { std.sys.IoError { path, kind } => .Some(if path.len() > 0 { "$path: $kind" } else { "$kind" }) }
-    let _ = out.send(Heard { agent, events: [.Disconnected { reason: end }] })
+    let events = errors.more(true)
+    // What it wrote last mostly says why.
+    if end is .Some(why) && errors.last.len() > 0 { end = .Some("$why: ${std.text.join(errors.last, " ")}") }
+    events.push(.Disconnected { reason: end })
+    let _ = out.send(Heard { agent, events })
 }
 
 /// This program's own environment.
@@ -106,8 +193,8 @@ pub fn environment() -> Vec<(str, str)> needs { std.sys.Env } {
 }
 
 /// Until one side ends it. Gives the reason unless that was this side.
-priv fn talk(mut c: acp.Client, agent: u64, setup: Setup, inbox: std.sync.Channel<Request>, out: std.sync.Sink<Heard>) -> Option<str>
-    needs { std.sys.Clock }
+priv fn talk(mut c: acp.Client, agent: u64, setup: Setup, inbox: std.sync.Channel<Request>, out: std.sync.Sink<Heard>, mut errors: Errors) -> Option<str>
+    needs { std.sys.Clock, std.sys.Fs }
 {
     try {
         let asked = greet(mut c, "agentblood", "0.1.0")?
@@ -116,6 +203,8 @@ priv fn talk(mut c: acp.Client, agent: u64, setup: Setup, inbox: std.sync.Channe
         while answer.is_none() {
             if c.next(TURN_NS)? is .Some(.Reply(r)) && r.id == asked { answer = .Some(r.clone()) }
             if inbox.is_closed() { return .None }
+            let said = errors.more(false)
+            if said.len() > 0 { let _ = out.send(Heard { agent, events: said }) }
             if answer.is_none() && !c.is_open() { fail acp.CallError.Closed }
             if std.sys.Clock.now() - start > START_SECONDS * 1_000_000_000 {
                 return .Some("the agent did not answer within $START_SECONDS seconds")
@@ -140,6 +229,7 @@ priv fn talk(mut c: acp.Client, agent: u64, setup: Setup, inbox: std.sync.Channe
                 l.hear(mut c, e, mut events)?
                 wait = 0
             }
+            for e in move errors.more(false) { events.push(move e) }
             if events.len() > 0 {
                 if out.send(Heard { agent, events: joined(events) }) is .Err(_) { return .None }
             } else if !c.is_open() { return .Some("the agent stopped") }

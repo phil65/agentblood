@@ -1,0 +1,323 @@
+/// Lists to choose from, and single lines to write. A menu takes all keys while it is open: letters
+/// search in it, and Alt with a letter does something with the line that is chosen.
+namespace agentblood.tui
+
+@derive(std.Eq)
+pub enum Menu {
+    /// Everything that can be done.
+    Commands
+    Agents
+    /// The sessions an agent keeps.
+    Sessions
+    /// The sessions of earlier times, of all agents.
+    Recent
+    /// The sessions that are open.
+    Tabs
+    Options
+    Values { id: str }
+    Forks
+    Rewinds
+    Settings
+    Setting { key: str }
+    Providers
+    /// The kind of interface for a provider.
+    Kinds { agent: u64, id: str }
+    Sure { ask: str, what: Sure }
+    // These take a line that is written:
+    Rename
+    Folder
+    Program
+    Address { agent: u64, id: str, kind: str }
+    /// A key for the address, or nothing.
+    Secret { agent: u64, id: str, kind: str, address: str }
+}
+
+pub fn Menu.title(m: Menu) -> str {
+    match m {
+        .Commands => "Commands"
+        .Agents => "Start an agent"
+        .Sessions => "Earlier sessions of the agent"
+        .Recent => "Earlier sessions"
+        .Tabs => "Open sessions"
+        .Options => "Options of the session"
+        .Values { .. } => "Choose"
+        .Forks => "Fork the session"
+        .Rewinds => "Rewind the session"
+        .Settings => "Settings"
+        .Setting { key } => if agents.choosable().find(|c| c.key == key) is .Some(c) { c.name.clone() } else { key.clone() }
+        .Providers => "Providers of models"
+        .Kinds { id, .. } => "What does $id speak?"
+        .Sure { ask, .. } => ask.clone()
+        .Rename => "Name of the session"
+        .Folder => "Folder for new sessions"
+        .Program => "Command or URL of an agent"
+        .Address { id, .. } => "Address for $id, or nothing to switch it off"
+        .Secret { id, .. } => "Key for $id, or nothing"
+    }
+}
+
+/// Whether it takes a line rather than a choice.
+pub fn Menu.is_written(m: Menu) -> bool { m is .Rename | .Folder | .Program | .Address { .. } | .Secret { .. } }
+
+/// What Alt with a letter does here.
+pub fn Menu.letters(m: Menu) -> Vec<(u32, str)> {
+    match m {
+        .Agents => [('i', "about it"), ('p', "pin"), ('t', "try"), ('d', "folder"), ('c', "command"), ('r', "earlier")]
+        .Sessions => [('d', "delete"), ('a', "archive"), ('h', "show the archive"), ('r', "of all agents")]
+        _ => Vec.new()
+    }
+}
+
+/// A line of a menu.
+@derive(std.Eq)
+pub struct Item { pub label: str, pub note: str = "", pub on: bool = false, pub msg: Msg }
+
+/// The lines of the menu that match what was typed.
+pub fn State.items(s: State) -> Vec<Item> {
+    let .Some(m) = s.menu else { return Vec.new() }
+    let all = s.all_items(m)
+    let q = s.field.text.clone()
+    if q.len() == 0 || m.is_written() { return all }
+    let scored: Vec<(i64, u64)> = Vec.new()
+    for i in 0..all.len() { if tui.fuzzy_score(q, all[i].label) is .Some(n) { scored.push((n, i)) } }
+    scored.sort_by(|a, b| if a.0 != b.0 { b.0.cmp(a.0) } else { a.1.cmp(b.1) })
+    [all[x.1].clone() for x in scored]
+}
+
+/// The agents in the order of the menu: pinned, then those that are there, then the others.
+pub fn State.agents_in_order(s: State) -> Vec<agents.Profile> {
+    let out: Vec<agents.Profile> = Vec.new()
+    for id in s.settings.pinned { if s.pool.profiles.find(id) is .Some(p) { out.push(p) } }
+    for there in [true, false] { for p in s.pool.profiles.agents { if (p.found != .Some(false)) == there && !s.settings.pinned.contains(p.id) { out.push(p.clone()) } } }
+    out
+}
+
+/// What is typed to reach an entry of an older time, in a few words.
+priv fn cursor_items(s: State, rewind: bool) -> Vec<Item> {
+    let out: Vec<Item> = Vec.new()
+    let .Some(i) = s.pool.current else { return out }
+    let t = s.pool.open[i].thread
+    if !rewind { out.push(Item { label: "All of it", note: "as it is now", msg: .Fork { at: .None } }) }
+    let n = t.cursors.len()
+    for k in 0..n {
+        // The newest comes first.
+        let c = t.cursors[n - 1 - k]
+        if !(if rewind { c.rewind } else { c.fork }) { continue }
+        let label = "The end"
+        if c.at < t.entries.len() {
+            let e = t.entries[c.at]
+            label = match e.kind {
+                .User => "Before “${agents.first_line(e.text, 60)}”"
+                .Tool => "Before ${t.tools[e.tool].title}"
+                _ => "Before “${agents.first_line(e.text, 60)}”"
+            }
+        }
+        let gone = t.entries.len() - std.num.min(c.at, t.entries.len())
+        out.push(Item { label, note: if gone == 0 { "" } else { "$gone ${if gone == 1 { "entry" } else { "entries" }} after it" }, msg: if rewind { .Rewind { cursor: c.id.clone() } } else { .Fork { at: .Some(c.id.clone()) } } })
+    }
+    out
+}
+
+fn activity(t: agents.Thread) -> str {
+    if t.questions.len() > 0 || t.forms.len() > 0 { "waits for you" } else if t.is_running() { "works" } else { "idle" }
+}
+
+priv fn State.all_items(s: State, m: Menu) -> Vec<Item> {
+    let out: Vec<Item> = Vec.new()
+    match m {
+        .Commands => commands(s, mut out)
+        .Agents => {
+            let all = s.agents_in_order()
+            for i in 0..all.len() {
+                let p = all[i]
+                let pin = s.settings.pinned.contains(p.id)
+                let how: str = if s.tried.find(|t| t.0 == p.id) is .Some(t) { t.1.clone() } else if p.found == .Some(false) { "not installed" } else if p.url.len() > 0 { p.url.clone() } else { std.text.join([p.command.clone(), std.text.join(p.args, " ")], " ") }
+                out.push(Item { label: if pin && i < 9 { "${i + 1} ${p.name}" } else { p.name.clone() }, note: how, on: pin, msg: .Connect { profile: p.id.clone() } })
+            }
+        }
+        .Sessions => for a in s.pool.agents {
+            for x in a.sessions { out.push(Item { label: x.title.clone() ?? x.id.clone(), note: "${if x.archived { "archived  " } else { "" }}${a.profile.name}  ${x.cwd}", msg: .Visit { agent: a.key, session: x.id.clone() } }) }
+            if a.more.is_some() { out.push(Item { label: "More of ${a.profile.name}…", msg: .More { agent: a.key } }) }
+        }
+        .Recent => for i in 0..s.recent.len() {
+            let r = s.recent[i]
+            out.push(Item { label: if r.title.len() > 0 { r.title.clone() } else { r.session.clone() }, note: "${r.name}  ${r.cwd}", msg: .Revisit { at: i } })
+        }
+        .Tabs => for i in s.tabs() {
+            let c = s.pool.open[i]
+            out.push(Item { label: c.thread.shown(), note: "${activity(c.thread)}  ${c.thread.cwd}", on: if s.pool.current is .Some(k) { s.root(k) == i } else { false }, msg: .Look { at: i } })
+        }
+        .Options => if s.pool.current is .Some(i) {
+            for o in s.pool.open[i].thread.options { out.push(Item { label: "${o.name}: ${shown(o)}", note: o.about.clone() ?? "", msg: change(o) }) }
+        }
+        .Values { id } => if s.pool.current is .Some(i) && s.pool.open[i].thread.options.find(|o| o.id == id) is .Some(o) {
+            for c in o.choices { out.push(Item { label: if c.group is .Some(g) { "$g: ${c.name}" } else { c.name.clone() }, note: c.about.clone() ?? "", on: c.id == o.value, msg: .Choose { id: id.clone(), value: c.id.clone() } }) }
+        }
+        .Forks => return cursor_items(s, false)
+        .Rewinds => return cursor_items(s, true)
+        .Settings => for c in agents.choosable() {
+            let now = s.settings.shown(c.key)
+            let msg: Msg = if c.values.len() == 2 && c.values[0] == "true" { .Setting { key: c.key.clone(), value: if now == "true" { "false" } else { "true" } } } else { .Open { menu: .Setting { key: c.key.clone() } } }
+            out.push(Item { label: "${c.name}: ${if now == "true" { "on" } else if now == "false" { "off" } else { now.clone() }}", note: c.about.clone(), msg })
+        }
+        .Setting { key } => if agents.choosable().find(|c| c.key == key) is .Some(c) {
+            for v in c.values { out.push(Item { label: v.clone(), on: v == s.settings.shown(key), msg: .Setting { key: key.clone(), value: v.clone() } }) }
+        }
+        .Providers => if s.agent() is .Some(key) && s.pool.agent(key) is .Some(a) {
+            for p in s.pool.agents[a].providers {
+                let now: str = if p.current is .Some((kind, url)) { "$kind  $url" } else { "off" }
+                out.push(Item { label: p.id.clone(), note: "$now${if p.required { "  needed" } else { "" }}", on: p.current.is_some(), msg: if p.kinds.len() == 1 { .Kind { agent: key, id: p.id.clone(), kind: p.kinds[0].clone() } } else { .Open { menu: .Kinds { agent: key, id: p.id.clone() } } } })
+            }
+        }
+        .Kinds { agent, id } => if s.pool.agent(agent) is .Some(a) && s.pool.agents[a].providers.find(|p| p.id == id) is .Some(p) {
+            for k in p.kinds { out.push(Item { label: k.clone(), msg: .Kind { agent, id: id.clone(), kind: k.clone() } }) }
+        }
+        .Sure { what, .. } => {
+            out.push(Item { label: "No", msg: .Shut })
+            out.push(Item { label: "Yes", msg: .Sure { what: what.clone() } })
+        }
+        .Rename | .Folder | .Program | .Address { .. } | .Secret { .. } => {}
+    }
+    out
+}
+
+priv fn commands(s: State, mut out: Vec<Item>) {
+    out.push(Item { label: "New session", note: "Ctrl+N", msg: .New })
+    out.push(Item { label: "Open an earlier session of the agent", note: "Ctrl+R", msg: .Open { menu: .Sessions } })
+    out.push(Item { label: "Open an earlier session of any agent", msg: .Open { menu: .Recent } })
+    out.push(Item { label: "Start an agent", note: "Ctrl+T", msg: .Open { menu: .Agents } })
+    out.push(Item { label: "Folder for new sessions", note: agents.first_line(s.cwd, 40), msg: .Open { menu: .Folder } })
+    let here = s.agent()
+    for a in s.pool.agents {
+        let .Ready(info) = a.state else { continue }
+        for w in info.sign_in { out.push(Item { label: "Sign in to ${a.profile.name}: ${w.name}", note: unmarked(w.about.clone() ?? ""), msg: .SignIn { agent: a.key, method: w.id.clone() } }) }
+        if here != .Some(a.key) { continue }
+        if a.account is .Some(x) && x.signed_in == .Some(true) { out.push(Item { label: "Sign out of ${a.profile.name}", msg: .SignOut }) }
+        if info.can.quota { out.push(Item { label: "Quota", note: "F4", msg: .Show { page: .Quota } }) }
+        if info.can.providers { out.push(Item { label: "Providers of models", msg: .Open { menu: .Providers } }) }
+    }
+    if s.pool.current is .Some(i) {
+        let c = s.pool.open[i]
+        let can = s.pool.can(i)
+        if s.running() { out.push(Item { label: "Stop the turn", note: "Esc", msg: .Cancel }) }
+        if c.queue.waiting.len() > 0 { out.push(Item { label: "Send what waits now", note: "Alt+S", msg: .Steer }) }
+        if c.queue.waiting.len() + c.thread.pending.len() > 0 { out.push(Item { label: "Take back what waits", note: "Alt+Z", msg: .Unqueue }) }
+        out.push(Item { label: "Options of the session", note: "Ctrl+O", msg: .Open { menu: .Options } })
+        // The values themselves, so that searching for one finds it.
+        for o in c.thread.options { for x in o.choices { if x.id != o.value { out.push(Item { label: "${o.name}: ${x.name}", note: unmarked(x.about.clone() ?? ""), msg: .Choose { id: o.id.clone(), value: x.id.clone() } }) } } }
+        if can.rename { out.push(Item { label: "Rename the session", note: "F2", msg: .Open { menu: .Rename } }) }
+        if can.fork { out.push(Item { label: "Fork the session", note: "Ctrl+F", msg: .Open { menu: .Forks } }) }
+        out.push(Item { label: "Rewind the session", note: "F8", msg: .Open { menu: .Rewinds } })
+        if can.status { out.push(Item { label: "Status of the session", msg: .Status }) }
+        out.push(Item { label: "Tokens and cost", msg: .Show { page: .Tokens } })
+        if s.tabs().len() > 1 { out.push(Item { label: "Open sessions", note: "Ctrl+S", msg: .Open { menu: .Tabs } }) }
+        out.push(Item { label: "Restart the agent", note: "F5", msg: .Restart })
+        out.push(Item { label: "Close the session", note: "Alt+W", msg: .Close })
+    }
+    out.push(Item { label: "How changes are shown: ${s.settings.diff_view}", note: "Ctrl+D", msg: .Sides })
+    out.push(Item { label: "Plan and files at the side", note: "Ctrl+B", msg: .Sidebar })
+    out.push(Item { label: "Log of the agent", note: "Ctrl+L", msg: .Show { page: .Log } })
+    out.push(Item { label: "Settings", note: "F3", msg: .Open { menu: .Settings } })
+    out.push(Item { label: "Save the screen", note: "F12", msg: .Shot })
+    out.push(Item { label: "Keys", note: "F1", msg: .Show { page: .Help } })
+    out.push(Item { label: "Quit", note: "Ctrl+Q", msg: .Quit })
+}
+
+fn shown(o: agents.ConfigOption) -> str { if o.choices.len() > 0 { o.shown() } else if o.value == "true" { "on" } else { "off" } }
+
+/// What choosing the option does: a switch switches, a list opens.
+fn change(o: agents.ConfigOption) -> Msg {
+    if o.choices.len() > 0 { .Open { menu: .Values { id: o.id.clone() } } } else { .Choose { id: o.id.clone(), value: if o.value == "true" { "false" } else { "true" } } }
+}
+
+/// Takes the line that was written.
+pub fn State.write_down(mut s: State) {
+    let .Some(m) = s.menu.clone() else { return }
+    let text = s.field.text.trim()
+    match m {
+        .Rename => {
+            s.shut()
+            if text.len() > 0 && s.pool.current is .Some(i) { s.pool.rename(i, text) }
+        }
+        .Folder => {
+            s.show(.Agents)
+            if text.len() > 0 { s.jobs.push(.Enter { path: text }) }
+        }
+        .Program => {
+            if text.len() == 0 { return }
+            s.shut()
+            let p = s.pool.profiles.any(text)
+            if s.pool.profiles.find(p.id).is_none() { s.pool.profiles.agents.push(p.clone()) }
+            let _ = s.pool.connect(p.id, s.cwd)
+        }
+        .Address { agent, id, kind } => if text.len() == 0 {
+            s.shut()
+            s.pool.set_provider(agent, id, kind, "", Vec.new())
+        } else { s.show(.Secret { agent, id: id.clone(), kind: kind.clone(), address: text }) }
+        .Secret { agent, id, kind, address } => {
+            s.shut()
+            let headers: Vec<(str, str)> = if text.len() == 0 { Vec.new() } else if kind == "anthropic" { [("x-api-key", text)] } else { [("Authorization", "Bearer $text")] }
+            s.pool.set_provider(agent, id, kind, address, headers)
+        }
+        _ => {}
+    }
+}
+
+/// Does what Alt with a letter stands for, with the line that is chosen. `true` to quit.
+pub fn State.act(mut s: State, letter: u32) -> bool {
+    if s.page is .Some(p) { return s.act_page(p.clone(), letter) }
+    let .Some(m) = s.menu.clone() else { return false }
+    let items = s.items()
+    let on: Option<Msg> = if s.at < items.len() { .Some(items[s.at].msg.clone()) } else { .None }
+    match m {
+        .Agents => {
+            if letter == 'd' { s.show(.Folder); return false }
+            if letter == 'c' { s.show(.Program); return false }
+            if letter == 'r' { s.show(.Recent); return false }
+            if on is .Some(.Connect { profile }) { s.with_agent(profile, letter) }
+        }
+        .Sessions => {
+            if letter == 'r' { s.show(.Recent); return false }
+            if letter == 'h' {
+                s.pool.archived = !s.pool.archived
+                s.pool.refresh()
+                return false
+            }
+            let .Some(.Visit { agent, session: id }) = on else { return false }
+            let .Some(a) = s.pool.agent(agent) else { return false }
+            let .Ready(info) = s.pool.agents[a].state else { return false }
+            let .Some(x) = s.pool.agents[a].sessions.find(|x| x.id == id) else { return false }
+            if letter == 'd' {
+                if info.can.delete { s.show(.Sure { ask: "Delete “${agents.first_line(x.title.clone() ?? id, 40)}” for good?", what: .Delete { agent, session: id.clone() } }) } else { s.complain("This agent cannot delete sessions") }
+            } else if letter == 'a' {
+                if info.can.archive { s.pool.archive(agent, id, !x.archived) } else { s.complain("This agent has no archive") }
+            }
+        }
+        _ => {}
+    }
+    false
+}
+
+/// What can be done with an agent that is not started.
+pub fn State.with_agent(mut s: State, id: str, letter: u32) {
+    let .Some(p) = s.pool.profiles.find(id) else { return }
+    match letter {
+        'i' => { let _ = s.on(.Show { page: .About { profile: id.clone() } }) }
+        'p' => {
+            turn(mut s.settings.pinned, id)
+            s.jobs.push(.Pins(s.settings.pinned.clone()))
+            // Stay on the agent, wherever it is now.
+            let items = s.items()
+            if items.find_index(|x| x.msg == .Connect { profile: id.clone() }) is .Some(k) { s.at = k }
+        }
+        't' => {
+            s.tried.retain(|t| t.0 != id)
+            s.tried.push((id.clone(), "trying…", true))
+            s.jobs.push(.Try { profile: id.clone() })
+        }
+        'n' => if p.install.len() > 0 { s.show(.Sure { ask: "Run ${p.install}?", what: .Aside { words: ["sh", "-c", p.install.clone()] } }) }
+        'l' => if p.login.len() > 0 { s.jobs.push(.Aside { words: ["sh", "-c", p.login.clone()], env: Vec.new(), cwd: s.cwd.clone(), then: .None }) }
+        'o' => if p.home.len() > 0 { s.jobs.push(.Browse(p.home.clone())) }
+        _ => {}
+    }
+}

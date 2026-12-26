@@ -1,0 +1,455 @@
+/// Does the [[Job]]s: files, the clipboard, notifications, other programs. What is quick is done at once,
+/// between two pictures; the rest goes to tasks, so that the screen never waits.
+namespace agentblood.tui
+
+/// Slow things, for the helpers.
+@derive(std.Eq)
+pub enum Slow {
+    Survey { root: str }
+    Try { profile: agents.Profile, cwd: str }
+    /// Runs a program that shows itself somewhere else, such as a browser or a notifier.
+    Start { words: Vec<str> }
+    /// Plays a sound; high for a question, low for the end of a turn.
+    Sound { asks: bool }
+}
+
+/// What the program knows about where it runs.
+pub struct World {
+    pub env: Vec<(str, str)>
+    pub config: str
+    /// Where history is kept.
+    pub states: str
+    /// A folder of this run alone.
+    pub private: str
+    pub caps: terminal.Caps
+    /// The last title and sign of progress that the terminal was given.
+    title: str = ""
+    works: bool = false
+    pictures: u64 = 0
+}
+
+fn variable(env: Vec<(str, str)>, name: str) -> str { if env.find(|e| e.0 == name) is .Some(e) { e.1.clone() } else { "" } }
+
+/// Whether the screen is on another computer, where nothing that is opened here would be seen.
+fn is_remote(env: Vec<(str, str)>) -> bool { variable(env, "SSH_CONNECTION").len() > 0 || variable(env, "SSH_TTY").len() > 0 || variable(env, "AGENTBLOOD_SERVED").len() > 0 }
+
+pub fn states_dir(env: Vec<(str, str)>) -> str {
+    let x = variable(env, "XDG_STATE_HOME")
+    if x.len() > 0 { "$x/agentblood" } else { "${variable(env, "HOME")}/.local/state/agentblood" }
+}
+
+/// Writes to the terminal, between two pictures.
+priv fn World.emit(w: World, raw: str, through: bool) needs { std.sys.Stdio } {
+    if raw.len() == 0 { return }
+    let text = raw.clone()
+    if through && !(w.caps.mux is .None | .Zellij) {
+        let out = std.bytes.Bytes.new()
+        terminal.write_passthrough(mut out, std.bytes.of_str(raw), w.caps.mux)
+        text = std.text.from_utf8_lossy(out.view_of())
+    }
+    let _ = (try std.sys.Stdio.write_out(text)).ok()
+}
+
+/// Puts text on the clipboard.
+priv fn World.clip(w: World, text: str) needs { std.sys.Stdio } {
+    // tmux may take it for itself, hand it on, or both; which of these it does is a setting.
+    if w.caps.mux is .Tmux { w.emit(terminal.clip_seq(text), false) }
+    w.emit(terminal.clip_seq_for(text, w.caps.mux), false)
+}
+
+/// The best way to draw pictures here.
+pub fn best_way(caps: terminal.Caps) -> Way { if caps.color is .Truecolor && caps.kind is .Kitty | .Ghostty && caps.mux is .None { .Kitty } else { .Blocks } }
+
+/// Terminals that show progress and do not take the sequence for a message.
+priv fn shows_progress(k: terminal.Kind) -> bool { k is .Ghostty | .Libghostty | .WindowsTerminal | .WezTerm }
+
+/// Tells the terminal the title and whether something works, when that has changed.
+pub fn World.present(mut w: World, s: State) needs { std.sys.Stdio } {
+    if s.settings.alerts.title {
+        let t = clean(s.title()).replace("\n", " ")
+        if t != w.title {
+            w.title = t
+            w.emit("\x1b]2;${w.title}\x1b\\", false)
+        }
+    }
+    let works = s.works()
+    if works != w.works && shows_progress(w.caps.kind) { w.emit(if works { "\x1b]9;4;3\x1b\\" } else { "\x1b]9;4;0\x1b\\" }, true) }
+    w.works = works
+}
+
+/// Gives the terminal back as it was.
+pub fn World.leave(mut w: World) needs { std.sys.Stdio } {
+    if w.works && shows_progress(w.caps.kind) { w.emit("\x1b]9;4;0\x1b\\", true) }
+    if w.title.len() > 0 { w.emit("\x1b]2;\x1b\\", false) }
+    // Pictures stay in the terminal's memory otherwise.
+    if w.pictures > 0 { w.emit("\x1b_Ga=d,d=A,q=2\x1b\\", true) }
+    w.title = ""
+    w.works = false
+}
+
+/// Does all jobs of `s`. Gives back a command that wants the screen for itself.
+pub fn World.serve(mut w: World, mut s: State, slow: std.sync.Channel<Slow>, errands: std.sync.Channel<Errand>) -> Option<Job> needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let aside: Option<Job> = .None
+    // A job may ask for others.
+    for _round in 0..4 {
+        let all = s.take_jobs()
+        if all.len() == 0 { break }
+        for j in all { if j is .Aside { .. } { aside = .Some(j.clone()) } else { w.do_job(mut s, j, slow, errands) } }
+    }
+    aside
+}
+
+priv fn World.do_job(mut w: World, mut s: State, j: Job, slow: std.sync.Channel<Slow>, errands: std.sync.Channel<Errand>) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    match j {
+        .Save { key, value } => {
+            let new: Option<str> = try { agents.with_setting(agents.file_text(w.config)?, key, value)? }
+            w.change(mut s, new)
+        }
+        .Pins(ids) => {
+            let new: Option<str> = try { agents.with_pinned(agents.file_text(w.config)?, ids)? }
+            w.change(mut s, new)
+        }
+        .Copy(text) => w.clip(text)
+        .Browse(url) => if is_remote(w.env) {
+            w.clip(url)
+            s.pool.news.push("The link is on the clipboard, as there is no browser here")
+        } else { let _ = slow.send(.Start { words: [if std.os.target() is .MacOs { "open" } else { "xdg-open" }, url.clone()] }) }
+        .Send { agent, session: id, text, how, notes } => {
+            let i = s.pool.place(agent, id)
+            let can: agents.Abilities = if i is .Some(k) { s.pool.can(k) } else { agents.Abilities {} }
+            let p = agents.Prompt { text: text.clone(), parts: Vec.new() }
+            for n in notes {
+                // An agent that takes no files gets them as text.
+                if n is .File { text: t, .. } && !can.files { p.text = "${p.text}\n\n```\n${t.trim_end()}\n```" } else { p.parts.push(n.clone()) }
+            }
+            for m in mentions(text) { if w.attached(s.home(), m, can) is .Some(x) { p.parts.push(x) } }
+            let _ = s.on(.Ready { agent, session: id.clone(), prompt: p, how })
+        }
+        .Remember { text, shell, cwd } => w.append("history.jsonl", std.json.encode(Past { text: text.clone(), shell, cwd: cwd.clone(), time: seconds() }), 1000)
+        .Keep(r) => w.append("sessions.jsonl", std.json.encode(Recent { time: seconds(), ..r.clone() }), 400)
+        .Alert { title, text, asks } => w.alert(s.settings.alerts, title, text, asks, slow)
+        .Survey { root } => { let _ = slow.send(.Survey { root: root.clone() }) }
+        .Outline { path } => {
+            let marks: Vec<Mark> = if w.small_text(path, 1_000_000) is .Some(t) { outline(path, t) } else { Vec.new() }
+            let _ = s.on(.Outlined { path: path.clone(), marks })
+        }
+        .Enter { path } => {
+            let full = agents.at_home(path, w.env)
+            if !full.starts_with("/") { full = "${s.cwd}/$full" }
+            let real: Option<str> = try std.sys.Fs.resolve(full)
+            if real is .Some(r) && kind_of(r) is .Some(.Dir) { let _ = s.on(.Entered { path: r }) } else { s.complain("$path is no folder") }
+        }
+        .Run { agent, session: id, id: run, line, cwd } => { let _ = errands.send(.Run { agent, session: id.clone(), id: run.clone(), line: line.clone(), cwd: cwd.clone() }) }
+        .Type { agent, session: id, line } => { let _ = errands.send(.Type { agent, session: id.clone(), line: line.clone() }) }
+        .Interrupt { agent, session: id } => { let _ = errands.send(.Interrupt { agent, session: id.clone() }) }
+        .Hang { agent, session: id } => { let _ = errands.send(.Hang { agent, session: id.clone() }) }
+        .Try { profile } => if s.pool.profiles.find(profile) is .Some(p) { let _ = slow.send(.Try { profile: p, cwd: s.cwd.clone() }) }
+        .Export { name, bytes } => {
+            let home = variable(w.env, "HOME")
+            let folder = if kind_of("$home/Downloads") is .Some(.Dir) { "$home/Downloads" } else { home }
+            let dot = name.rfind(".") ?? name.len()
+            let path = "$folder/$name"
+            let n: u64 = 2
+            // Nothing that is there is written over.
+            while kind_of(path).is_some() { path = "$folder/${name[0..dot]}-$n${name[dot..name.len()]}"; n += 1 }
+            if (try std.sys.Fs.write(path, bytes)).is_ok() { s.pool.news.push("Saved as $path") } else { s.complain("Cannot write $path") }
+        }
+        .Picture { id, png, cols, rows } => w.give(id, png, cols, rows)
+        .Screen => {
+            let (picture, text) = screenshot(mut s, s.size.room.to_u16(), s.size.lines.to_u16())
+            w.do_job(mut s, .Copy(text), slow, errands)
+            w.do_job(mut s, .Export { name: "agentblood.svg", bytes: picture }, slow, errands)
+        }
+        .Aside { .. } => {}
+    }
+}
+
+priv fn kind_of(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try { std.sys.Fs.stat(std.sys.Fs.resolve(path)?)? }
+    if st is .Some(x) { .Some(x.kind) } else { .None }
+}
+
+fn seconds() -> u64 needs { std.sys.Clock } { (std.time.wall_ns() / 1_000_000_000).to_u64() }
+
+/// Writes `config.toml` anew, which is made when it is not there. `.None` is what it cannot be changed to.
+priv fn World.change(w: World, mut s: State, text: Option<str>) needs { std.sys.Fs } {
+    let .Some(new) = text else {
+        s.complain("${w.config} cannot be changed as it is")
+        return
+    }
+    try {
+        let folder = w.config[0..w.config.rfind("/") ?? 0].clone()
+        if folder.len() > 0 { std.sys.Fs.make_dir_all(folder)? }
+        // Written next to it and moved there, so that nothing is lost half way.
+        std.sys.Fs.write("${w.config}.new", std.bytes.of_str(new).view_of().to_vec())?
+        std.sys.Fs.rename("${w.config}.new", w.config)?
+    } catch { std.sys.IoError { path, kind } => s.complain("$path: $kind") }
+}
+
+/// Adds a line to a file of what was. It is cut when it has twice as many as wanted.
+priv fn World.append(w: World, name: str, line: str, most: u64) needs { std.sys.Fs } {
+    let path = "${w.states}/$name"
+    let _ = (try {
+        if !std.sys.Fs.exists(w.states)? {
+            std.sys.Fs.make_dir_all(w.states[0..w.states.rfind("/") ?? 0])?
+            // Nobody else is to read what was asked.
+            std.sys.Fs.create_dir_mode(w.states, 448)?
+        }
+        let fd = std.sys.Fs.open(path, .Append)?
+        {
+            defer { let _ = (try std.sys.Fs.close(move fd)).ok() }
+            std.sys.Fs.write_all(fd, std.bytes.of_str("$line\n"))?
+        }
+        if std.sys.Fs.stat(path)?.len > 200_000 {
+            let all = std.text.from_utf8_lossy(std.sys.Fs.read(path)?.view_of()).trim_end().split("\n")
+            if all.len() > most * 2 {
+                std.sys.Fs.write("$path.new", std.bytes.of_str("${std.text.join(all.slice(all.len() - most, all.len()), "\n")}\n").view_of().to_vec())?
+                std.sys.Fs.rename("$path.new", path)?
+            }
+        }
+    }).ok()
+}
+
+/// The lines of a file of what was, as `T`. What cannot be read is left out.
+priv fn World.lines(w: World, name: str) -> Vec<str> needs { std.sys.Fs } {
+    let raw: Option<Vec<u8>> = try std.sys.Fs.read("${w.states}/$name")
+    let .Some(b) = raw else { return Vec.new() }
+    [l.clone() for l in std.text.from_utf8_lossy(b.view_of()).split("\n") if l.len() > 0]
+}
+
+/// Reads prompts and sessions of earlier times.
+pub fn World.recall(w: World, mut s: State) needs { std.sys.Fs } {
+    if !s.settings.history { return }
+    for l in w.lines("history.jsonl") {
+        let p: Option<Past> = try std.json.decode<Past>(l)
+        if p is .Some(x) { s.history.push(x) }
+    }
+    for l in w.lines("sessions.jsonl") {
+        let r: Option<Recent> = try std.json.decode<Recent>(l)
+        // The newest word on a session counts, and the newest session comes first.
+        if r is .Some(x) {
+            s.recent.retain(|y| !(y.agent == x.agent && y.session == x.session))
+            s.recent.insert(0, x) ?? ()
+        }
+    }
+}
+
+/// The text of a file that is not too large and is text.
+priv fn World.small_text(_w: World, path: str, most: u64) -> Option<str> needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try { std.sys.Fs.stat(std.sys.Fs.resolve(path)?)? }
+    let .Some(x) = st else { return .None }
+    if !(x.kind is .File) || x.len > most { return .None }
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    if text is .Some(t) && !t.contains("\0") { .Some(t.clone()) } else { .None }
+}
+
+/// The most of a file that goes along by itself; of a larger one only where it is.
+const MOST_FILE: u64 = 256 * 1024
+const MOST_MEDIA: u64 = 20 * 1024 * 1024
+
+/// What a kind of file is called.
+priv fn mime_of(path: str) -> Option<str> {
+    let end = std.text.lower(lang_of(path))
+    .Some(match end {
+        "png" => "image/png", "jpg" | "jpeg" => "image/jpeg", "gif" => "image/gif", "webp" => "image/webp", "wav" => "audio/wav", "mp3" => "audio/mpeg"
+        "ogg" => "audio/ogg", "flac" => "audio/flac", "m4a" => "audio/mp4", "md" => "text/markdown", "json" => "application/json", "html" => "text/html"
+        "pdf" => "application/pdf", _ => return .None
+    })
+}
+
+/// A path as a URI.
+pub fn file_uri(path: str) -> str {
+    let out = "file://"
+    let digits = "0123456789ABCDEF"
+    for b in std.bytes.of_str(path) {
+        if b >= '0' && b <= '9' || b >= 'A' && b <= 'Z' || b >= 'a' && b <= 'z' || b == '/' || b == '.' || b == '-' || b == '_' || b == '~' { out.push(std.text.from_scalar(b.to_u32())) } else {
+            out.push("%")
+            out.push(digits[(b >> 4).to_u64()..(b >> 4).to_u64() + 1])
+            out.push(digits[(b & 15).to_u64()..(b & 15).to_u64() + 1])
+        }
+    }
+    out
+}
+
+/// What goes along for `@name`; `.None` when there is no such file.
+priv fn World.attached(w: World, home: str, name: str, can: agents.Abilities) -> Option<agents.Part> needs { std.sys.Fs } {
+    let path = agents.at_home(name, w.env)
+    if !path.starts_with("/") { path = "$home/$path" }
+    let lines: Option<(u64, u64)> = .None
+    // `file:3-9` is a part of it.
+    if kind_of(path).is_none() && last_of(path, ":") is .Some(k) {
+        let part = path[k + 1..path.len()].clone()
+        let dash = part.find("-") ?? return .None
+        lines = .Some((std.num.parse_u64(part[0..dash].clone()) ?? return .None, std.num.parse_u64(part[dash + 1..part.len()].clone()) ?? return .None))
+        path = path[0..k].clone()
+    }
+    let kind = kind_of(path) ?? return .None
+    let uri = file_uri(path)
+    let mime = mime_of(path)
+    let link: agents.Part = .Link { name: without(name, "/"), uri: uri.clone(), about: .None, mime: mime.clone(), size: .None }
+    if !(kind is .File) { return .Some(link) }
+    let size = (try std.sys.Fs.stat(std.sys.Fs.resolve(path) ?? path.clone())).ok() ?? return .Some(link)
+    if mime is .Some(m) && size.len <= MOST_MEDIA && (m.starts_with("image/") && can.images || m.starts_with("audio/") && can.audio) {
+        let data: Option<Vec<u8>> = try std.sys.Fs.read(path)
+        if data is .Some(d) { return .Some(if m.starts_with("image/") { .Image { mime: m.clone(), data: d, uri: .Some(uri) } } else { .Audio { mime: m.clone(), data: d } }) }
+    }
+    if can.files && w.small_text(path, if lines.is_some() { 4 * 1024 * 1024 } else { MOST_FILE }) is .Some(t) {
+        if lines is .Some((a, b)) {
+            let all = t.split("\n")
+            let from = std.num.min(std.num.max(a, 1) - 1, all.len())
+            let to = std.num.max(std.num.min(b, all.len()), from)
+            return .Some(.File { uri: "$uri#L$a-L$b", mime, text: std.text.join(all.slice(from, to), "\n") })
+        }
+        return .Some(.File { uri, mime, text: t })
+    }
+    .Some(.Link { name: name.clone(), uri, about: .None, mime, size: .Some(size.len) })
+}
+
+/// Calls for attention, the way the settings say.
+priv fn World.alert(w: World, how: agents.Alerts, title: str, text: str, asks: bool, slow: std.sync.Channel<Slow>) needs { std.sys.Fs, std.sys.Stdio } {
+    if asks { w.emit("\x07", false) }
+    if how.sounds && !is_remote(w.env) { let _ = slow.send(.Sound { asks }) }
+    let t = clean(title).replace("\n", " ")
+    let b = clean(text).replace("\n", " ")
+    let mac = std.os.target() is .MacOs
+    let desktop = how.method != "terminal" && !is_remote(w.env) && agents.program(if mac { "osascript" } else { "notify-send" }, w.env).is_some()
+    if desktop {
+        let _ = slow.send(.Start { words: if mac { ["osascript", "-e", "display notification ${apple(b)} with title ${apple(t)}"] } else { ["notify-send", "--app-name=agentblood", "--", t, b] } })
+        return
+    }
+    let out = std.bytes.Bytes.new()
+    let proto: terminal.NotifyProto = if w.caps.notify is .None { .Osc9 } else { w.caps.notify }
+    let _ = terminal.write_notification(mut out, proto, w.caps.mux, t, b, 1)
+    w.emit(std.text.from_utf8_lossy(out.view_of()), false)
+}
+
+/// `text` as AppleScript has it.
+priv fn apple(text: str) -> str { "\"${text.replace("\\", "\\\\").replace("\"", "\\\"")}\"" }
+
+/// Hands a picture to a terminal that knows kitty's protocol, in pieces, and lays it behind cells.
+priv fn World.give(mut w: World, id: u32, png: Vec<u8>, cols: u64, rows: u64) needs { std.sys.Stdio } {
+    let data = std.enc.base64_str(png.view_of(), .Standard)
+    let at: u64 = 0
+    let out = ""
+    while at < data.len() {
+        let end = std.num.min(at + 4096, data.len())
+        let more: u64 = if end < data.len() { 1 } else { 0 }
+        out.push(if at == 0 { "\x1b_Ga=T,U=1,q=2,f=100,i=$id,c=$cols,r=$rows,m=$more;" } else { "\x1b_Gq=2,m=$more;" })
+        out.push(data[at..end])
+        out.push("\x1b\\")
+        at = end
+    }
+    w.pictures += 1
+    w.emit(out, false)
+}
+
+/// Does slow things until there will be no more. Several of these may run side by side.
+pub fn help(slow: std.sync.Channel<Slow>, out: std.sync.Sink<Msg>, waker: terminal.Waker, env: Vec<(str, str)>, folder: str)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, http.HostLookup, terminal.TermWakeSys }
+{
+    while (try slow.recv()) is .Ok(x) {
+        match x {
+            .Survey { root } => tell(out, waker, .Files { root: root.clone(), files: survey(root) })
+            .Try { profile, cwd } => {
+                let (result, ok) = agents.try_out(profile, cwd, env, "$folder/try-${std.sys.Clock.now()}")
+                tell(out, waker, .Tried { profile: profile.id.clone(), result, ok })
+            }
+            .Start { words } => if !quiet(words) { tell(out, waker, .Complain { text: "Cannot start ${words[0]}" }) }
+            .Sound { asks } => play(asks, env, folder)
+        }
+    }
+}
+
+/// Runs a program without a word. `false` when it could not be started.
+priv fn quiet(words: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(words[0])
+    cmd.args = [words[i].clone() for i in 1..words.len()]
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    cmd.timeout_ns = 20_000_000_000
+    (try std.sys.Process.run_status(cmd)).is_ok()
+}
+
+/// The most files that are listed.
+const MOST_FILES: u64 = 200_000
+
+/// The files under `root` in order, without those that git ignores.
+fn survey(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let o = walk.Options.new([root.clone()])
+    o.gitignore = .Always
+    let w = walk.Walk.new(o)
+    let out: Vec<str> = Vec.new()
+    while w.next() is .Some(e) {
+        if !(e.kind is .Dir) { out.push(e.rel.clone()) }
+        if out.len() >= MOST_FILES { break }
+    }
+    out.sort()
+    out
+}
+
+/// The bytes of a number, the lowest first.
+priv fn word(mut b: std.bytes.Bytes, x: u64, size: u64) { for k in 0..size { b.push_byte((x >> (k * 8).to_u32() & 255).to_u8()) } }
+
+/// Two short tones, made here.
+pub fn tones(first: u64, second: u64) -> Vec<u8> {
+    let rate: u64 = 22050
+    let n = rate * 24 / 100
+    let out = std.bytes.Bytes.new()
+    out.push_str("RIFF")
+    word(mut out, 36 + n * 2, 4)
+    out.push_str("WAVEfmt ")
+    word(mut out, 16, 4)
+    word(mut out, 1, 2)
+    word(mut out, 1, 2)
+    word(mut out, rate, 4)
+    word(mut out, rate * 2, 4)
+    word(mut out, 2, 2)
+    word(mut out, 16, 2)
+    out.push_str("data")
+    word(mut out, n * 2, 4)
+    for i in 0..n {
+        let half = n / 2
+        let k = i % half
+        let f = if i < half { first } else { second }
+        // Soft at both ends, so that it does not click.
+        let edge = std.num.min(std.num.min(k, half - k), 600).to_f64() / 600.0
+        let v = std.f64.sin(2.0 * 3.14159265358979 * f.to_f64() * i.to_f64() / rate.to_f64()) * edge * 7000.0
+        let x = v.to_i64()
+        word(mut out, (if x < 0 { x + 65536 } else { x }).to_u64(), 2)
+    }
+    out.view_of().to_vec()
+}
+
+priv fn play(asks: bool, env: Vec<(str, str)>, folder: str) needs { std.sys.Fs, std.sys.Process } {
+    let path = "$folder/${if asks { "asks" } else { "done" }}.wav"
+    if kind_of(path).is_none() { let _ = (try std.sys.Fs.write(path, if asks { tones(660, 880) } else { tones(660, 495) })).ok() }
+    for name in ["afplay", "paplay", "pw-play", "aplay"] {
+        if agents.program(name, env).is_none() { continue }
+        let all: Vec<str> = if name == "aplay" { [name.clone(), "-q"] } else { [name.clone()] }
+        all.push(path.clone())
+        let _ = quiet(all)
+        return
+    }
+}
+
+/// The screen as a picture and as text.
+pub fn screenshot(mut s: State, w: u16, h: u16) -> (Vec<u8>, str) {
+    let app = tui.TestApp.new<Msg>(w, h)
+    app.draw { mut v => draw(mut s, mut v) }
+    let lines: Vec<Line> = Vec.new()
+    let g = app.rt.grid
+    for y in 0..g.rows {
+        let l = Line {}
+        for x in 0..g.cols {
+            if terminal.cell_width(g, x, y) == 0 { continue }
+            let text = terminal.cell_text(g, x, y)
+            let c = terminal.cell_style(g, x, y)
+            let style = tui.Style { foreground: tui.Color.from_raw(terminal.pack_color(c.fg)), background: tui.Color.from_raw(terminal.pack_color(c.bg)), attributes: c.attr.bits }
+            let n = l.bits.len()
+            if n > 0 && l.bits[n - 1].style == style { l.bits[n - 1].text.push(text) } else { l.bits.push(bit(text, style)) }
+        }
+        lines.push(l)
+    }
+    let th: tui.Theme = if s.theme is .Some(t) { t.clone() } else { tui.Theme.dark(.Truecolor) }
+    (svg_of(lines, th), app.text())
+}

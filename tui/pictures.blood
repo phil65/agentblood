@@ -1,0 +1,107 @@
+/// Pictures in cells. Every terminal can show two pixels per cell, one above the other; some can put the
+/// picture itself behind cells that name it.
+namespace agentblood.tui
+
+@derive(std.Copy, std.Eq)
+pub enum Way { Off, Blocks, Kitty }
+
+/// The most rows a picture takes.
+const MOST_ROWS: u64 = 24
+
+/// A picture that was made for the screen. Drawing one anew with every token would be too slow.
+priv struct Shot { digest: u64, len: u64, width: u64, way: Way, lines: Vec<Line> }
+
+pub struct Album {
+    pub way: Way = .Blocks
+    /// Pictures the terminal has to be given.
+    pub jobs: Vec<Job> = Vec.new()
+    priv shots: Vec<Shot> = Vec.new()
+    priv next: u32 = 1
+}
+
+pub fn Album.new() -> Album { Album {} }
+
+/// The most pictures that are kept; the oldest go first.
+const MOST_SHOTS: u64 = 64
+
+priv fn digest(data: Vec<u8>) -> u64 {
+    // FNV-1a. It only tells pictures of one conversation apart.
+    let h: u64 = 0xcbf29ce484222325
+    for b in data { h = (h ^ b.to_u64()).wrapping_mul(0x100000001b3) }
+    h
+}
+
+/// `data` as lines no wider than `width`; `.None` when it cannot be read or must not be drawn.
+pub fn Album.lines(mut a: Album, data: Vec<u8>, width: u64, ground: tui.Color) -> Option<Vec<Line>> {
+    if a.way is .Off || data.len() == 0 { return .None }
+    let d = digest(data)
+    if a.shots.find(|s| s.digest == d && s.len == data.len() && s.width == width && s.way == a.way) is .Some(s) { return .Some(s.lines.clone()) }
+    let img: Option<image.Image> = try image.decode(data.view_of(), image.Caps.default())
+    let .Some(i) = img else { return .None }
+    let (cols, rows) = room(i.w.to_u64(), i.h.to_u64(), width)
+    let lines: Option<Vec<Line>> = if a.way is .Kitty { a.behind(i, cols, rows) } else { blocks(i, cols, rows, ground) }
+    let .Some(l) = lines else { return .None }
+    if a.shots.len() >= MOST_SHOTS { let _ = (try a.shots.remove(0)).ok() }
+    a.shots.push(Shot { digest: d, len: data.len(), width, way: a.way, lines: l.clone() })
+    .Some(l)
+}
+
+/// The cells for a picture. A cell is twice as high as wide; no picture is made larger than one pixel
+/// per half cell.
+fn room(w: u64, h: u64, width: u64) -> (u64, u64) {
+    let cols = std.num.max(std.num.min(w, width), 1)
+    let rows = std.num.max((h * cols / std.num.max(w, 1) + 1) / 2, 1)
+    if rows <= MOST_ROWS { return (cols, rows) }
+    (std.num.min(std.num.max(MOST_ROWS * 2 * w / std.num.max(h, 1), 1), width), MOST_ROWS)
+}
+
+priv fn blocks(i: image.Image, cols: u64, rows: u64, ground: tui.Color) -> Option<Vec<Line>> {
+    let small: Option<image.Image> = try image.resample(i, cols.to_u32(), (rows * 2).to_u32(), .Box)
+    let .Some(s) = small else { return .None }
+    let out: Vec<Line> = Vec.new()
+    for y in 0..rows {
+        let l = Line {}
+        for x in 0..cols {
+            let style = tui.Style { foreground: pixel(s, x, y * 2, ground), background: pixel(s, x, y * 2 + 1, ground) }
+            // Neighbours that look the same are one piece.
+            let n = l.bits.len()
+            if n > 0 && l.bits[n - 1].style == style { l.bits[n - 1].text.push("▀") } else { l.bits.push(bit("▀", style)) }
+        }
+        out.push(l)
+    }
+    .Some(out)
+}
+
+priv fn pixel(i: image.Image, x: u64, y: u64, ground: tui.Color) -> tui.Color {
+    let at = (y * i.w.to_u64() + x) * 4
+    tui.Color.tint(ground, tui.Color.rgb(i.pixels[at], i.pixels[at + 1], i.pixels[at + 2]), i.pixels[at + 3])
+}
+
+/// The marks by which kitty finds the row of a cell. Its columns follow from the cell before.
+const ROW_MARKS: [u32; 24] = [
+    0x305, 0x30D, 0x30E, 0x310, 0x312, 0x33D, 0x33E, 0x33F, 0x346, 0x34A, 0x34B, 0x34C
+    0x350, 0x351, 0x352, 0x357, 0x35B, 0x363, 0x364, 0x365, 0x366, 0x367, 0x368, 0x369
+]
+
+/// Cells that kitty and those like it replace by the picture: a character for this, whose colour is the
+/// picture's number, with marks for the row and the column.
+priv fn Album.behind(mut a: Album, i: image.Image, cols: u64, rows: u64) -> Option<Vec<Line>> {
+    // Cells have about ten by twenty pixels; more would only be sent and thrown away.
+    let w = std.num.min(i.w.to_u64(), cols * 20)
+    let h = std.num.max(i.h.to_u64() * w / std.num.max(i.w.to_u64(), 1), 1)
+    let png: Option<Vec<u8>> = try { image.png_encode(if w < i.w.to_u64() { image.resample(i, w.to_u32(), h.to_u32(), .Lanczos)? } else { i.clone() })? }
+    let .Some(p) = png else { return .None }
+    let id = a.next
+    a.next += 1
+    a.jobs.push(.Picture { id, png: p, cols, rows })
+    let ink = tui.Style { foreground: tui.Color.rgb((id >> 16 & 255).to_u8(), (id >> 8 & 255).to_u8(), (id & 255).to_u8()) }
+    let out: Vec<Line> = Vec.new()
+    for y in 0..rows {
+        let row = std.text.from_scalar(ROW_MARKS[y])
+        // The first cell says the column, too; those after it go on from there.
+        let text = "${std.text.from_scalar(0x10EEEE)}$row${std.text.from_scalar(ROW_MARKS[0])}"
+        for _x in 1..cols { text.push(std.text.from_scalar(0x10EEEE)); text.push(row) }
+        out.push(one(text, ink))
+    }
+    .Some(out)
+}

@@ -58,9 +58,10 @@ pub fn Meter.level(m: Meter) -> Level {
     if p >= 100.0 { .Over } else if p >= 80.0 { .Warning } else { .Fine }
 }
 
-/// The quota in a few words: a pool that is used up, or else the fullest meter.
+/// The quota in a few words: a pool that is used up, or else the fullest meter. A pool that is not
+/// available may simply not be part of the plan.
 pub fn quota_line(pools: Vec<QuotaPool>) -> Option<(str, Level)> {
-    for p in pools { if !(p.state is .Open) { return .Some(("quota ${p.label} ${if p.state is .Exhausted { "exhausted" } else { "unavailable" }}", .Over)) } }
+    for p in pools { if p.state is .Exhausted { return .Some(("quota ${p.label} exhausted", .Over)) } }
     let best: Option<Meter> = .None
     for p in pools {
         for m in p.meters { if m.percent is .Some(x) && x > (if best is .Some(b) { b.percent ?? 0.0 } else { 0.0 - 1.0 }) { best = .Some(m.clone()) } }

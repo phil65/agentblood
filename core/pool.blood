@@ -411,7 +411,9 @@ priv fn Pool.event(mut p: Pool, a: u64, e: Event) {
         .FormGone { request } => p.agents[a].forms.retain(|f| f.request != request)
         .PageDone { id } => {
             p.agents[a].forms.retain(|f| !(f.kind is .Page { id: x, .. } && x == id))
-            for i in 0..p.open.len() { if p.open[i].agent == key { p.open[i].thread.forms.retain(|f| !(f.kind is .Page { id: x, .. } && x == id)) } }
+            for i in 0..p.open.len() { if p.open[i].agent == key { p.open[i].thread.forms.retain(|f| !(f.kind is .Page { id: x, .. } && x == id))
+                p.open[i].thread.calm()
+            } }
         }
         .Account(x) => {
             p.agents[a].account = .Some(x.clone())

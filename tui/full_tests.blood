@@ -1,0 +1,406 @@
+namespace agentblood.tui.tests
+
+fn Screen.on(mut x: Screen, move m: agentblood.tui.Msg) {
+    let _ = x.s.on(move m)
+    x.frame()
+}
+
+fn Screen.can(mut x: Screen, can: agents.Abilities) { x.s.pool.agents[0].state = .Ready(agents.AgentInfo { name: "A", version: "1", protocol: 2, can }) }
+
+/// The jobs without those that only keep things.
+fn Screen.jobs(mut x: Screen) -> Vec<agentblood.tui.Job> { [j.clone() for j in x.s.take_jobs() if !(j is .Survey { .. } | .Remember { .. } | .Keep(_))] }
+
+test "every menu, page and form fits every size" {
+    for (w, h) in [(20u16, 8u16), (33u16, 14u16), (80u16, 24u16), (200u16, 50u16)] {
+        let x = screen("chat", w, h)
+        x.s.pool.agents[0].quota = [agents.QuotaPool { id: "p", label: "A plan with a rather long name", url: .Some("https://example.com/usage"), meters: [agents.Meter { id: "m", label: "Five hours", percent: .Some(93.0), amount: .Some("9 of 10 requests"), window: .Some("PT5H") }] }]
+        x.s.pool.agents[0].log.push(agents.LogLine { kind: .Stderr, text: std.text.repeat("word ", 90) })
+        let menus: Vec<agentblood.tui.Menu> = [.Commands, .Agents, .Sessions, .Recent, .Tabs, .Options, .Forks, .Rewinds, .Settings, .Rename, .Folder, .Program, .Sure { ask: std.text.repeat("Really? ", 30), what: .Browse { url: "x" } }]
+        for m in menus {
+            x.on(.Open { menu: m.clone() })
+            assert tui.lint_layout(x.app.rt.view.decl, x.app.rt.laid).len() == 0
+        }
+        let pages: Vec<agentblood.tui.Page> = [.Help, .Log, .Quota, .Tokens, .About { profile: "claude" }, .Block { key: "t:c4" }]
+        for p in pages {
+            x.on(.Show { page: p.clone() })
+            assert tui.lint_layout(x.app.rt.view.decl, x.app.rt.laid).len() == 0
+        }
+        x.on(.Shut)
+        x.on(.Sidebar)
+        assert tui.lint_layout(x.app.rt.view.decl, x.app.rt.laid).len() == 0
+    }
+}
+
+fn form() -> agents.Form {
+    agents.Form { request: 5, message: "Who are you?", kind: .Fields { title: .None, about: .None, fields: [
+        agents.Field { key: "name", title: "Name", required: true, kind: .Text { least: .None, most: .None, format: .None } }
+        agents.Field { key: "how", title: "How", kind: .One { choices: [agents.Choice { id: "a", name: "Quickly" }, agents.Choice { id: "b", name: "Well" }] } }
+        agents.Field { key: "on", title: "Loud", kind: .Switch }
+    ] } }
+}
+
+test "a form is filled in with the keyboard, and not sent while something is wrong" {
+    let x = screen("chat", 100, 40)
+    x.app.tick(5_000_000_000)
+    x.says(.Form(form()))
+    x.app.tick(1_000_000_000)
+    x.frame()
+    assert x.app.contains("Who are you?") && x.app.contains("Quickly")
+    let _ = x.key('s', terminal.MOD_CTRL)
+    assert x.told().len() == 0 && x.app.contains("This is needed")
+    x.write("Jo")
+    let _ = x.key(terminal.KEY_DOWN, 0)
+    let _ = x.key(terminal.KEY_DOWN, 0)
+    x.write(" ")
+    let _ = x.key('s', terminal.MOD_CTRL)
+    let t = x.told()
+    assert t.len() == 1 && t[0] is .Fill { request: 5, answer: .Accept(all) } && all == [("name", .Text("Jo")), ("how", .Text("b")), ("on", .Switch(false))]
+}
+
+test "a form does not come up under someone's fingers, and Escape cancels it" {
+    let x = screen("chat", 100, 40)
+    x.write("half a word")
+    x.says(.Form(form()))
+    x.app.tick(5_000_000_000)
+    x.frame()
+    assert x.s.filling.is_none() && x.app.contains("Enter fills it in")
+    x.on(.Fill)
+    let _ = x.key(terminal.KEY_ESCAPE, 0)
+    let t = x.told()
+    assert t.len() == 1 && t[0] is .Fill { answer: .Cancel, .. } && x.s.draft.text == "half a word"
+}
+
+test "a page is only opened when it is a web page, else after a question" {
+    let x = screen("chat", 100, 40)
+    x.on(.Follow { url: "https://example.com" })
+    assert x.jobs() == [.Browse("https://example.com")]
+    x.on(.Follow { url: "file:///etc/passwd" })
+    assert x.jobs().len() == 0 && x.app.contains("Open file:///etc/passwd?")
+    // The first answer is no.
+    let _ = x.key(terminal.KEY_ENTER, 0)
+    assert x.jobs().len() == 0
+    x.on(.Follow { url: "mailto:a@b.c" })
+    let _ = x.key(terminal.KEY_DOWN, 0)
+    let _ = x.key(terminal.KEY_ENTER, 0)
+    assert x.jobs() == [.Browse("mailto:a@b.c")]
+}
+
+test "a link is clicked where it stands" {
+    let x = screen("chat", 100, 40)
+    x.says(.Chunk { role: .Agent, message: "l", text: "See [this](https://example.com/a) now" })
+    let rows = x.app.text().lines()
+    let y: u64 = 0
+    for i in 0..rows.len() { if rows[i].contains("See this") { y = i } }
+    let at = rows[y].find("this")?
+    let .Some(ix) = x.app.click(at.to_u16() + 1, y.to_u16()) else { assert false; return }
+    assert x.app.rt.msg_at(ix) == .Some(.Follow { url: "https://example.com/a" })
+    assert x.app.click(at.to_u16() + 40, y.to_u16()).is_none()
+}
+
+test "agents are pinned, tried and started by number" {
+    let x = screen("welcome", 120, 40)
+    let _ = x.key('t', terminal.MOD_CTRL)
+    x.write("codex")
+    let _ = x.hit('p', terminal.MOD_ALT)
+    let _ = x.hit('t', terminal.MOD_ALT)
+    assert x.jobs() == [.Pins(["codex"]), .Try { profile: "codex" }]
+    x.on(.Tried { profile: "codex", result: "Codex 1, ACP v2", ok: true })
+    assert x.app.contains("Codex 1, ACP v2")
+    x.on(.Shut)
+    let _ = x.key('t', terminal.MOD_CTRL)
+    let _ = x.key('1', 0)
+    let started = x.s.pool.take_orders()
+    assert started.len() == 1 && started[0] is .Start { profile: p, .. } && p.id == "codex"
+}
+
+test "a session is deleted only after a question" {
+    let x = screen("chat", 120, 40)
+    x.can(agents.Abilities { list: true, delete: true, archive: true })
+    x.s.pool.agents[0].sessions = [agents.SessionInfo { id: "old", cwd: "/w", title: .Some("Old one") }]
+    let _ = x.key('r', terminal.MOD_CTRL)
+    let _ = x.told()
+    let _ = x.hit('a', terminal.MOD_ALT)
+    assert x.told() == [.Archive { session: "old", on: true }]
+    let _ = x.hit('d', terminal.MOD_ALT)
+    assert x.told().len() == 0 && x.app.contains("for good?")
+    let _ = x.key(terminal.KEY_DOWN, 0)
+    let _ = x.key(terminal.KEY_ENTER, 0)
+    assert x.told() == [.Delete { session: "old" }]
+}
+
+test "a session is renamed; what is typed takes the place of the old name" {
+    let x = screen("chat", 120, 40)
+    x.can(agents.Abilities { rename: true })
+    x.says(.Title(.Set("Old name")))
+    let _ = x.key(terminal.KEY_F1 + 1, 0)
+    x.write("New")
+    let _ = x.hit(terminal.KEY_ENTER, 0)
+    assert x.told() == [.Rename { session: "demo", title: "New" }]
+}
+
+test "a rewind puts the prompt back" {
+    let x = screen("chat", 120, 40)
+    let _ = x.s.pool.prompt(0, "again")
+    let _ = x.told()
+    x.says(.Accepted { message: "u9", key: .None })
+    x.says(.Cursor(agents.CursorPatch { id: "c", rewind: .Set(true), anchor: .Some(agents.Anchor { kind: .User, id: "u9", before: true }) }))
+    x.says(.State(.Idle { stop: .None }))
+    let _ = x.key(terminal.KEY_F1 + 7, 0)
+    assert x.app.contains("Before “again”")
+    let _ = x.key(terminal.KEY_ENTER, 0)
+    assert x.told() == [.Rewind { session: "demo", cursor: "c" }]
+    x.says(.Rewound { cursor: "c" })
+    assert x.s.draft.text == "again" && !x.app.contains("▌ again")
+}
+
+test "while the agent works, Enter steers and Tab queues, if it can do that" {
+    let x = screen("chat", 120, 40)
+    x.can(agents.Abilities { steer: true, queue: true })
+    x.says(.State(.Running))
+    x.write("now")
+    let _ = x.hit(terminal.KEY_ENTER, 0)
+    x.write("later")
+    let _ = x.hit(terminal.KEY_TAB, 0)
+    let t = x.told()
+    assert t[0] is .Prompt { how: .Steer, .. } && t[1] is .Prompt { how: .Queue, .. }
+    assert x.app.contains("Steers  now") && x.app.contains("Next  later")
+    let _ = x.key('z', terminal.MOD_ALT)
+    assert x.told()[0] is .Withdraw { .. } && x.s.draft.text == "later"
+}
+
+test "a proposed prompt is taken with Tab" {
+    let x = screen("chat", 120, 40)
+    x.says(.Suggestions(["Run the tests"]))
+    assert x.app.contains("Run the tests  (Tab)")
+    let _ = x.key(terminal.KEY_TAB, 0)
+    assert x.s.draft.text == "Run the tests"
+}
+
+test "commands go to the shell, and what they gave to the next prompt" {
+    let x = screen("chat", 120, 40)
+    x.can(agents.Abilities { files: true })
+    x.write("!ls")
+    assert x.s.shell && x.s.draft.text == "ls"
+    let _ = x.hit(terminal.KEY_ENTER, 0)
+    let all = x.jobs()
+    let .Run { id, line, .. } = all[0] else { assert false; return }
+    assert line == "ls" && x.app.contains("ls  running")
+    // While it runs, a line goes into it, and Ctrl+C stops it.
+    x.write("y")
+    let _ = x.hit(terminal.KEY_ENTER, 0)
+    let _ = x.hit('c', terminal.MOD_CTRL)
+    let more = x.jobs()
+    assert more[0] is .Type { line: y, .. } && y == "y" && more[1] is .Interrupt { .. }
+    x.on(.Ran { agent: 1, session: "demo", id: id.clone(), bytes: std.bytes.of_str("a.txt\n").view_of().to_vec(), ended: .Some("exit 0"), cwd: "/else" })
+    assert x.app.contains("a.txt") && x.s.shell_cwd() == "/else" && x.app.contains("goes with the next prompt")
+    let _ = x.key(terminal.KEY_ESCAPE, 0)
+    assert !x.s.shell
+    x.write("see")
+    let _ = x.hit(terminal.KEY_ENTER, 0)
+    let sent = x.jobs()
+    assert sent[0] is .Send { text, notes, .. } && text == "see" && notes.len() == 1 && notes[0] is .File { text: t, .. } && t.contains("$$ ls\n(exit 0") && t.contains("a.txt")
+    assert !x.app.contains("goes with the next prompt")
+}
+
+test "an exclamation mark in a prompt is one" {
+    let x = screen("chat", 120, 40)
+    x.write("stop!")
+    assert !x.s.shell && x.s.draft.text == "stop!"
+}
+
+test "files complete by their letters" {
+    let x = screen("chat", 120, 40)
+    x.on(.Files { root: x.s.home(), files: ["README.md", "a b.txt", "src/main.blood", "src/view/conversation_view.blood"] })
+    x.write("see @src")
+    assert x.app.contains("src/")
+    let _ = x.key(terminal.KEY_TAB, 0)
+    // In a folder it goes on with what is in it.
+    assert x.s.draft.text == "see @src/" && x.app.contains("src/main.blood")
+    let _ = x.key('c', terminal.MOD_CTRL)
+    x.write("@convview")
+    let _ = x.key(terminal.KEY_TAB, 0)
+    assert x.s.draft.text == "@src/view/conversation_view.blood "
+    let _ = x.key('c', terminal.MOD_CTRL)
+    x.write("@a")
+    let _ = x.key(terminal.KEY_TAB, 0)
+    assert x.s.draft.text == "@a\\ b.txt " && agentblood.tui.mentions(x.s.draft.text) == ["a b.txt"]
+}
+
+test "names of files in a prompt" {
+    assert agentblood.tui.mentions("see @a.md, (@src/b.rs) and me@x.org @c:3-9.") == ["a.md", "src/b.rs", "c:3-9."]
+    assert agentblood.tui.mentions("nothing").len() == 0
+}
+
+test "the tree opens folders and files, and names a part of one" {
+    let x = screen("chat", 140, 40)
+    let home = x.s.home()
+    x.on(.Files { root: home.clone(), files: ["README.md", "src/main.blood"] })
+    let _ = x.key('e', terminal.MOD_ALT)
+    let _ = x.key(terminal.KEY_DOWN, 0)
+    let _ = x.key(terminal.KEY_RIGHT, 0)
+    let _ = x.key(terminal.KEY_DOWN, 0)
+    let _ = x.key(terminal.KEY_RIGHT, 0)
+    assert x.jobs() == [.Outline { path: "$home/src/main.blood" }]
+    x.on(.Outlined { path: "$home/src/main.blood", marks: [agentblood.tui.Mark { name: "fn main", depth: 0, first: 3, last: 9 }] })
+    let _ = x.key(terminal.KEY_DOWN, 0)
+    let _ = x.key('a', 0)
+    assert x.s.draft.text == "@src/main.blood:3-9 "
+}
+
+test "what is in a file" {
+    let md = agentblood.tui.outline("a.md", "# A\ntext\n## B\n```\n# no\n```\n## C\n# D\n")
+    assert [m.name.clone() for m in md] == ["A", "B", "C", "D"] && md[0].last == 7 && md[1].last == 6
+    let code = agentblood.tui.outline("a.py", "import x\nclass A(B):\n    def f(self):\n        return 1\n\n    async def g(self): pass\n\ndef h():\n    pass\n")
+    assert [m.name.clone() for m in code] == ["class A", "def f", "def g", "def h"]
+    assert code[0].first == 2 && code[0].last == 6 && code[1].depth == 1 && code[1].last == 4 && code[3].last == 9
+    let c = agentblood.tui.outline("a.rs", "pub fn a(x: u8)\n{\n    b()\n}\nimpl X {\n    fn c() {}\n}\n")
+    assert [m.name.clone() for m in c] == ["fn a", "impl X", "fn c"] && c[0].last == 4 && c[1].last == 7
+}
+
+test "marks of the shell are found wherever the output is cut" {
+    let said = "a\x1b[31mb\x1b]7734;3;/x y\x07c"
+    let all = std.bytes.of_str(said)
+    for cut in 0..all.len() + 1 {
+        let rest: Vec<u8> = Vec.new()
+        let text = ""
+        let marks: Vec<agentblood.tui.Read> = Vec.new()
+        for part in [all[0..cut], all[cut..all.len()]] {
+            for r in agentblood.tui.marks(mut rest, part) {
+                if r is .Bytes(b) { text.push(std.text.from_utf8_lossy(b.view_of())) } else { marks.push(r.clone()) }
+            }
+        }
+        assert text == "a\x1b[31mbc" && marks == [.Mark { code: 3, cwd: "/x y" }]
+    }
+}
+
+test "text is picked with the mouse and copied" {
+    let x = screen("chat", 100, 40)
+    x.says(.Chunk { role: .Agent, message: "p", text: "first line\n\nsecond line" })
+    let rows = x.app.text().lines()
+    let y: u64 = 0
+    for i in 0..rows.len() { if rows[i].contains("first line") { y = i } }
+    for e in [terminal.Event.Mouse { kind: terminal.MOUSE_PRESS, button: 0, col: 7, row: y.to_u32(), mods: 0 }, terminal.Event.Mouse { kind: terminal.MOUSE_DRAG, button: 0, col: 6, row: y.to_u32() + 2, mods: 0 }, terminal.Event.Mouse { kind: terminal.MOUSE_RELEASE, button: 0, col: 6, row: y.to_u32() + 2, mods: 0 }] { let _ = x.s.heard(e, b"") }
+    x.frame()
+    assert !x.key('c', terminal.MOD_CTRL)
+    assert x.jobs() == [.Copy("line\n\nsecond")]
+}
+
+test "a block is copied as it was written, quoted and saved" {
+    let x = screen("chat", 100, 40)
+    x.says(.Chunk { role: .Agent, message: "b", text: "**bold** <tag>" })
+    let _ = x.key(terminal.KEY_UP, terminal.MOD_ALT)
+    let _ = x.key('c', 0)
+    assert x.jobs() == [.Copy("**bold** <tag>")]
+    let _ = x.key('v', 0)
+    assert x.jobs()[0] is .Export { name, bytes } && name.ends_with(".svg") && std.text.from_utf8_lossy(bytes.view_of()).contains("&lt;tag&gt;")
+    let _ = x.key('p', 0)
+    assert x.s.draft.text == "> **bold** <tag>\n\n" && x.s.marked.is_none()
+}
+
+test "a subagent is looked at, and Escape goes back" {
+    let x = screen("chat", 120, 40)
+    x.says(.Child(agents.ChildPatch { session: "kid", title: .Set("Helper") }))
+    let _ = x.s.on(.News(agents.Heard { agent: 1, events: [.Update { session: "kid", update: .Chunk { role: .Agent, message: "k", text: "from the kid" } }] }))
+    x.frame()
+    assert x.app.contains("Helper") && !x.app.contains("from the kid") && x.s.tabs().len() == 1
+    let _ = x.key(terminal.KEY_UP, terminal.MOD_ALT)
+    let _ = x.key(terminal.KEY_ENTER, 0)
+    assert x.app.contains("from the kid") && x.app.contains("Esc goes back")
+    // Prompts are for the session, not for its helpers.
+    x.write("hey")
+    let _ = x.hit(terminal.KEY_ENTER, 0)
+    assert x.told().len() == 0 && x.s.draft.text == "hey"
+    let _ = x.key('c', terminal.MOD_CTRL)
+    let _ = x.key(terminal.KEY_ESCAPE, 0)
+    let _ = x.key(terminal.KEY_ESCAPE, 0)
+    assert !x.app.contains("from the kid") && x.s.pool.current == .Some(0)
+}
+
+test "whoever is not looking is told, and nobody else" {
+    let x = screen("chat", 120, 40)
+    let ask: agents.Update = .Permission(agents.Permission { request: 3, title: "Delete `it`?", options: Vec.new() })
+    x.says(ask.clone())
+    assert x.jobs().len() == 0
+    x.says(.PermissionGone { request: 3 })
+    let _ = x.s.heard(terminal.Event.Focus { gained: false }, b"")
+    x.says(ask.clone())
+    assert x.jobs()[0] is .Alert { text, asks: true, .. } && text == "Delete it?"
+    x.says(.PermissionGone { request: 3 })
+    x.says(.State(.Idle { stop: .None }))
+    assert x.jobs()[0] is .Alert { asks: false, .. }
+    x.s.settings.alerts.when = "never"
+    x.says(ask.clone())
+    assert x.jobs().len() == 0 && x.s.title().starts_with("● ")
+}
+
+test "a setting is changed, kept and seen" {
+    let x = screen("chat", 120, 40)
+    assert x.app.contains("commands")
+    x.on(.Setting { key: "footer", value: "false" })
+    x.on(.Shut)
+    assert x.jobs() == [.Save { key: "footer", value: "false" }] && !x.app.contains("^p")
+    for theme in agents.THEMES {
+        x.on(.Setting { key: "theme", value: theme.clone() })
+        assert tui.lint_layout(x.app.rt.view.decl, x.app.rt.laid).len() == 0
+    }
+}
+
+test "changes side by side line up" {
+    let th = tui.Theme.dark(.Truecolor)
+    let patch = "@@ -1,4 +1,5 @@\n a\n-old one\n-old two\n+new one that is so long that it has to be cut somewhere before the end of its half\n c\n+d\n"
+    for wrap in [false, true] {
+        let all = agentblood.tui.changes("x.txt", patch, 80, th, agentblood.tui.Sides { split: true, wrap })
+        for i in 1..all.len() { assert all[i].width() == 79 }
+        assert all[2].bits.any(|b| b.text.contains("old")) && all[2].bits.any(|b| b.text.contains("new"))
+        assert (all.len() == 6) == !wrap
+    }
+}
+
+test "a picture takes two pixels for a cell" {
+    // Four pixels: red and green above blue and white.
+    let i = image.Image { w: 2, h: 2, pixels: [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255] }
+    let png = image.png_encode(i)?
+    let a = agentblood.tui.Album.new()
+    let .Some(lines) = a.lines(png, 40, tui.Color.hex(0)) else { assert false; return }
+    assert lines.len() == 1 && lines[0].bits.len() == 2 && lines[0].bits[0].style.foreground == tui.Color.rgb(255, 0, 0) && lines[0].bits[0].style.background == tui.Color.rgb(0, 0, 255)
+    a.way = .Kitty
+    let .Some(cells) = a.lines(png, 40, tui.Color.hex(0)) else { assert false; return }
+    assert cells.len() == 1 && cells[0].width() == 2 && a.jobs[0] is .Picture { id: 1, cols: 2, rows: 1, .. }
+    // It is given to the terminal once.
+    let _ = a.lines(png, 40, tui.Color.hex(0))
+    assert a.jobs.len() == 1 && a.lines(std.bytes.of_str("no picture").view_of().to_vec(), 40, tui.Color.hex(0)).is_none()
+}
+
+test "a diagram is drawn when it is whole, and turned over with a key" {
+    let x = screen("chat", 120, 60)
+    x.says(.Chunk { role: .Agent, message: "d", text: "```mermaid\nflowchart LR\n A[Start] --> B[Done]\n```" })
+    // The demo's agent is idle, so nothing grows any more.
+    assert x.app.contains("Start") && !x.app.contains("flowchart LR")
+    let _ = x.key(terminal.KEY_UP, terminal.MOD_ALT)
+    let _ = x.key('d', 0)
+    assert x.app.contains("flowchart LR")
+    x.says(.State(.Running))
+    x.says(.Chunk { role: .Agent, message: "e", text: "```mermaid\nflowchart TD\n Q --> R" })
+    assert x.app.contains("flowchart TD")
+}
+
+fn read(line: str) -> Result<agentblood.tui.Options, str> { agentblood.tui.Options.read([w.clone() for w in line.split(" ")]) }
+
+test "the command line" {
+    let .Ok(a) = read("--cwd /x -o model=opus --add-dir /y run claude --resume s1") else { assert false; return }
+    assert a.cwd == "/x" && a.setup.options == [("model", "opus")] && a.setup.folders == ["/y"] && a.agent == .Some("claude") && a.resume == "s1"
+    let .Ok(b) = read("run -- my-agent --acp -o x") else { assert false; return }
+    assert b.words == ["my-agent", "--acp", "-o", "x"] && b.agent.is_none()
+    let .Ok(c) = agentblood.tui.Options.read(["connect", "https://h/acp", "-H", "Authorization: Bearer $${T}"]) else { assert false; return }
+    assert c.agent == .Some("https://h/acp") && c.headers == [("Authorization", "Bearer $${T}")]
+    let .Ok(d) = read("--cwd /x serve --port 9000 --token t run claude --resume s") else { assert false; return }
+    assert d.what is .Serve && d.port == 9000 && d.rest == ["--cwd", "/x", "run", "claude", "--resume", "s"]
+    for bad in ["--what", "a b", "--port", "--print 80x24", "options", "-o x", "--resume s", "--no-token"] { assert read(bad).is_err() }
+}
+
+test "a sound is a WAV file" {
+    let t = agentblood.tui.tones(660, 880)
+    assert std.text.from_utf8_lossy(t.view_of()[0..4]) == "RIFF" && t.len() == 44 + 22050 * 24 / 100 * 2
+}
+
+test "paths as URIs" { assert agentblood.tui.file_uri("/a b/ü.md") == "file:///a%20b/%C3%BC.md" }

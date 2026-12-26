@@ -5,7 +5,7 @@
 namespace agents
 
 @derive(std.Copy, std.Eq, std.Hash, std.Show)
-pub enum EntryKind { User, Agent, Thought, Tool, Compaction, Notice, Error, Child, Letter }
+pub enum EntryKind { User, Agent, Thought, Tool, Compaction, Notice, Error, Child, Letter, Command }
 
 @derive(std.Eq)
 pub struct Entry {
@@ -436,13 +436,33 @@ pub fn Thread.apply(mut t: Thread, u: Update) -> bool {
         .PermissionGone { request } => {
             t.questions.retain(|q| q.request != request)
             t.forms.retain(|f| f.request != request)
-            if t.questions.len() == 0 && t.forms.len() == 0 && t.activity is .Asking { t.activity = .Running }
+            t.calm()
         }
         .Notice { text, level } => { let _ = t.add(Entry { kind: .Notice, text: text.clone(), level }) }
         .Error { text } => { let _ = t.add(Entry { kind: .Error, text: text.clone() }) }
         .Replayed => t.replaying = false
     }
     false
+}
+
+/// Nothing is asked any more, so the agent goes on.
+pub fn Thread.calm(mut t: Thread) { if t.questions.len() == 0 && t.forms.len() == 0 && t.activity is .Asking { t.activity = .Running } }
+
+/// Shows a command that the person runs, next to what the agent does.
+pub fn Thread.ran(mut t: Thread, id: str, command: str, cwd: str) {
+    t.shells.push(Shell { id: id.clone(), command: command.clone(), cwd: cwd.clone() })
+    let i = t.add(Entry { kind: .Command, id: id.clone(), tool: t.shells.len() - 1 })
+    t.messages.insert("!$id", i)
+}
+
+/// More of its output, or its end.
+pub fn Thread.ran_more(mut t: Thread, id: str, output: Vec<u8>, ended: Option<str>) {
+    let k = t.shell_at(id)
+    t.shells[k].output.append_cloned(output)
+    let n = t.shells[k].output.len()
+    if n > MOST_OUTPUT { t.shells[k].output = t.shells[k].output.slice(n - MOST_OUTPUT, n) }
+    if ended is .Some(e) { t.shells[k].ended = .Some(e.clone()) }
+    if t.messages.get_cloned_str("!$id") is .Some(i) { t.touch(i) }
 }
 
 priv fn Thread.letter(mut t: Thread, id: str) -> u64 {

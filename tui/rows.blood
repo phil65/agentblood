@@ -1,9 +1,34 @@
 /// A row of the transcript as lines.
 namespace agentblood.tui
 
-priv fn mark_of(s: agents.ToolStatus, th: tui.Theme) -> Bit {
+/// What a person has unfolded, folded and turned over, by the keys of rows and tool calls.
+pub struct Folds {
+    pub unfolded: Vec<str> = Vec.new()
+    pub folded: Vec<str> = Vec.new()
+    /// Tool calls that show what they were called with, and what they gave.
+    pub raw: Vec<str> = Vec.new()
+    /// Rows whose diagrams are the other way than the settings say.
+    pub turned: Vec<str> = Vec.new()
+}
+
+priv fn Folds.open(f: Folds, key: str, usually: bool) -> bool { if usually { !f.folded.contains(key) } else { f.unfolded.contains(key) } }
+
+/// Takes `key` in, or out when it was there.
+pub fn turn(mut keys: Vec<str>, key: str) { if keys.find_index(|k| k == key) is .Some(i) { let _ = (try keys.remove(i)).ok() } else { keys.push(key.clone()) } }
+
+/// What the rows are drawn with.
+pub struct Brush {
+    pub th: tui.Theme
+    pub settings: agents.Settings
+    pub width: u64
+    /// The thread is still being written.
+    pub live: bool = false
+}
+
+fn mark_of(s: agents.ToolStatus, th: tui.Theme) -> Bit {
     match s {
-        .Pending | .Paused => bit("○ ", pen(th.faint))
+        .Pending => bit("○ ", pen(th.faint))
+        .Paused => bit("◑ ", pen(th.warn))
         .Running => bit("● ", pen(th.link))
         .Done => bit("✔ ", pen(th.ok))
         .Failed => bit("✘ ", pen(th.danger))
@@ -14,72 +39,171 @@ priv fn mark_of(s: agents.ToolStatus, th: tui.Theme) -> Bit {
 /// A line that says what happened, and folds what there is to it.
 priv fn head(key: str, open: bool, move bits: Vec<Bit>) -> Line {
     bits.insert(0, bit(if open { "▾ " } else { "▸ " }, tui.Style { dim: true })) ?? ()
-    Line { bits, on: .Some(.Fold { key: key.clone() }) }
+    Line { bits, on: .Some(.Fold { key: key.clone(), open }) }
+}
+
+/// Whether a tool call is open unless someone says otherwise.
+fn opens(t: agents.Thread, x: agents.Tool, how: str) -> bool {
+    match how {
+        "always" => true
+        "never" => false
+        "failed" => x.status is .Failed
+        _ => x.blocks.any(|b| match b { .Diff { patch, .. } => patch.len() > 0, .Terminal { id } => t.shell(id) is .Some(s) && s.output.len() > 0, _ => false })
+    }
 }
 
 /// The lines of `r`, with an empty one before it unless it is the first.
-pub fn lines_of(t: agents.Thread, r: agents.Row, unfolded: Vec<str>, width: u64, th: tui.Theme) -> Vec<Line> {
+pub fn lines_of(t: agents.Thread, r: agents.Row, f: Folds, b: Brush, mut album: Album) -> Vec<Line> {
     let out: Vec<Line> = Vec.new()
+    let th = b.th
+    let width = b.width
     if r.first > 0 { out.push(Line {}) }
-    let open = unfolded.contains(r.key)
     if r.group is .Some(g) {
         let mark = if g.running > 0 { mark_of(.Running, th) } else if g.failed > 0 { mark_of(.Failed, th) } else { mark_of(.Done, th) }
         let note = if g.current is .Some(c) { fit(plain(c), 60) } else if g.failed > 0 { "${g.failed} failed" } else { "" }
         let label = fit("${g.verb} ${g.detail}", less(width, 4))
         let bits: Vec<Bit> = [mark, bit(label, pen(th.text))]
         if note.len() > 0 { bits.push(bit("  $note", pen(th.faint))) }
+        let usually = false
+        for i in r.first..r.last + 1 { if opens(t, t.tools[t.entries[i].tool], b.settings.tool_expand) { usually = true } }
+        let open = f.open(r.key, usually)
         out.push(head(r.key, open, move bits))
         if open {
             for i in r.first..r.last + 1 {
-                for l in move edge(tool(t, t.tools[t.entries[i].tool], unfolded, less(width, 2), th), bit("  ", tui.Style {})) { out.push(l) }
+                for l in move edge(tool(t, t.tools[t.entries[i].tool], f, b, less(width, 2), mut album), bit("  ", tui.Style {})) { out.push(l) }
             }
         }
         return out
     }
     let e = t.entries[r.first]
+    let drawn: Diagrams = if (b.settings.diagrams == "source") == f.turned.contains(r.key) { if b.live && r.first + 1 == t.entries.len() { .Growing } else { .Drawn } } else { .Source }
     let more: Vec<Line> = match e.kind {
         .User => {
-            let lines = edge(prose(e.words(), less(width, 3), pen(th.text), th), bit("▌ ", pen(th.accent)))
+            let lines = edge(message(e, r.key, f, less(width, 3), pen(th.text), .Source, b, mut album), bit("▌ ", pen(th.accent)))
             for l in mut lines { l.background = th.raised }
             lines
         }
-        .Agent => prose(e.words(), width, pen(th.text), th)
+        .Agent => message(e, r.key, f, width, pen(th.text), drawn, b, mut album)
         .Thought => {
+            let open = f.open(r.key, b.settings.expand_thoughts)
             let bits: Vec<Bit> = [bit("Thought", tui.Style { italic: true, ..pen(th.quiet) })]
-            if !open { bits.push(bit("  ${fit(e.text, less(width, 12))}", pen(th.faint))) }
+            if !open { bits.push(bit("  ${fit(unmarked(clean(e.text)), less(width, 12))}", pen(th.faint))) }
             let lines: Vec<Line> = [head(r.key, open, move bits)]
-            if open { for l in move edge(prose(e.text, less(width, 2), tui.Style { italic: true, ..pen(th.quiet) }, th), bit("  ", tui.Style {})) { lines.push(l) } }
+            if open { for l in move edge(message(e, r.key, f, less(width, 2), tui.Style { italic: true, ..pen(th.quiet) }, drawn, b, mut album), bit("  ", tui.Style {})) { lines.push(l) } }
             lines
         }
-        .Tool => tool(t, t.tools[e.tool], unfolded, width, th)
-        .Compaction => [Line { bits: [bit("≡ Context compacted", pen(th.quiet)), bit("  ${fit(e.status.replace("_", " "), 40)}", pen(th.faint))] }]
-        .Notice => edge(prose(e.text, less(width, 2), pen(th.warn), th), bit("▌ ", pen(th.warn)))
+        .Tool => tool(t, t.tools[e.tool], f, b, width, mut album)
+        .Command => command(t.shells[e.tool], r.key, f, width, th)
+        .Compaction => {
+            let open = f.open(r.key, false)
+            let bits: Vec<Bit> = [bit("≡ Context compacted", pen(th.quiet)), bit("  ${fit(e.status.replace("_", " "), 40)}", pen(th.faint))]
+            let lines: Vec<Line> = if e.text.len() > 0 { [head(r.key, open, move bits)] } else { [Line { bits }] }
+            if open { for l in move edge(prose(e.text, less(width, 2), pen(th.quiet), th), bit("  ", tui.Style {})) { lines.push(l) } }
+            lines
+        }
+        .Notice => {
+            let ink = match e.level { .Fine => th.link, .Warning => th.warn, .Over => th.danger }
+            edge(prose(e.text, less(width, 2), pen(ink), th), bit("▌ ", pen(ink)))
+        }
         .Child => {
             let c = t.children[e.tool]
-            let bits: Vec<Bit> = [mark_of(match c.activity { .Running => .Running, .Asking => .Paused, .Idle { .. } => .Done }, th), bit(fit(if c.title.len() > 0 { c.title } else { "Subagent" }, less(width, 20)), pen(th.text)), bit("  subagent", pen(th.faint))]
-            [Line { bits }]
+            let bits: Vec<Bit> = [mark_of(match c.activity { .Running => .Running, .Asking => .Paused, .Idle { .. } => .Done }, th), bit(fit(if c.title.len() > 0 { c.title } else { "Subagent" }, less(width, 20)), pen(th.text)), bit("  subagent, Enter opens it", pen(th.faint))]
+            let lines: Vec<Line> = [Line { bits, on: .Some(.Child { session: c.session.clone() }) }]
+            if c.about.len() > 0 { lines.push(one("  ${fit(unmarked(c.about), less(width, 2))}", pen(th.quiet))) }
+            lines
         }
-        .Letter => edge(prose(e.words(), less(width, 2), pen(th.quiet), th), bit("▌ ", pen(th.link)))
+        .Letter => {
+            let lines: Vec<Line> = [one(fit("${who(t, e.from)} → ${who(t, e.to)}", less(width, 2)), tui.Style { bold: true, ..pen(th.link) })]
+            for l in move message(e, r.key, f, less(width, 2), pen(th.quiet), drawn, b, mut album) { lines.push(l) }
+            edge(move lines, bit("▌ ", pen(th.link)))
+        }
         .Error => edge(prose(e.text, less(width, 2), pen(th.danger), th), bit("▌ ", pen(th.danger)))
     }
     for l in move more { out.push(l) }
     out
 }
 
+/// Whose session it is.
+priv fn who(t: agents.Thread, id: str) -> str {
+    if id.len() == 0 { "?" } else if id == t.session { "this session" } else if t.children.find(|c| c.session == id) is .Some(c) && c.title.len() > 0 { c.title.clone() } else { id.clone() }
+}
+
+/// The text of a message, and between it the pictures and files.
+priv fn message(e: agents.Entry, key: str, f: Folds, width: u64, base: tui.Style, drawn: Diagrams, b: Brush, mut album: Album) -> Vec<Line> {
+    if e.parts.len() == 0 { return prose(e.text, width, base, b.th, drawn) }
+    let out: Vec<Line> = Vec.new()
+    let from: u64 = 0
+    for i in 0..e.parts.len() + 1 {
+        let to = if i < e.parts.len() { std.text.floor_char_boundary(e.text, std.num.min(std.num.max(e.parts[i].at, from), e.text.len())) } else { e.text.len() }
+        if to > from {
+            for l in move prose(e.text[from..to], width, base, b.th, drawn) { out.push(l) }
+            from = to
+        }
+        if i == e.parts.len() { break }
+        for l in move part(e.parts[i].part, "$key:$i", f, width, b.th, mut album) { out.push(l) }
+    }
+    out
+}
+
+fn part(p: agents.Part, key: str, f: Folds, width: u64, th: tui.Theme, mut album: Album) -> Vec<Line> {
+    match p {
+        .Image { mime, data, uri } => {
+            let from = if uri is .Some(u) { "  $u" } else { "" }
+            let note = one(fit("${p.label()}$from", width), pen(th.faint))
+            let drawn = album.lines(data, width, th.base)
+            let lines: Vec<Line> = if move drawn is .Some(l) { l } else { Vec.new() }
+            lines.push(if lines.len() > 0 || album.way is .Off || mime.len() == 0 { note } else { one(fit("Cannot draw ${p.label()}$from", width), pen(th.faint)) })
+            lines
+        }
+        .Link { name, uri, about, size, .. } => {
+            let bits: Vec<Bit> = [bit("↗ ", pen(th.faint)), Bit { text: fit(name, less(width, 20)), style: tui.Style { underline: true, ..pen(th.link) }, to: .Some(uri.clone()) }]
+            let more = if size is .Some(n) { "${agents.bytes(n)}  " } else { "" }
+            let words = if about is .Some(a) { unmarked(a) } else if name != uri { uri.clone() } else { "" }
+            bits.push(bit("  ${fit("$more$words", less(width, wide(bits[1].text) + 4))}", pen(th.faint)))
+            [Line { bits }]
+        }
+        .File { uri, text, .. } => {
+            let open = f.open(key, false)
+            let lines: Vec<Line> = [head(key, open, [bit(fit(uri, less(width, 20)), pen(th.quiet)), bit("  ${agents.bytes(text.len())}", pen(th.faint))])]
+            if open { for l in move code(clean(text), lang_of(uri), less(width, 2), false, th) { lines.push(l) } }
+            lines
+        }
+        .Audio { .. } => [one(fit("♪ ${p.label()}", width), pen(th.faint))]
+        .Blob { size, .. } => [one(fit("${p.label()}, ${agents.bytes(size)}", width), pen(th.faint))]
+        .Skill { .. } => [one(fit(p.label(), width), pen(th.accent))]
+        .Other { kind } => [one("Cannot show ${fit(kind, less(width, 12))}", pen(th.faint))]
+    }
+}
+
+/// A command that the person ran.
+priv fn command(s: agents.Shell, key: str, f: Folds, width: u64, th: tui.Theme) -> Vec<Line> {
+    let open = f.open(key, true)
+    let status = if s.ended is .Some(e) { bit("  ${fit(e, 24)}", pen(if e == "exit 0" { th.faint } else { th.danger })) } else { bit("  running", pen(th.link)) }
+    let lines: Vec<Line> = [head(key, open, [bit("$$ ", pen(th.warn)), bit(fit(s.command, less(width, 30)), tui.Style { bold: true, ..pen(th.text) }), status])]
+    let text = clean(s.text())
+    if open && text.trim_view().len() > 0 { for l in move edge(code(text, "", less(width, 2), true, th), bit("  ", tui.Style {})) { lines.push(l) } }
+    lines
+}
+
 /// A title without the marks that some agents put around commands.
 fn plain(title: str) -> str { title.replace("`", "") }
 
-priv fn tool(t: agents.Thread, x: agents.Tool, unfolded: Vec<str>, width: u64, th: tui.Theme) -> Vec<Line> {
+/// Whether changes are to be side by side at this width.
+fn is_split(how: str, width: u64) -> bool { how == "split" && width >= 60 || how == "auto" && width >= 116 }
+
+priv fn tool(t: agents.Thread, x: agents.Tool, f: Folds, b: Brush, width: u64, mut album: Album) -> Vec<Line> {
+    let th = b.th
     let key = "t:${x.id}"
-    let open = unfolded.contains(key)
+    let raw = f.raw.contains(key)
+    let open = raw || f.open(key, opens(t, x, b.settings.tool_expand))
     let title = plain(if x.title.len() > 0 { x.title } else { x.name ?? "Tool" })
     let bits: Vec<Bit> = [mark_of(x.status, th), bit(fit(title, less(width, 18)), pen(th.text))]
-    for b in x.blocks {
-        if b is .Diff { added, removed, .. } {
+    for c in x.blocks {
+        if c is .Diff { added, removed, .. } {
             bits.push(bit("  +$added", pen(th.ok)))
             bits.push(bit(" −$removed", pen(th.danger)))
         }
-        if b is .Terminal { id } && t.shell(id) is .Some(s) && s.ended is .Some(how) { bits.push(bit("  ${fit(how, 20)}", pen(if how == "exit 0" { th.faint } else { th.danger }))) }
+        if c is .Terminal { id } && t.shell(id) is .Some(s) && s.ended is .Some(how) { bits.push(bit("  ${fit(how, 20)}", pen(if how == "exit 0" { th.faint } else { th.danger }))) }
     }
     let out: Vec<Line> = [head(key, open, move bits)]
     if !open { return out }
@@ -89,25 +213,31 @@ priv fn tool(t: agents.Thread, x: agents.Tool, unfolded: Vec<str>, width: u64, t
         let at = if p.line is .Some(n) { ":$n" } else { "" }
         inside.push(one("↳ ${fit(p.path, less(w, 10))}$at", pen(th.faint)))
     }
-    for b in x.blocks {
-        match b {
-            .Text(s) => for l in move prose(s, w, pen(th.quiet), th) { inside.push(l) }
-            .Diff { path, patch, .. } => {
-                inside.push(one(fit(path, w), tui.Style { bold: true, ..pen(th.quiet) }))
-                for l in move changes(path, patch, w, th) { inside.push(l) }
+    for i in 0..x.blocks.len() {
+        match x.blocks[i] {
+            .Text(s) => for l in move prose(s, w, pen(th.quiet), th, if b.settings.diagrams == "source" { .Source } else { .Drawn }) { inside.push(l) }
+            .Diff { path, how, patch, .. } => {
+                inside.push(Line { bits: [bit(fit(path, less(w, 12)), tui.Style { bold: true, ..pen(th.quiet) }), bit(if how == "Modified" || how.len() == 0 { "" } else { "  ${std.text.lower(how)}" }, pen(th.faint))] })
+                for l in move changes(path, patch, w, th, Sides { split: is_split(b.settings.diff_view, w), wrap: b.settings.diff_wrap }) { inside.push(l) }
             }
             .Terminal { id } => if t.shell(id) is .Some(s) {
                 if s.command.len() > 0 { inside.push(Line { bits: [bit(" $$ ", pen(th.accent)), bit(fit(s.command, less(w, 3)), tui.Style { bold: true, ..pen(th.text) })], background: th.raised }) }
                 if s.output.len() > 0 { for l in move code(clean(s.text()), "", w, true, th) { inside.push(l) } }
             }
-            .Session { id } => inside.push(one("Subagent ${fit(id, less(w, 9))}", pen(th.faint)))
-            .Part(p) => inside.push(one(fit(p.label(), w), pen(th.faint)))
+            .Session { id } => inside.push(Line { bits: [bit("Subagent ${fit(id, less(w, 9))}", pen(th.link))], on: .Some(.Child { session: id.clone() }) })
+            .Part(p) => for l in move part(p, "$key:$i", f, w, th, mut album) { inside.push(l) }
             .Other { kind } => inside.push(one("Cannot show ${fit(kind, less(w, 12))}", pen(th.faint)))
         }
     }
-    if x.blocks.len() == 0 {
-        if x.input is .Some(s) { for l in move code(clean(s), "json", w, false, th) { inside.push(l) } }
-        if x.output is .Some(s) { for l in move code(clean(s), "", w, false, th) { inside.push(l) } }
+    if raw || x.blocks.len() == 0 {
+        if x.input is .Some(s) {
+            if raw { inside.push(one("Input", pen(th.faint))) }
+            for l in move code(clean(s), "json", w, false, th) { inside.push(l) }
+        }
+        if x.output is .Some(s) {
+            if raw { inside.push(one("Output", pen(th.faint))) }
+            for l in move code(clean(s), "json", w, false, th) { inside.push(l) }
+        }
     }
     for l in move edge(move inside, bit("  ", tui.Style {})) { out.push(l) }
     out

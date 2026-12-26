@@ -1,22 +1,34 @@
-/// What the terminal program knows, and how messages and keys change it. No drawing and no input or
-/// output: what agents are to do is left in [[agents.Pool]]'s orders for `main.blood`.
+/// What the terminal program knows, and how messages change it. No drawing and no input or output: what
+/// agents are to do is left in [[agents.Pool]]'s orders, and everything else in [[State.jobs]].
 namespace agentblood.tui
 
 @derive(std.Eq)
 pub enum Msg {
     News(agents.Heard)
     Quit
-    /// Shows or hides what is folded in a row.
-    Fold { key: str }
+    /// Shows what is folded in a row, or hides it when it is `open` now.
+    Fold { key: str, open: bool }
+    /// Shows a tool call's input and output, or stops that.
+    Raw { key: str }
+    /// Shows a row's diagrams the other way.
+    Turn { key: str }
     Open { menu: Menu }
-    /// Closes the menu.
+    /// Closes the menu, the page or the form.
     Shut
+    Show { page: Page }
     Connect { profile: str }
     SignIn { agent: u64, method: str }
+    SignOut
     New
     Look { at: u64 }
+    /// Looks at the session of a subagent.
+    Child { session: str }
+    /// From a subagent back to the session it works for.
+    Up
     Close
     Visit { agent: u64, session: str }
+    /// Opens the session at a place in [[State.recent]].
+    Revisit { at: u64 }
     /// The next page of an agent's sessions.
     More { agent: u64 }
     Answer { request: u64, option: str }
@@ -27,58 +39,136 @@ pub enum Msg {
     /// Takes the prompt that waits last back into the composer.
     Unqueue
     Sidebar
-    /// Forgets the problem that is shown.
+    /// Forgets the problem or the news that is shown.
     Dismiss
+    /// Does what a letter stands for in the menu or page.
+    Act { letter: u32 }
+    Fork { at: Option<str> }
+    Rewind { cursor: str }
+    Restart
+    Status
+    Fast
+    /// Goes on to the next way of showing changes.
+    Sides
+    Setting { key: str, value: str }
+    Follow { url: str }
+    /// Something that was asked about is to happen.
+    Sure { what: Sure }
+    /// Takes the kind of interface for a provider; its address comes next.
+    Kind { agent: u64, id: str, kind: str }
+    /// Moves to a line of the form, or presses it.
+    Spot { at: u64 }
+    /// Opens the form that waits.
+    Fill
+    /// Opens or closes a line of the tree.
+    Node { id: str }
+    Shot
+    /// Drops what the shell gave, which would go with the next prompt.
+    Drop
+    // From the world outside:
+    /// The files under `root`, in order.
+    Files { root: str, files: Vec<str> }
+    Outlined { path: str, marks: Vec<Mark> }
+    /// A prompt whose files have been read.
+    Ready { agent: u64, session: str, prompt: agents.Prompt, how: agents.Delivery }
+    /// More output of a command, or its end and the folder the shell is in then.
+    Ran { agent: u64, session: str, id: str, bytes: Vec<u8>, ended: Option<str>, cwd: str }
+    Entered { path: str }
+    Tried { profile: str, result: str, ok: bool }
+    Say { text: str }
+    Complain { text: str }
 }
 
+/// What is asked about before it happens.
 @derive(std.Eq)
-pub enum Menu {
-    /// Everything that can be done.
-    Commands
-    Agents
-    Sessions
-    Options
-    Values { id: str }
+pub enum Sure {
+    Delete { agent: u64, session: str }
+    Browse { url: str }
+    Aside { words: Vec<str> }
 }
 
-/// A line of a menu.
-@derive(std.Eq)
-pub struct Item { pub label: str, pub note: str = "", pub on: bool = false, pub msg: Msg }
+/// A command that runs in the shell of a session.
+priv struct Running { agent: u64, session: str, id: str }
 
 /// A row of the transcript as it was made for the screen.
-priv struct Made { key: str, rev: u64, lines: Vec<Line> }
+pub struct Made { pub key: str, rev: u64, pub lines: Vec<Line>, pub first: u64 }
+
+/// A place in the transcript: the line from its start, and the column.
+@derive(std.Copy, std.Eq)
+pub struct Spot { pub y: i64, pub x: u64 }
+
+/// How many lines a page has, and how many fit; for the screen its height and width.
+@derive(std.Copy, std.Eq)
+pub struct PageSize { pub lines: u64 = 0, pub room: u64 = 1 }
+
+pub struct Hits { pub word: str = "", pub files: Vec<str> = Vec.new() }
 
 pub struct State {
     pub pool: agents.Pool
+    pub settings: agents.Settings = agents.Settings {}
+    /// The folder for new sessions.
     pub cwd: str
     pub draft: agents.Draft = agents.Draft.new()
+    /// The composer takes commands for the shell.
+    pub shell: bool = false
     pub list: tui.VList = tui.VList.new(64)
-    /// Keys of rows that are unfolded.
-    pub unfolded: Vec<str> = Vec.new()
+    pub folds: Folds = Folds {}
+    pub album: Album = Album.new()
     pub menu: Option<Menu> = .None
-    /// What was typed to narrow the menu down.
-    pub query: str = ""
+    /// What was typed into the menu.
+    pub field: agents.Draft = agents.Draft.new()
     /// The line of the menu, completion or question that Enter takes.
     pub at: u64 = 0
-    /// The fold that the keyboard is on.
+    pub page: Option<Page> = .None
+    /// How far down and to the right the page is.
+    pub down: u64 = 0
+    pub right: u64 = 0
+    /// How many lines the page had when it was drawn, and how many fit.
+    pub page_size: PageSize = PageSize {}
+    pub filling: Option<Filling> = .None
+    /// The block that the keyboard is on: the key of a row or of something that folds in it.
     pub marked: Option<str> = .None
-    /// `.None` to show the sidebar when there is a plan and room.
+    pub picked: Option<(Spot, Spot)> = .None
+    /// `.None` for what the settings say.
     pub sidebar: Option<bool> = .None
+    pub tree: Tree = Tree {}
     /// The time in nanoseconds; whoever calls sets it.
     pub now: u64 = 0
     /// Ctrl+C was pressed with nothing to clear, and quits next.
     pub leaving: bool = false
-    /// The size of the transcript, and how wide the composer's text is.
+    /// What was drawn with last.
+    pub theme: Option<tui.Theme> = .None
+    /// Whether the log shows all that is said, not only stderr.
+    pub traffic: bool = false
+    /// Whether the terminal has the keyboard.
+    pub focused: bool = true
+    /// The size of the transcript, where it is on the screen, and how wide the composer's text is.
     pub height: u64 = 1
+    pub origin: Spot = Spot { y: 0, x: 0 }
+    pub size: PageSize = PageSize { lines: 24, room: 80 }
     pub room: u64 = 1
-    priv made: Vec<Made> = Vec.new()
+    pub history: Vec<Past> = Vec.new()
+    pub recent: Vec<Recent> = Vec.new()
+    /// What agents said about themselves when they were tried.
+    pub tried: Vec<(str, str, bool)> = Vec.new()
+    pub jobs: Vec<Job> = Vec.new()
+    /// Completions for a file, for the word they were looked up for.
+    pub hits: Hits = Hits {}
+    /// Commands that ended since the last prompt; the next one takes them along.
+    pub aside: Vec<(u64, str, str)> = Vec.new()
+    priv running: Vec<Running> = Vec.new()
+    /// The folders the shells are in.
+    priv places: Vec<(u64, str, str)> = Vec.new()
+    priv runs: u64 = 0
+    pub made: Vec<Made> = Vec.new()
     /// What [[State.made]] was made for.
     priv made_for: Option<(u64, str, u64, tui.Theme)> = .None
     /// When a key was last typed or a question came up.
-    priv busy: u64 = 0
+    busy: u64 = 0
     priv asked: Option<u64> = .None
-    /// How many prompts back the composer shows an old one.
-    priv back: u64 = 0
+    /// How many prompts back the composer shows an old one, and what was written before.
+    back: u64 = 0
+    kept: str = ""
 }
 
 /// Whoever is typing must not answer a question that just came up. Keys answer it only after this long
@@ -95,98 +185,375 @@ pub fn State.question(s: State) -> Option<agents.Permission> {
     if s.pool.open[i].thread.questions.len() > 0 { .Some(s.pool.open[i].thread.questions[0].clone()) } else { .None }
 }
 
+/// The form that is filled in first, and the agent it is for.
+pub fn State.form(s: State) -> Option<(u64, agents.Form)> {
+    if s.pool.current is .Some(i) && s.pool.open[i].thread.forms.len() > 0 { return .Some((s.pool.open[i].agent, s.pool.open[i].thread.forms[0].clone())) }
+    for a in s.pool.agents { if a.forms.len() > 0 { return .Some((a.key, a.forms[0].clone())) } }
+    .None
+}
+
 /// Whether keys answer the question now.
-pub fn State.is_calm(s: State) -> bool { s.draft.text.len() == 0 && s.now.saturating_sub(s.busy) >= CALM_NS }
+pub fn State.is_calm(s: State) -> bool { s.draft.text.len() == 0 && !s.shell && s.now.saturating_sub(s.busy) >= CALM_NS }
+
+/// The sessions that have a tab, by their places.
+pub fn State.tabs(s: State) -> Vec<u64> { [i for i in 0..s.pool.open.len() if s.pool.open[i].parent.is_none()] }
+
+/// The session that `i` works for in the end, or `i` itself.
+pub fn State.root(s: State, i: u64) -> u64 {
+    let at = i
+    // More steps than there are sessions would be a ring.
+    for _n in 0..s.pool.open.len() {
+        let .Some(p) = s.pool.open[at].parent else { return at }
+        let .Some(k) = s.pool.place(s.pool.open[at].agent, p) else { return at }
+        at = k
+    }
+    at
+}
+
+/// The agent and ID of the session looked at.
+pub fn State.here(s: State) -> Option<(u64, str)> { if s.pool.current is .Some(i) { .Some((s.pool.open[i].agent, s.pool.open[i].thread.session.clone())) } else { .None } }
+
+/// Where the shell of the session looked at is.
+pub fn State.shell_cwd(s: State) -> str {
+    let .Some(i) = s.pool.current else { return s.cwd.clone() }
+    let c = s.pool.open[i]
+    if s.places.find(|p| p.0 == c.agent && p.1 == c.thread.session) is .Some(p) { p.2.clone() } else if c.thread.cwd.len() > 0 { c.thread.cwd.clone() } else { s.cwd.clone() }
+}
+
+/// Whether a command runs in the shell of the session looked at.
+pub fn State.in_shell(s: State) -> bool {
+    let .Some((agent, session)) = s.here() else { return false }
+    s.running.any(|r| r.agent == agent && r.session == session)
+}
+
+/// What the title of the terminal says.
+pub fn State.title(s: State) -> str {
+    let waits = s.pool.open.any(|c| c.thread.questions.len() > 0 || c.thread.forms.len() > 0)
+    let name = if s.pool.current is .Some(i) { s.pool.open[i].thread.shown() } else { "agentblood" }
+    "${if waits { "● " } else { "" }}${agents.first_line(name, 60)}"
+}
+
+/// Whether anything works, for the terminal's own sign of progress.
+pub fn State.works(s: State) -> bool { s.pool.open.any(|c| c.thread.activity is .Running) }
 
 pub fn State.show(mut s: State, move m: Menu) {
     if m is .Sessions { s.pool.refresh() }
+    if m is .Providers && s.agent() is .Some(a) { s.pool.ask_providers(a) }
+    s.page = .None
+    s.field = agents.Draft.new()
+    if m is .Rename && s.pool.current is .Some(i) { s.field.set(s.pool.open[i].thread.title.clone() ?? "") }
+    if m is .Folder { s.field.set(s.cwd) }
+    // What is typed takes the place of what was there.
+    s.field.select_all()
     s.menu = .Some(m)
-    s.query = ""
     s.at = 0
     // The one that is in force.
     let items = s.items()
     for i in 0..items.len() { if items[i].on { s.at = i } }
 }
 
+/// What has to be done, and nothing that was done before.
+pub fn State.take_jobs(mut s: State) -> Vec<Job> {
+    for j in move std.mem.take(mut s.album.jobs) { s.jobs.push(j) }
+    std.mem.take(mut s.jobs)
+}
+
+pub fn State.complain(mut s: State, text: str) { s.pool.problems.push(text.clone()) }
+
 /// Does what `m` says. `true` to quit.
 pub fn State.on(mut s: State, move m: Msg) -> bool {
     match m {
         .Quit => return true
-        .News(h) => {
-            let had = s.pool.open.len()
-            s.pool.hear(h)
-            if s.pool.open.len() > had { s.menu = .None }
-            let q = s.question()
-            let now: Option<u64> = if q is .Some(x) { .Some(x.request) } else { .None }
-            if now != s.asked {
-                s.asked = now
-                s.busy = s.now
-                if s.menu.is_none() { s.at = 0 }
-                if q is .Some(x) && x.tool is .Some(id) { s.reveal(id) }
-            }
+        .News(h) => s.news(h)
+        .Fold { key, open } => s.fold(key, open)
+        .Raw { key } => {
+            turn(mut s.folds.raw, key)
+            s.redo(key)
         }
-        .Fold { key } => {
-            if s.unfolded.find_index(|k| k == key) is .Some(i) { let _ = (try s.unfolded.remove(i)).ok() } else { s.unfolded.push(key.clone()) }
-            for i in 0..s.made.len() { if s.made[i].lines.any(|l| l.on == .Some(.Fold { key: key.clone() })) { s.made[i].rev = std.u64.MAX } }
-            // What was clicked stays where it is.
-            s.list.set_follow_tail(false, s.height.to_i64())
+        .Turn { key } => {
+            turn(mut s.folds.turned, key)
+            s.redo(key)
         }
         .Open { menu } => s.show(menu)
-        .Shut => s.menu = .None
-        .Connect { profile } => {
+        .Shut => s.shut()
+        .Show { page } => {
             s.menu = .None
+            s.down = 0
+            s.right = 0
+            if page is .Quota && s.agent() is .Some(a) { s.pool.ask_quota(a) }
+            // The newest lines are the ones that matter.
+            if page is .Log { s.down = std.u64.MAX }
+            s.page = .Some(page)
+        }
+        .Connect { profile } => {
+            s.shut()
             let _ = s.pool.connect(profile, s.cwd)
         }
         .SignIn { agent, method } => {
-            s.menu = .None
-            s.pool.sign_in(agent, method)
+            s.shut()
+            s.sign_in(agent, method)
+        }
+        .SignOut => {
+            s.shut()
+            if s.agent() is .Some(a) { s.pool.sign_out(a) }
         }
         .New => {
-            s.menu = .None
+            s.shut()
             if s.agent() is .Some(a) { s.pool.start(a, s.cwd) } else { s.show(.Agents) }
         }
         .Look { at } => {
-            s.menu = .None
-            s.pool.look(at)
+            s.shut()
+            s.look(at)
         }
+        .Child { session: id } => {
+            s.shut()
+            if s.here() is .Some((agent, _)) && s.pool.place(agent, id) is .Some(k) { s.look(k) } else { s.complain("The subagent's session is not here") }
+        }
+        .Up => if s.pool.current is .Some(i) && s.pool.open[i].parent is .Some(p) && s.pool.place(s.pool.open[i].agent, p) is .Some(k) { s.look(k) }
         .Close => {
-            s.menu = .None
-            if s.pool.current is .Some(i) { s.pool.close(i) }
+            s.shut()
+            if s.here() is .Some((agent, id)) {
+                if s.pool.place(agent, id) is .Some(i) {
+                    let r = s.root(i)
+                    s.pool.close(r)
+                }
+                s.jobs.push(.Hang { agent, session: id })
+            }
         }
         .Visit { agent, session: id } => {
-            s.menu = .None
+            s.shut()
             if s.pool.agent(agent) is .Some(a) && s.pool.agents[a].sessions.find(|x| x.id == id) is .Some(x) { s.pool.visit(agent, x) }
+        }
+        .Revisit { at } => {
+            s.shut()
+            if at < s.recent.len() {
+                let r = s.recent[at].clone()
+                if s.pool.profiles.find(r.agent).is_none() { s.pool.profiles.agents.push(s.pool.profiles.any(r.agent)) }
+                let _ = s.pool.connect_to(r.agent, r.cwd, .Some(agents.SessionInfo { id: r.session.clone(), cwd: r.cwd.clone(), title: if r.title.len() > 0 { .Some(r.title.clone()) } else { .None } }))
+            }
         }
         .More { agent } => s.pool.more(agent)
         .Answer { request, option } => if s.pool.current is .Some(i) { s.pool.answer(i, request, .Some(option)) }
         .Choose { id, value } => {
-            s.menu = .None
+            s.shut()
             if s.pool.current is .Some(i) { s.pool.set_option(i, id, value) }
         }
         .Cancel => {
-            s.menu = .None
-            if s.pool.current is .Some(i) { s.pool.cancel(i) }
+            s.shut()
+            if s.pool.current is .Some(i) { if s.pool.open[i].parent.is_some() { s.pool.stop_child(i, s.pool.open[i].thread.session) } else { s.pool.cancel(i) } }
         }
         .Steer => {
-            s.menu = .None
+            s.shut()
             if s.pool.current is .Some(i) && s.pool.open[i].queue.waiting.len() > 0 { s.pool.steer(i, s.pool.open[i].queue.waiting[0].id) }
         }
         .Unqueue => {
-            s.menu = .None
-            if s.pool.current is .Some(i) && s.draft.text.len() == 0 && s.pool.open[i].queue.waiting.len() > 0 {
-                let last = s.pool.open[i].queue.waiting.len() - 1
-                let id = s.pool.open[i].queue.waiting[last].id
-                let gone = s.pool.open[i].queue.remove(id)
-                if gone is .Some(q) { s.draft.insert(q.prompt.text) }
+            s.shut()
+            if s.pool.current is .Some(i) {
+                let gone = s.pool.withdraw(i)
+                // What was written since is worth more.
+                if gone is .Some(p) && s.draft.text.len() == 0 { s.draft.insert(p.text) }
             }
         }
         .Sidebar => {
-            s.menu = .None
+            s.shut()
             s.sidebar = .Some(!s.has_sidebar(1000))
+            s.tree.focused = false
         }
-        .Dismiss => s.pool.problems.clear()
+        .Dismiss => if s.pool.problems.len() > 0 { s.pool.problems.clear() } else { s.pool.news.clear() }
+        .Act { letter } => return s.act(letter)
+        .Fork { at } => {
+            s.shut()
+            if s.pool.current is .Some(i) { s.pool.fork(i, at) }
+        }
+        .Rewind { cursor } => {
+            s.shut()
+            if s.pool.current is .Some(i) { s.pool.rewind(i, cursor) }
+        }
+        .Restart => {
+            s.shut()
+            if s.pool.current is .Some(i) {
+                let r = s.root(i)
+                s.pool.restart(r)
+            } else if s.pool.agents.len() > 0 {
+                let id = s.pool.agents[s.pool.agents.len() - 1].profile.id.clone()
+                let _ = s.pool.connect(id, s.cwd)
+            }
+        }
+        .Status => {
+            s.shut()
+            if s.pool.current is .Some(i) { s.pool.ask_status(i) }
+        }
+        .Fast => s.next_speed()
+        .Sides => {
+            s.shut()
+            let next = match s.settings.diff_view { "auto" => "split", "split" => "unified", _ => "auto" }
+            s.pool.news.push("Changes: ${if next == "auto" { "by the room there is" } else if next == "split" { "side by side" } else { "in one column" }}")
+            s.settings.diff_view = next
+            s.made_for = .None
+        }
+        .Setting { key, value } => {
+            if s.settings.choose(key, value) { s.jobs.push(.Save { key: key.clone(), value: value.clone() }) }
+            s.album.way = way_of(s.settings.images, s.album.way)
+            s.made_for = .None
+            s.show(.Settings)
+            if agents.choosable().find_index(|c| c.key == key) is .Some(i) { s.at = i }
+        }
+        .Follow { url } => {
+            // Web pages are what links are for. Anything else may start a program.
+            if url.starts_with("https://") || url.starts_with("http://") { s.jobs.push(.Browse(url.clone())) } else { s.show(.Sure { ask: "Open ${agents.first_line(url, 200)}?", what: .Browse { url: url.clone() } }) }
+        }
+        .Sure { what } => {
+            s.shut()
+            match what {
+                .Delete { agent, session: id } => s.pool.delete(agent, id)
+                .Browse { url } => s.jobs.push(.Browse(url.clone()))
+                .Aside { words } => s.jobs.push(.Aside { words: words.clone(), env: Vec.new(), cwd: s.cwd.clone(), then: .None })
+            }
+        }
+        .Kind { agent, id, kind } => s.show(.Address { agent, id: id.clone(), kind: kind.clone() })
+        .Spot { at } => if s.filling is .Some(_) { s.press_spot(at) }
+        .Fill => s.open_form()
+        .Node { id } => s.toggle_node(id)
+        .Shot => {
+            s.shut()
+            s.jobs.push(.Screen)
+        }
+        .Drop => if s.here() is .Some((agent, id)) { s.aside.retain(|a| a.0 != agent || a.1 != id) }
+        .Files { root, files } => {
+            s.tree.surveys.retain(|x| x.0 != root)
+            s.tree.surveys.push((root.clone(), files.clone()))
+            s.hits = Hits {}
+        }
+        .Outlined { path, marks } => {
+            s.tree.outlines.retain(|x| x.0 != path)
+            s.tree.outlines.push((path.clone(), marks.clone()))
+        }
+        .Ready { agent, session: id, prompt, how } => {
+            let sent = if s.pool.place(agent, id) is .Some(i) { s.pool.deliver(i, prompt, how) } else { false }
+            // What cannot be sent stays.
+            if !sent && s.draft.text.len() == 0 { s.draft.insert(prompt.text) }
+        }
+        .Ran { agent, session: id, id: run, bytes, ended, cwd } => s.ran(agent, id, run, bytes, ended, cwd)
+        .Entered { path } => {
+            s.cwd = path.clone()
+            s.pool.news.push("New sessions start in $path")
+        }
+        .Tried { profile, result, ok } => {
+            s.tried.retain(|t| t.0 != profile)
+            s.tried.push((profile.clone(), result.clone(), ok))
+        }
+        .Say { text } => s.pool.news.push(text.clone())
+        .Complain { text } => s.complain(text)
     }
     false
+}
+
+/// Closes whatever lies on top.
+pub fn State.shut(mut s: State) {
+    s.menu = .None
+    s.page = .None
+}
+
+pub fn State.look(mut s: State, i: u64) {
+    s.pool.look(i)
+    s.picked = .None
+    s.tree.focused = false
+}
+
+/// How pictures are drawn when `how` is set, on a terminal that can do `best`.
+pub fn way_of(how: str, best: Way) -> Way { match how { "off" => .Off, "blocks" => .Blocks, "kitty" => .Kitty, _ => if best is .Off { .Blocks } else { best } } }
+
+priv fn State.sign_in(mut s: State, agent: u64, method: str) {
+    let .Some(a) = s.pool.agent(agent) else { return }
+    if s.pool.agents[a].state is .Ready(info) && info.sign_in.find(|w| w.id == method) is .Some(w) && w.terminal is .Some((args, env)) {
+        let p = s.pool.agents[a].profile
+        let words: Vec<str> = [p.command.clone()]
+        words.append_cloned(p.args)
+        words.append_cloned(args)
+        // The agent must read anew who is signed in.
+        s.jobs.push(.Aside { words: move words, env: env.clone(), cwd: s.cwd.clone(), then: .Some(.Restart) })
+        return
+    }
+    s.pool.sign_in(agent, method)
+}
+
+/// Goes on to the next choice of the option for the speed.
+priv fn State.next_speed(mut s: State) {
+    let .Some(i) = s.pool.current else { return }
+    let .Some(o) = s.pool.open[i].thread.options.find(|o| o.category == .Some("speed") || o.id == "speed" || o.id == "fast") else {
+        s.complain("This agent has no option for its speed")
+        return
+    }
+    if o.choices.len() == 0 { s.pool.set_option(i, o.id, if o.value == "true" { "false" } else { "true" }) } else {
+        let at = o.choices.find_index(|c| c.id == o.value) ?? 0
+        s.pool.set_option(i, o.id, o.choices[(at + 1) % o.choices.len()].id)
+    }
+}
+
+/// What a session was like before something was heard.
+priv struct Before { agent: u64, session: str, asks: u64, runs: bool }
+
+priv fn State.news(mut s: State, h: agents.Heard) {
+    let had = s.pool.open.len()
+    let before: Vec<Before> = [Before { agent: c.agent, session: c.thread.session.clone(), asks: c.thread.questions.len() + c.thread.forms.len(), runs: c.thread.is_running() } for c in s.pool.open]
+    s.pool.hear(h)
+    if s.pool.open.len() > had && s.menu is .Some(.Agents | .Sessions | .Recent | .Commands) { s.menu = .None }
+    for b in before { s.alert(b) }
+    for e in h.events {
+        if e is .Opened { session: id, .. } | .Forked { session: id, .. } { s.keep(h.agent, id) }
+        if e is .Update { session: id, update: .Title(_) } { s.keep(h.agent, id) }
+        if e is .Update { session: id, update: .Rewound { .. } } && s.here() == .Some((h.agent, id.clone())) && s.pool.place(h.agent, id) is .Some(i) {
+            // The rows are others now, even where they have the same keys.
+            s.made_for = .None
+            s.marked = .None
+            let back = std.mem.take(mut s.pool.open[i].thread.returned)
+            if move back is .Some(text) && s.draft.text.len() == 0 { s.draft.insert(text) }
+        }
+        if e is .Forked { from, session: id, .. } {
+            s.pool.news.push("This is a fork of ${if s.pool.place(h.agent, from) is .Some(i) { s.pool.open[i].thread.shown() } else { from.clone() }}")
+            s.keep(h.agent, id)
+        }
+    }
+    let q = s.question()
+    let f = s.form()
+    let now: Option<u64> = if q is .Some(x) { .Some(x.request) } else if f is .Some((_, x)) { .Some(x.request) } else { .None }
+    // The form that is being filled in may be gone.
+    if s.filling is .Some(w) && !(f is .Some((_, x)) && x.request == w.form.request) { s.filling = .None }
+    if now != s.asked {
+        s.asked = now
+        s.busy = s.now
+        if s.menu.is_none() { s.at = 0 }
+        if q is .Some(x) && x.tool is .Some(id) { s.reveal(id) }
+    }
+}
+
+/// Tells whoever is not looking that a session needs them or is done.
+priv fn State.alert(mut s: State, b: Before) {
+    let .Some(i) = s.pool.place(b.agent, b.session) else { return }
+    let t = s.pool.open[i].thread
+    let asks = t.questions.len() + t.forms.len() > b.asks
+    // Subagents report to their session, not to a person.
+    let done = b.runs && !t.is_running() && s.pool.open[i].parent.is_none() && s.settings.alerts.turn_end
+    if !asks && !done { return }
+    let seen = s.focused && s.pool.current == .Some(i)
+    if s.settings.alerts.when == "never" || s.settings.alerts.when == "unfocused" && seen { return }
+    let text: str = if asks {
+        if t.questions.len() > 0 { t.questions[t.questions.len() - 1].title.clone() } else { t.forms[t.forms.len() - 1].message.clone() }
+    } else { "The agent is done" }
+    s.jobs.push(.Alert { title: t.shown(), text: unmarked(agents.first_line(text, 200)), asks })
+}
+
+/// Keeps the session for the list of earlier ones.
+priv fn State.keep(mut s: State, agent: u64, id: str) {
+    if !s.settings.history { return }
+    let .Some(i) = s.pool.place(agent, id) else { return }
+    let .Some(a) = s.pool.agent(agent) else { return }
+    if s.pool.open[i].parent.is_some() { return }
+    let p = s.pool.agents[a].profile
+    let r = Recent { agent: p.id.clone(), name: p.name.clone(), session: id.clone(), cwd: s.pool.open[i].thread.cwd.clone(), title: s.pool.open[i].thread.title.clone() ?? "" }
+    s.recent.retain(|x| !(x.agent == r.agent && x.session == r.session))
+    s.recent.insert(0, r.clone()) ?? ()
+    s.jobs.push(.Keep(r))
 }
 
 /// Unfolds a tool call: nobody should allow what they have not seen.
@@ -199,96 +566,175 @@ priv fn State.reveal(mut s: State, id: str) {
         for k in r.first..r.last + 1 { if t.tools[t.entries[k].tool].id == id { keys.push(r.key.clone()) } }
     }
     for key in keys {
-        if s.unfolded.contains(key) { continue }
-        s.unfolded.push(key.clone())
+        s.folds.folded.retain(|k| k != key)
+        if !s.folds.unfolded.contains(key) { s.folds.unfolded.push(key.clone()) }
     }
     s.made_for = .None
+}
+
+priv fn State.fold(mut s: State, key: str, open: bool) {
+    s.folds.unfolded.retain(|k| k != key)
+    s.folds.folded.retain(|k| k != key)
+    s.folds.raw.retain(|k| k != key)
+    if open { s.folds.folded.push(key.clone()) } else { s.folds.unfolded.push(key.clone()) }
+    s.redo(key)
+}
+
+/// Has the row with `key`, or with something of that key in it, made anew.
+pub fn State.redo(mut s: State, key: str) {
+    for i in 0..s.made.len() {
+        let has = s.made[i].key == key || s.made[i].lines.any(|l| l.on is .Some(.Fold { key: k, .. }) && k == key)
+        if has { s.made[i].rev = std.u64.MAX }
+    }
+    // What was clicked stays where it is.
+    s.list.set_follow_tail(false, s.height.to_i64())
 }
 
 /// Whether the sidebar shows when the terminal is `width` wide.
 pub fn State.has_sidebar(s: State, width: u64) -> bool {
     if width < 60 { return false }
     if s.sidebar is .Some(on) { return on }
+    if s.settings.sidebar != "auto" { return s.settings.sidebar == "open" }
     let .Some(i) = s.pool.current else { return false }
     width >= 110 && s.pool.open[i].thread.plans.len() > 0
 }
 
 /// The agent of the session looked at, or else one that runs.
-priv fn State.agent(s: State) -> Option<u64> {
+pub fn State.agent(s: State) -> Option<u64> {
     if s.pool.current is .Some(i) && s.pool.agent(s.pool.open[i].agent) is .Some(a) && s.pool.agents[a].state is .Ready(_) { return .Some(s.pool.agents[a].key) }
     for a in s.pool.agents { if a.state is .Ready(_) { return .Some(a.key) } }
     .None
 }
 
-/// The lines of the menu that match what was typed.
-pub fn State.items(s: State) -> Vec<Item> {
-    let .Some(m) = s.menu else { return Vec.new() }
-    let all = s.all_items(m)
-    if s.query.len() == 0 { return all }
-    let scored: Vec<(i64, u64)> = Vec.new()
-    for i in 0..all.len() { if tui.fuzzy_score(s.query, all[i].label) is .Some(n) { scored.push((n, i)) } }
-    scored.sort_by(|a, b| if a.0 != b.0 { b.0.cmp(a.0) } else { a.1.cmp(b.1) })
-    [all[x.1].clone() for x in scored]
-}
-
-priv fn State.all_items(s: State, m: Menu) -> Vec<Item> {
-    let out: Vec<Item> = Vec.new()
-    match m {
-        .Commands => {
-            out.push(Item { label: "New session", note: "Ctrl+N", msg: .New })
-            out.push(Item { label: "Open an earlier session", note: "Ctrl+R", msg: .Open { menu: .Sessions } })
-            out.push(Item { label: "Start an agent", note: "Ctrl+T", msg: .Open { menu: .Agents } })
-            for a in s.pool.agents {
-                if a.sign_in && a.state is .Ready(info) { for w in info.sign_in { out.push(Item { label: "Sign in to ${a.profile.name}: ${w.name}", msg: .SignIn { agent: a.key, method: w.id.clone() } }) } }
-            }
-            let .Some(i) = s.pool.current else {
-                out.push(Item { label: "Quit", note: "Ctrl+Q", msg: .Quit })
-                return out
-            }
-            out.push(Item { label: "Options of the session", note: "Ctrl+O", msg: .Open { menu: .Options } })
-            if s.running() { out.push(Item { label: "Stop the turn", note: "Esc", msg: .Cancel }) }
-            if s.pool.open[i].queue.waiting.len() > 0 {
-                out.push(Item { label: "Send what waits now", note: "Alt+S", msg: .Steer })
-                out.push(Item { label: "Take back what waits", note: "Alt+Z", msg: .Unqueue })
-            }
-            for k in 0..s.pool.open.len() { if k != i { out.push(Item { label: "Go to ${s.pool.open[k].thread.shown()}", note: "Alt+←/→", msg: .Look { at: k } }) } }
-            out.push(Item { label: "Plan and sessions at the side", note: "Ctrl+B", msg: .Sidebar })
-            out.push(Item { label: "Close the session", note: "Alt+W", msg: .Close })
-            out.push(Item { label: "Quit", note: "Ctrl+Q", msg: .Quit })
-        }
-        .Agents => for p in s.pool.profiles.agents { out.push(Item { label: p.name.clone(), note: if p.url.len() > 0 { p.url.clone() } else { p.command.clone() }, msg: .Connect { profile: p.id.clone() } }) }
-        .Sessions => for a in s.pool.agents {
-            for x in a.sessions { out.push(Item { label: x.title.clone() ?? x.id.clone(), note: "${a.profile.name}  ${x.cwd}", msg: .Visit { agent: a.key, session: x.id.clone() } }) }
-            if a.more.is_some() { out.push(Item { label: "More of ${a.profile.name}…", msg: .More { agent: a.key } }) }
-        }
-        .Options => if s.pool.current is .Some(i) {
-            for o in s.pool.open[i].thread.options { out.push(Item { label: "${o.name}: ${shown(o)}", note: o.about.clone() ?? "", msg: change(o) }) }
-        }
-        .Values { id } => if s.pool.current is .Some(i) && s.pool.open[i].thread.options.find(|o| o.id == id) is .Some(o) {
-            for c in o.choices { out.push(Item { label: c.name.clone(), note: c.about.clone() ?? "", on: c.id == o.value, msg: .Choose { id: id.clone(), value: c.id.clone() } }) }
+/// Sends what is written, or runs it.
+pub fn State.submit(mut s: State, how: agents.Delivery) {
+    let text = s.draft.text.clone()
+    if s.shell { s.run(text); return }
+    if text.trim_view().len() == 0 && s.aside.len() == 0 { return }
+    let .Some(i) = s.pool.current else {
+        s.complain("There is no session to send this to")
+        return
+    }
+    if s.pool.open[i].parent.is_some() {
+        s.complain("This is a subagent. Esc goes back to the session it works for")
+        return
+    }
+    if s.pool.agent(s.pool.open[i].agent) is .Some(a) && !(s.pool.agents[a].state is .Ready(_)) {
+        s.complain("${s.pool.agents[a].profile.name} is not running any more. F5 starts it again")
+        return
+    }
+    let agent = s.pool.open[i].agent
+    let id = s.pool.open[i].thread.session.clone()
+    let notes: Vec<agents.Part> = Vec.new()
+    for (a, x, run) in s.aside {
+        if a == agent && x == id && s.pool.open[i].thread.shell(run) is .Some(c) { notes.push(.File { uri: "shell:///$run", mime: .Some("text/plain"), text: told(c) }) }
+    }
+    s.aside.retain(|x| x.0 != agent || x.1 != id)
+    if text.trim_view().len() > 0 { s.remember(text, false) }
+    let _ = s.draft.take()
+    s.marked = .None
+    s.picked = .None
+    s.list.set_follow_tail(true, s.height.to_i64())
+    if notes.len() == 0 && mentions(text).len() == 0 && !text.starts_with("/") {
+        let _ = s.pool.deliver(i, agents.Prompt.of(text), how)
+        return
+    }
+    // A skill is more than a word when the agent can tell them apart.
+    if text.starts_with("/") {
+        let end = std.text.find_byte_from(text, 0, |b| b == ' ' || b == '\n') ?? text.len()
+        let name = text[1..end].clone()
+        if s.pool.can(i).skills && s.pool.open[i].thread.commands.any(|c| c.skill && c.name == name) {
+            notes.push(.Skill { name })
+            text = text[end..text.len()].trim()
         }
     }
+    s.jobs.push(.Send { agent, session: id, text, how, notes: move notes })
+}
+
+/// Keeps a prompt or command for the arrow keys.
+pub fn State.remember(mut s: State, text: str, shell: bool) {
+    s.back = 0
+    s.kept = ""
+    if s.history.len() > 0 && s.history[s.history.len() - 1].text == text && s.history[s.history.len() - 1].shell == shell { return }
+    s.history.push(Past { text: text.clone(), shell, cwd: s.cwd.clone() })
+    if s.settings.history { s.jobs.push(.Remember { text: text.clone(), shell, cwd: s.cwd.clone() }) }
+}
+
+/// Runs a line in the shell of the session, or types it into what runs there.
+priv fn State.run(mut s: State, line: str) {
+    let .Some((agent, id)) = s.here() else { return }
+    if s.in_shell() {
+        s.jobs.push(.Type { agent, session: id, line: line.clone() })
+        let _ = s.draft.take()
+        return
+    }
+    if line.trim_view().len() == 0 { return }
+    s.remember(line, true)
+    let _ = s.draft.take()
+    s.runs += 1
+    let run = "run${s.runs}"
+    let cwd = s.shell_cwd()
+    if s.pool.place(agent, id) is .Some(i) { s.pool.open[i].thread.ran(run, line, cwd) }
+    s.running.push(Running { agent, session: id.clone(), id: run.clone() })
+    s.jobs.push(.Run { agent, session: id, id: run, line: line.clone(), cwd })
+    s.list.set_follow_tail(true, s.height.to_i64())
+}
+
+priv fn State.ran(mut s: State, agent: u64, id: str, run: str, bytes: Vec<u8>, ended: Option<str>, cwd: str) {
+    let .Some(i) = s.pool.place(agent, id) else { return }
+    s.pool.open[i].thread.ran_more(run, bytes, ended)
+    if ended.is_none() { return }
+    s.running.retain(|r| r.id != run)
+    s.aside.push((agent, id.clone(), run.clone()))
+    if cwd.len() > 0 {
+        s.places.retain(|p| p.0 != agent || p.1 != id)
+        s.places.push((agent, id.clone(), cwd.clone()))
+    }
+}
+
+pub fn State.interrupt(mut s: State) { if s.here() is .Some((agent, id)) { s.jobs.push(.Interrupt { agent, session: id }) } }
+
+/// The most of a command's output that goes to the agent, in lines and in bytes.
+const TOLD_LINES: u64 = 200
+const TOLD_BYTES: u64 = 20_000
+
+/// A command and what it gave, for the agent. Of much the start and the end are kept.
+fn told(s: agents.Shell) -> str {
+    let lines = s.text().split("\n")
+    if lines.len() > TOLD_LINES {
+        let most = lines.len()
+        let kept: Vec<str> = lines.slice(0, 40)
+        kept.push("[${most - TOLD_LINES} lines left out]")
+        for i in most - (TOLD_LINES - 40)..most { kept.push(lines[i].clone()) }
+        lines = kept
+    }
+    let out = std.text.join(lines, "\n")
+    if out.len() > TOLD_BYTES { out = "[the start is left out]\n${out[std.text.floor_char_boundary(out, out.len() - TOLD_BYTES)..out.len()]}" }
+    "$$ ${s.command}\n(${s.ended.clone() ?? "still running"}, in ${s.cwd})\n\n$out\n"
+}
+
+/// The files that a prompt names as `@path`. A blank in a path has a backslash before it.
+pub fn mentions(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let word: Option<str> = .None
+    let before: u32 = ' '
+    let escaped = false
+    let all = "$text "
+    for c in all.chars() {
+        if word is .Some(w) {
+            if escaped || !(c == ' ' || c == '\n' || c == '\t' || c == '\\') {
+                word = .Some("$w${std.text.from_scalar(c)}")
+                escaped = false
+            } else if c == '\\' { escaped = true } else {
+                // The full stop of a sentence is not the file's.
+                let path = without(without(without(w, ","), ":"), ")")
+                if path.len() > 0 { out.push(path.clone()) }
+                word = .None
+            }
+        } else if c == '@' && (before == ' ' || before == '\n' || before == '\t' || before == '(') { word = .Some("") }
+        before = if c == ' ' || c == '\t' { ' ' } else if c == '\n' { '\n' } else if c == '(' { '(' } else { 'x' }
+    }
     out
-}
-
-fn shown(o: agents.ConfigOption) -> str { if o.choices.len() > 0 { o.shown() } else if o.value == "true" { "on" } else { "off" } }
-
-/// What choosing the option does: a switch switches, a list opens.
-fn change(o: agents.ConfigOption) -> Msg {
-    if o.choices.len() > 0 { .Open { menu: .Values { id: o.id.clone() } } } else { .Choose { id: o.id.clone(), value: if o.value == "true" { "false" } else { "true" } } }
-}
-
-/// The agent's commands that what is written may become.
-pub fn State.completions(s: State) -> Vec<agents.Command> {
-    let t = s.draft.text
-    let .Some(i) = s.pool.current else { return Vec.new() }
-    if !t.starts_with("/") || t.contains(" ") || t.contains("\n") { return Vec.new() }
-    let q = t[1..t.len()].clone()
-    let scored: Vec<(i64, u64)> = Vec.new()
-    let all = s.pool.open[i].thread.commands
-    for k in 0..all.len() { if q.len() == 0 { scored.push((0, k)) } else if tui.fuzzy_score(q, all[k].name) is .Some(n) { scored.push((n, k)) } }
-    scored.sort_by(|a, b| if a.0 != b.0 { b.0.cmp(a.0) } else { a.1.cmp(b.1) })
-    [all[x.1].clone() for x in scored]
 }
 
 /// The lines of the composer.
@@ -309,9 +755,11 @@ pub fn State.arrange(mut s: State, width: u64, height: u64, th: tui.Theme) {
     let other = true
     if s.made_for is .Some(m) {
         other = m.0 != s.pool.open[i].agent || m.1 != s.pool.open[i].thread.session
-        same = !other && m.2 == width && m.3.base == th.base && m.3.text.foreground == th.text.foreground && m.3.depth == th.depth
+        same = !other && m.2 == width && m.3.base == th.base && m.3.text.foreground == th.text.foreground && m.3.accent.foreground == th.accent.foreground && m.3.depth == th.depth
     }
     if !same {
+        // Without `made_for` only what the rows look like has changed.
+        if s.made_for.is_none() && s.made.len() > 0 { other = false }
         s.made.clear()
         let at = s.list.offset()
         let end = other || s.list.is_following_tail()
@@ -331,13 +779,14 @@ priv fn State.fill(mut s: State, i: u64, width: u64, th: tui.Theme) {
         s.made.truncate(n)
         s.list.truncate(n)
     }
+    let b = Brush { th: th.clone(), settings: s.settings.clone(), width, live: s.pool.open[i].thread.is_running() }
     for k in 0..n {
         let r = s.pool.open[i].rows.rows[k]
         let known = k < s.made.len()
         if known && s.made[k].rev == r.rev && s.made[k].key == r.key { continue }
-        let lines = lines_of(s.pool.open[i].thread, r, s.unfolded, width, th)
+        let lines = lines_of(s.pool.open[i].thread, r, s.folds, b, mut s.album)
         let h = lines.len().to_i64()
-        let m = Made { key: r.key.clone(), rev: r.rev, lines: move lines }
+        let m = Made { key: r.key.clone(), rev: r.rev, lines: move lines, first: r.first }
         if known {
             s.made[k] = move m
             let _ = s.list.set_height(k, h)
@@ -348,14 +797,19 @@ priv fn State.fill(mut s: State, i: u64, width: u64, th: tui.Theme) {
     }
 }
 
+/// A line on the screen: of which block it is, and where in the transcript.
+pub struct Seen { pub line: Line, pub block: str, pub y: i64 }
+
 /// The lines on the screen. [[State.arrange]] comes first.
-pub fn State.visible(s: State) -> Vec<Line> {
-    let out: Vec<Line> = Vec.new()
+pub fn State.visible(s: State) -> Vec<Seen> {
+    let out: Vec<Seen> = Vec.new()
     let r = s.list.visible_range(s.height.to_i64(), 0)
     let y = r.first_y
     for k in r.first..r.end {
+        let block = s.made[k].key.clone()
         for l in s.made[k].lines {
-            if y >= r.offset_y && y < r.offset_y + s.height.to_i64() { out.push(l.clone()) }
+            if l.on is .Some(.Fold { key, .. }) { block = key.clone() }
+            if y >= r.offset_y && y < r.offset_y + s.height.to_i64() { out.push(Seen { line: l.clone(), block: block.clone(), y }) }
             y += 1
         }
     }
@@ -363,20 +817,3 @@ pub fn State.visible(s: State) -> Vec<Line> {
 }
 
 pub fn State.scroll(mut s: State, by: i64) { s.list.scroll_by(by, s.height.to_i64()) }
-
-/// Moves to the next fold up or down, and brings it on the screen.
-pub fn State.mark(mut s: State, down: bool) {
-    let folds: Vec<(str, i64)> = Vec.new()
-    let y: i64 = 0
-    for m in s.made { for l in m.lines { if l.on is .Some(.Fold { key }) { folds.push((key.clone(), y)) }; y += 1 } }
-    if folds.len() == 0 { return }
-    let at = folds.len() - 1
-    if s.marked is .Some(key) && folds.find_index(|f| f.0 == key) is .Some(i) {
-        at = if down { std.num.min(i + 1, folds.len() - 1) } else { i.saturating_sub(1) }
-    }
-    s.marked = .Some(folds[at].0.clone())
-    let top = folds[at].1
-    let h = s.height.to_i64()
-    let from = s.list.visible_range(h, 0).offset_y
-    if top < from || top >= from + h { s.list.scroll_to(top - h / 3, h) }
-}

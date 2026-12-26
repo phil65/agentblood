@@ -147,7 +147,7 @@ priv fn run(o: Options) -> u8
     let host: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
     let env = agents.environment()
     scope {
-        let task = fork { agents.hub(orders, out, env) }
+        let task = fork { agents.hub(orders, out, env, "") }
         let bell = fork { pass_on(heard, passed, host) }
         let ok = window(mut s, orders, news, host)
         orders.close()

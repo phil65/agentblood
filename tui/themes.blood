@@ -1,0 +1,56 @@
+/// Colours by name. `auto` is what the terminal itself has; the others need 24-bit colour.
+namespace agentblood.tui
+
+/// From the outside to the inside: the grounds, then the inks.
+@derive(std.Copy)
+priv struct Palette {
+    dark: bool = true
+    sunken: u32, base: u32, raised: u32, overlay: u32, selected: u32
+    text: u32, quiet: u32, faint: u32
+    accent: u32, link: u32, ok: u32, warn: u32, danger: u32
+}
+
+priv fn palette(name: str) -> Option<Palette> {
+    match name {
+        "tokyo-night" => .Some(Palette {
+            sunken: 0x16161e, base: 0x1a1b26, raised: 0x1f2335, overlay: 0x24283b, selected: 0x33467c, text: 0xc0caf5, quiet: 0xa9b1d6, faint: 0x6b739c
+            accent: 0xbb9af7, link: 0x7aa2f7, ok: 0x9ece6a, warn: 0xe0af68, danger: 0xf7768e
+        })
+        "nord" => .Some(Palette {
+            sunken: 0x292e39, base: 0x2e3440, raised: 0x353c4a, overlay: 0x3b4252, selected: 0x4c566a, text: 0xeceff4, quiet: 0xd8dee9, faint: 0x8892a8
+            accent: 0x88c0d0, link: 0x81a1c1, ok: 0xa3be8c, warn: 0xebcb8b, danger: 0xd57780
+        })
+        "gruvbox" => .Some(Palette {
+            sunken: 0x1d2021, base: 0x282828, raised: 0x32302f, overlay: 0x3c3836, selected: 0x504945, text: 0xebdbb2, quiet: 0xd5c4a1, faint: 0x928374
+            accent: 0xfe8019, link: 0x83a598, ok: 0xb8bb26, warn: 0xfabd2f, danger: 0xfb4934
+        })
+        "dracula" => .Some(Palette {
+            sunken: 0x21222c, base: 0x282a36, raised: 0x303241, overlay: 0x343746, selected: 0x44475a, text: 0xf8f8f2, quiet: 0xd6d6e0, faint: 0x7f89b0
+            accent: 0xbd93f9, link: 0x8be9fd, ok: 0x50fa7b, warn: 0xf1fa8c, danger: 0xff5555
+        })
+        "catppuccin-mocha" => .Some(Palette {
+            sunken: 0x181825, base: 0x1e1e2e, raised: 0x282839, overlay: 0x313244, selected: 0x45475a, text: 0xcdd6f4, quiet: 0xbac2de, faint: 0x7f849c
+            accent: 0xcba6f7, link: 0x89b4fa, ok: 0xa6e3a1, warn: 0xf9e2af, danger: 0xf38ba8
+        })
+        "solarized-light" => .Some(Palette {
+            dark: false, sunken: 0xeee8d5, base: 0xfdf6e3, raised: 0xf5eedb, overlay: 0xeee8d5, selected: 0xddd6c1, text: 0x475b62, quiet: 0x586e75, faint: 0x839496
+            accent: 0xb58900, link: 0x268bd2, ok: 0x687a00, warn: 0xcb4b16, danger: 0xdc322f
+        })
+        _ => .None
+    }
+}
+
+fn ink(c: u32) -> tui.InkPen { tui.InkPen { foreground: tui.Color.hex(c) } }
+
+/// The theme `name`; `own` is what the terminal has.
+pub fn themed(name: str, own: tui.Theme) -> tui.Theme {
+    if name == "dark" { return if own.mode is .Dark { own.clone() } else { tui.Theme.dark(own.depth) } }
+    if name == "light" { return if own.mode is .Light { own.clone() } else { tui.Theme.light(own.depth) } }
+    let .Some(p) = palette(name) else { return own.clone() }
+    if !(own.depth is .Truecolor) { return if p.dark { tui.Theme.dark(own.depth) } else { tui.Theme.light(own.depth) } }
+    tui.Theme {
+        sunken: tui.Color.hex(p.sunken), base: tui.Color.hex(p.base), raised: tui.Color.hex(p.raised), overlay: tui.Color.hex(p.overlay), selected: tui.Color.hex(p.selected)
+        text: ink(p.text), title: ink(p.text), quiet: ink(p.quiet), faint: ink(p.faint), accent: ink(p.accent), link: ink(p.link), ok: ink(p.ok), warn: ink(p.warn)
+        danger: ink(p.danger), border: tui.Color.hex(p.faint), border_focus: tui.Color.hex(p.accent), depth: own.depth, mode: if p.dark { .Dark } else { .Light }
+    }
+}

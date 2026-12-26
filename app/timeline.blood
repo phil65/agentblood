@@ -57,6 +57,8 @@ priv fn row(mut v: ui.View<Msg>, s: State, t: agents.Thread, r: agents.Row, widt
             head(mut v, r.key, if c.activity is .Idle { .. } { k.good } else { k.accent }, "Subagent", agents.first_line(c.title, 90), "", false)
         }
         .Letter => boxed(mut v, e.words(), width, k.muted)
+        // The window has no shell of its own.
+        .Command => {}
     }
 }
 

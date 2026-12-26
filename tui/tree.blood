@@ -1,0 +1,299 @@
+/// The files at the side, and finding one of them by a few of its letters.
+namespace agentblood.tui
+
+/// Something in a file that has a name: a heading, a function, a type.
+@derive(std.Eq)
+pub struct Mark { pub name: str, pub depth: u64, pub first: u64, pub last: u64 }
+
+pub struct Tree {
+    /// Whether the keyboard is on it.
+    pub focused: bool = false
+    /// The IDs of what is open. The ID of a folder or file is its path, that of a mark the path with its lines.
+    pub open: Vec<str> = Vec.new()
+    pub at: str = ""
+    /// The files under a folder, in order and by their paths from there.
+    pub surveys: Vec<(str, Vec<str>)> = Vec.new()
+    pub outlines: Vec<(str, Vec<Mark>)> = Vec.new()
+}
+
+@derive(std.Copy, std.Eq)
+pub enum NodeKind { Root, Folder, File, Mark }
+
+/// A line of the tree.
+@derive(std.Eq)
+pub struct Node {
+    pub id: str
+    pub label: str
+    pub depth: u64
+    pub kind: NodeKind
+    pub open: bool = false
+    /// The file or folder, and which lines of it.
+    pub path: str
+    pub lines: Option<(u64, u64)> = .None
+}
+
+/// The files under `root`; asks for them when nobody has looked yet.
+priv fn State.survey(s: State, root: str) -> Option<Vec<str>> { if s.tree.surveys.find(|x| x.0 == root) is .Some(x) { .Some(x.1.clone()) } else { .None } }
+
+pub fn State.want_files(mut s: State, root: str) {
+    if s.tree.surveys.any(|x| x.0 == root) || root.len() == 0 { return }
+    // So that it is asked for once.
+    s.tree.surveys.push((root.clone(), Vec.new()))
+    s.jobs.push(.Survey { root: root.clone() })
+}
+
+/// The folder that paths in prompts start from.
+pub fn State.home(s: State) -> str { if s.pool.current is .Some(i) && s.pool.open[i].thread.cwd.len() > 0 { s.pool.open[i].thread.cwd.clone() } else { s.cwd.clone() } }
+
+/// The lines of the tree that are open.
+pub fn State.nodes(s: State) -> Vec<Node> {
+    let out: Vec<Node> = Vec.new()
+    let roots: Vec<(str, str)> = [("files", s.home())]
+    roots.append_cloned(s.settings.mounts)
+    for (name, root) in roots {
+        let open = s.tree.open.contains(root) != (name == "files")
+        out.push(Node { id: root.clone(), label: name.clone(), depth: 0, kind: .Root, open, path: root.clone() })
+        if open && s.survey(root) is .Some(files) { s.folder(root, "", files.view_of(), 1, mut out) }
+    }
+    out
+}
+
+/// What is in the folder `prefix` of `files`, which all start with it; folders first.
+priv fn State.folder(s: State, root: str, prefix: str, files: [str], depth: u64, mut out: Vec<Node>) {
+    let i: u64 = 0
+    while i < files.len() {
+        let rest = files[i][prefix.len()..files[i].len()]
+        let slash = rest.find("/") ?? { i += 1; continue }
+        let path = "$prefix${rest[0..slash + 1]}"
+        let end = i
+        while end < files.len() && files[end].starts_with(path) { end += 1 }
+        let id = "$root/${path[0..path.len() - 1]}"
+        let open = s.tree.open.contains(id)
+        out.push(Node { id: id.clone(), label: rest[0..slash].clone(), depth, kind: .Folder, open, path: id })
+        if open { s.folder(root, path, files[i..end], depth + 1, mut out) }
+        i = end
+    }
+    for f in files {
+        let rest = f[prefix.len()..f.len()]
+        if rest.contains("/") || rest.len() == 0 { continue }
+        let id = "$root/$f"
+        let open = s.tree.open.contains(id)
+        out.push(Node { id: id.clone(), label: rest.clone(), depth, kind: .File, open, path: id.clone() })
+        if open && s.tree.outlines.find(|x| x.0 == id) is .Some(x) {
+            for m in x.1 { out.push(Node { id: "$id:${m.first}-${m.last}", label: m.name.clone(), depth: depth + 1 + m.depth, kind: .Mark, path: id.clone(), lines: .Some((m.first, m.last)) }) }
+        }
+    }
+}
+
+/// Whether the file has something in it that can be shown.
+fn has_marks(path: str) -> bool {
+    let known: [str; 24] = ["md", "markdown", "rs", "py", "js", "mjs", "jsx", "ts", "tsx", "go", "blood", "c", "h", "cc", "cpp", "hpp", "java", "kt", "swift", "rb", "php", "cs", "zig", "sh"]
+    let end = std.text.lower(lang_of(path))
+    known.any(|k| k == end)
+}
+
+pub fn State.toggle_node(mut s: State, id: str) {
+    s.tree.at = id.clone()
+    let .Some(n) = s.nodes().find(|n| n.id == id) else { return }
+    match n.kind {
+        .Root | .Folder => {
+            turn(mut s.tree.open, id)
+            if n.kind is .Root { s.want_files(id) }
+        }
+        .File => if has_marks(n.path) {
+            turn(mut s.tree.open, id)
+            if s.tree.open.contains(id) { s.jobs.push(.Outline { path: n.path.clone() }) }
+        } else { s.name_node(n) }
+        .Mark => s.name_node(n)
+    }
+}
+
+/// Names a file or a part of it in the prompt.
+pub fn State.name_node(mut s: State, n: Node) {
+    if n.kind is .Root { return }
+    let home = "${s.home()}/"
+    let path = (if n.path.starts_with(home) { n.path[home.len()..n.path.len()].clone() } else { n.path.clone() }).replace(" ", "\\ ")
+    let lines = if n.lines is .Some((a, b)) { ":$a-$b" } else { "" }
+    let t = s.draft.text
+    let gap = s.draft.caret > 0 && t.byte(s.draft.caret - 1) != ' ' && t.byte(s.draft.caret - 1) != '\n'
+    s.shell = false
+    s.draft.insert("${if gap { " " } else { "" }}@$path$lines ")
+}
+
+/// A key while the tree has the keyboard.
+pub fn State.in_tree(mut s: State, code: u32, mods: u8) -> bool {
+    if !s.tree.focused || mods & (CTRL | ALT) != 0 { return false }
+    let all = s.nodes()
+    let at = all.find_index(|n| n.id == s.tree.at) ?? 0
+    if code == terminal.KEY_ESCAPE { s.tree.focused = false } else if code == terminal.KEY_UP { s.tree.at = all[at.saturating_sub(1)].id.clone() } else if code == terminal.KEY_DOWN { s.tree.at = all[std.num.min(at + 1, all.len() - 1)].id.clone() } else if code == terminal.KEY_ENTER {
+        s.toggle_node(all[at].id)
+    } else if code == terminal.KEY_RIGHT {
+        if !all[at].open && !(all[at].kind is .Mark) && (!(all[at].kind is .File) || has_marks(all[at].path)) { s.toggle_node(all[at].id) } else if at + 1 < all.len() { s.tree.at = all[at + 1].id.clone() }
+    } else if code == terminal.KEY_LEFT {
+        if all[at].open { s.toggle_node(all[at].id) } else {
+            // To what it is in.
+            for k in 0..at { let n = at - 1 - k; if all[n].depth < all[at].depth { s.tree.at = all[n].id.clone(); break } }
+        }
+    } else if code == 'a' { s.name_node(all[at]) } else if code == 'r' {
+        // What is there may have changed.
+        for x in move std.mem.take(mut s.tree.surveys) { s.jobs.push(.Survey { root: x.0.clone() }) }
+    } else { return false }
+    true
+}
+
+/// The files the agent has read or changed here.
+pub fn State.touched(s: State) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let .Some(i) = s.pool.current else { return out }
+    for t in s.pool.open[i].thread.tools {
+        for p in t.places { if !out.contains(p.path) { out.push(p.path.clone()) } }
+        for b in t.blocks { if b is .Diff { path, .. } && !out.contains(path) { out.push(path.clone()) } }
+    }
+    out
+}
+
+/// The word before the cursor that names a file, without its `@`, and where the `@` is.
+pub fn State.naming(s: State) -> Option<(u64, str)> {
+    if s.shell { return .None }
+    let t = s.draft.text
+    let at = s.draft.caret
+    while at > 0 {
+        let b = t.byte(at - 1)
+        if b == '\n' || b == '\t' || b == ' ' && !(at > 1 && t.byte(at - 2) == '\\') { return .None }
+        at -= 1
+        if b == '@' && (at == 0 || t.byte(at - 1) == ' ' || t.byte(at - 1) == '\n' || t.byte(at - 1) == '(') { return .Some((at, t[at + 1..s.draft.caret].clone().replace("\\ ", " "))) }
+    }
+    .None
+}
+
+/// Finds files for the word that is being written, if it has changed.
+pub fn State.look_up(mut s: State) {
+    let .Some((_, word)) = s.naming() else {
+        if s.hits.files.len() > 0 { s.hits = Hits {} }
+        return
+    }
+    let home = s.home()
+    s.want_files(home)
+    let key = "@$word"
+    if s.hits.word == key { return }
+    let .Some(files) = s.survey(home) else { return }
+    s.hits = Hits { word: key, files: found(files, word) }
+}
+
+/// The best matches for `word`: what is in the folder it names, then whatever has its letters.
+pub fn found(files: Vec<str>, word: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let cut = if last_of(word, "/") is .Some(k) { k + 1 } else { 0 }
+    let dir = word[0..cut]
+    let name = std.text.lower(word[cut..word.len()])
+    let last = ""
+    for f in files {
+        if !f.starts_with(dir) { continue }
+        let rest = f[dir.len()..f.len()]
+        let end = if place_of(rest, "/") is .Some(k) { k + 1 } else { rest.len() }
+        let entry = "$dir${rest[0..end]}"
+        if entry != last && std.text.lower(rest[0..end]).starts_with(name) { out.push(entry.clone()) }
+        last = entry
+        if out.len() >= 50 { return out }
+    }
+    if word.len() == 0 { return out }
+    let scored: Vec<(i64, str)> = Vec.new()
+    for f in files {
+        let .Some(n) = tui.fuzzy_score(word, f) else { continue }
+        // The name of a file says more than its folders do, and a short path is a better match.
+        let base = if last_of(f, "/") is .Some(k) { f[k + 1..f.len()].clone() } else { f.clone() }
+        let own = tui.fuzzy_score(word, base) ?? 0
+        scored.push((n + own * 2 - (f.len() / 4).to_i64(), f.clone()))
+    }
+    scored.sort_by(|a, b| if a.0 != b.0 { b.0.cmp(a.0) } else { a.1.cmp(b.1) })
+    for x in scored {
+        if out.len() >= 50 { break }
+        if !out.contains(x.1) { out.push(x.1.clone()) }
+    }
+    out
+}
+
+/// Something that the word being written may become.
+@derive(std.Eq)
+pub struct Completion { pub from: u64, pub text: str, pub label: str, pub hint: str = "", pub note: str = "" }
+
+/// What may be meant: a command of the agent, or a file.
+pub fn State.completions(s: State) -> Vec<Completion> {
+    let t = s.draft.text
+    if s.shell { return Vec.new() }
+    if s.naming() is .Some((at, _)) { return [Completion { from: at, text: "@${f.replace(" ", "\\ ")}", label: f.clone() } for f in s.hits.files] }
+    let .Some(i) = s.pool.current else { return Vec.new() }
+    if !t.starts_with("/") || t.contains(" ") || t.contains("\n") { return Vec.new() }
+    let q = t[1..t.len()].clone()
+    let scored: Vec<(i64, u64)> = Vec.new()
+    let all = s.pool.open[i].thread.commands
+    for k in 0..all.len() { if q.len() == 0 { scored.push((0, k)) } else if tui.fuzzy_score(q, all[k].name) is .Some(n) { scored.push((n, k)) } }
+    scored.sort_by(|a, b| if a.0 != b.0 { b.0.cmp(a.0) } else { a.1.cmp(b.1) })
+    [Completion { from: 0, text: "/${all[x.1].name}", label: "/${all[x.1].name}", hint: all[x.1].hint.clone() ?? "", note: all[x.1].about.clone() } for x in scored]
+}
+
+/// What a file has in it. Headings of Markdown, and in code the lines that start something with a name.
+pub fn outline(path: str, text: str) -> Vec<Mark> {
+    let lines = text.split("\n")
+    let out: Vec<Mark> = Vec.new()
+    let end = std.text.lower(lang_of(path))
+    if end == "md" || end == "markdown" {
+        let fenced = false
+        for i in 0..lines.len() {
+            if lines[i].starts_with("```") { fenced = !fenced }
+            let n: u64 = 0
+            while n < lines[i].len() && lines[i].byte(n) == '#' { n += 1 }
+            if !fenced && n > 0 && n < 7 && n < lines[i].len() && lines[i].byte(n) == ' ' { out.push(Mark { name: lines[i][n..lines[i].len()].trim(), depth: n - 1, first: i + 1, last: lines.len() }) }
+        }
+        // A section goes on until the next one that is not under it.
+        for i in 0..out.len() { for k in i + 1..out.len() { if out[k].depth <= out[i].depth { out[i].last = out[k].first - 1; break } } }
+        return out
+    }
+    for i in 0..lines.len() {
+        let indent = lines[i].len() - lines[i].trim_start().len()
+        let .Some(name) = started(lines[i].trim()) else { continue }
+        // It goes on as long as what follows is further in, and takes the line that closes it.
+        let last = i
+        for k in i + 1..lines.len() {
+            let l = lines[k]
+            if l.trim_view().len() == 0 { continue }
+            let at = l.len() - l.trim_start().len()
+            if at > indent { last = k; continue }
+            if l.trim_view().starts_with("}") || l.trim_view().starts_with(")") || l.trim_view().starts_with("end") || l.trim_view().starts_with("{") {
+                last = k
+                if l.trim_view() == "{" || l.trim_view().ends_with("{") { continue }
+            }
+            break
+        }
+        out.push(Mark { name, depth: std.num.min(indent / 2, 6), first: i + 1, last: last + 1 })
+    }
+    // The depth is how many of them it is in, whatever the file is indented by.
+    for i in 0..out.len() {
+        let n: u64 = 0
+        for k in 0..i { if out[k].last >= out[i].last && out[k].first < out[i].first { n += 1 } }
+        out[i].depth = n
+    }
+    out
+}
+
+/// What the line starts, such as `fn main`.
+priv fn started(line: str) -> Option<str> {
+    let words = [w.clone() for w in line.split(" ") if w.len() > 0]
+    let before: [str; 21] = ["pub", "priv", "export", "default", "async", "static", "public", "private", "protected", "internal", "abstract", "final", "unsafe", "extern", "const", "inline", "override", "linear", "shareable", "open", "data"]
+    let kinds: [str; 21] = ["fn", "def", "class", "struct", "enum", "trait", "interface", "impl", "func", "function", "type", "module", "mod", "namespace", "protocol", "object", "record", "union", "macro_rules!", "test", "extension"]
+    for i in 0..std.num.min(words.len(), 5) {
+        let w = words[i]
+        if kinds.any(|k| k == w) {
+            if i + 1 >= words.len() { return .None }
+            // Up to what it takes or holds.
+            let rest = std.text.join([words[k].clone() for k in i + 1..words.len()], " ")
+            let stop = std.text.find_byte_from(rest, 0, |b| b == '(' || b == '{' || b == ':' || b == '=' || b == ';' || b == '<') ?? rest.len()
+            let name = rest[0..stop].trim()
+            // A method in Go names its type first.
+            if name.len() == 0 && w == "func" { let close = rest.find(")") ?? return .None; let more = rest[close + 1..rest.len()]; let open = more.find("(") ?? return .None; name = more[0..open].trim() }
+            return if name.len() > 0 { .Some("$w $name") } else { .None }
+        }
+        if !before.any(|b| b == w) && !w.starts_with("pub(") { return .None }
+    }
+    .None
+}

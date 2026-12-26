@@ -147,17 +147,17 @@ pub fn at_home(path: str, own: Vec<(str, str)>) -> str {
 struct Reading { own: Vec<(str, str)>, problems: Vec<str> = Vec.new() }
 
 priv fn scalar(v: toml.Value) -> Option<str> {
-    match v { .Str { v } => .Some(v.clone()), .Int { v } => .Some("$v"), .Bool { v } => .Some("$v"), .Float { v } => .Some("$v"), .DateTime { raw, .. } => .Some(raw.clone()), _ => .None }
+    match v { .Str { v: x } => .Some(x.clone()), .Int { v: x } => .Some("$x"), .Bool { v: x } => .Some("$x"), .Float { v: x } => .Some("$x"), .DateTime { raw, .. } => .Some(raw.clone()), _ => .None }
 }
 
 priv fn Reading.text(mut r: Reading, at: str, v: toml.Value) -> str {
-    if v is .Str { v } { return expanded(v, r.own) }
+    if v is .Str { v: x } { return expanded(x, r.own) }
     r.problems.push("$at must be text")
     ""
 }
 
 priv fn Reading.switch(mut r: Reading, at: str, v: toml.Value) -> bool {
-    if v is .Bool { v } { return v }
+    if v is .Bool { v: x } { return x }
     r.problems.push("$at must be true or false")
     false
 }
@@ -180,8 +180,8 @@ priv fn Reading.pairs(mut r: Reading, at: str, v: toml.Value) -> Vec<(str, str)>
 }
 
 priv fn Reading.command(mut r: Reading, at: str, v: toml.Value) -> Vec<str> {
-    if v is .Str { v } {
-        if shell_words(v) is .Some(w) { return w }
+    if v is .Str { v: x } {
+        if shell_words(x) is .Some(w) { return w }
         r.problems.push("$at has a quote that is not closed")
         return Vec.new()
     }
