@@ -186,14 +186,14 @@ pub fn svg_of(lines: Vec<Line>, th: tui.Theme) -> Vec<u8> {
     for l in lines { cols = std.num.max(cols, l.width()) }
     let w = cols * 8 + 32
     let h = lines.len() * 18 + 32
-    let out = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 $w $h\" width=\"$w\" height=\"$h\" font-family=\"ui-monospace, Menlo, Consolas, monospace\" font-size=\"13\">\n<rect width=\"100%\" height=\"100%\" rx=\"8\" fill=\"${web(th.base, th.base)}\"/>\n"
+    let out = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 $w $h\" width=\"$w\" height=\"$h\" font-family=\"ui-monospace, Menlo, Consolas, monospace\" font-size=\"13\">\n<rect width=\"100%\" height=\"100%\" rx=\"8\" fill=\"${web(ground(th), ground(th))}\"/>\n"
     for i in 0..lines.len() {
         let y = i * 18 + 16
-        if !lines[i].background.is_default() { out.push("<rect x=\"16\" y=\"$y\" width=\"${cols * 8}\" height=\"18\" fill=\"${web(lines[i].background, th.base)}\"/>\n") }
+        if !lines[i].background.is_default() { out.push("<rect x=\"16\" y=\"$y\" width=\"${cols * 8}\" height=\"18\" fill=\"${web(lines[i].background, ground(th))}\"/>\n") }
         let x: u64 = 0
         for b in lines[i].bits {
             let n = wide(b.text)
-            if !b.style.background.is_default() { out.push("<rect x=\"${x * 8 + 16}\" y=\"$y\" width=\"${n * 8}\" height=\"18\" fill=\"${web(b.style.background, th.base)}\"/>\n") }
+            if !b.style.background.is_default() { out.push("<rect x=\"${x * 8 + 16}\" y=\"$y\" width=\"${n * 8}\" height=\"18\" fill=\"${web(b.style.background, ground(th))}\"/>\n") }
             if b.text.trim_view().len() > 0 {
                 let look = b.style.resolved_attributes()
                 let more = "${if look & ui.tokens.ATTR_BOLD != 0 { " font-weight=\"bold\"" } else { "" }}${if look & ui.tokens.ATTR_ITALIC != 0 { " font-style=\"italic\"" } else { "" }}${if look & ui.tokens.ATTR_STRIKE != 0 { " text-decoration=\"line-through\"" } else if look & ui.tokens.ATTR_UNDERLINE != 0 { " text-decoration=\"underline\"" } else { "" }}"

@@ -128,7 +128,7 @@ priv fn run(o: Options) -> u8
     fails { std.sys.IoError, agents.ProfileError }
 {
     if o.shot is .Some(path) { return if picture(o.demo ?? "chat", path, o.w, o.h) { 0 } else { 2 } }
-    let s = if o.demo is .Some(d) { demo(d) } else { State.new(agents.Pool.new(agents.Profiles.load("${agents.config_dir()}/agents.json")?), o.cwd) }
+    let s = if o.demo is .Some(d) { demo(d) } else { State.new(agents.Pool.new(agents.Settings.present()?), o.cwd) }
     s.w = o.w
     s.h = o.h
     if o.agent is .Some(a) { let _ = s.pool.connect(a, o.cwd) }

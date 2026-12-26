@@ -216,5 +216,5 @@ pub fn written_line(d: agents.Draft, width: u64, style: tui.Style, th: tui.Theme
     // All of it is picked when it was there before; the next letter takes its place.
     let (a, b) = d.selection()
     let old = if a < b { tui.Style { background: th.selected, ..style } } else { style }
-    [bit(" ", style), bit(before[from..at].clone(), old), bit(under, tui.Style { foreground: th.base, background: th.accent.foreground }), bit(rest, style)]
+    [bit(" ", style), bit(before[from..at].clone(), old), bit(under, tui.Style { foreground: ground(th), background: th.accent.foreground }), bit(rest, style)]
 }

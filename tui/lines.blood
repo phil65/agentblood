@@ -347,7 +347,7 @@ priv fn beside(path: str, all: Vec<str>, width: u64, wrap: bool, th: tui.Theme) 
         for k in 0..std.num.max(gone.len(), come.len()) {
             let a: Half = if k < gone.len() { Half { number: gone[k].number, lines: gone[k].lines.clone() } } else { Half { number: .None, lines: Vec.new() } }
             let b: Half = if k < come.len() { Half { number: come[k].number, lines: come[k].lines.clone() } } else { Half { number: .None, lines: Vec.new() } }
-            both(mut out, a, b, half, digits, tui.Color.tint(th.base, th.danger.foreground, 36), tui.Color.tint(th.base, th.ok.foreground, 36), th)
+            both(mut out, a, b, half, digits, tui.Color.tint(ground(th), th.danger.foreground, 36), tui.Color.tint(ground(th), th.ok.foreground, 36), th)
         }
         gone.clear()
         come.clear()
@@ -417,8 +417,8 @@ pub fn changes(path: str, patch: str, width: u64, th: tui.Theme, sides: Sides = 
         let rest = if l.len() > 0 && (sign == "+" || sign == "-" || sign == " ") { l[1..l.len()].clone() } else { l.clone() }
         let blank = std.text.repeat(" ", digits)
         let (numbers, ink, back) = match sign {
-            "+" => ("$blank ${padded(new, digits)}", th.ok, tui.Color.tint(th.base, th.ok.foreground, 36))
-            "-" => ("${padded(old, digits)} $blank", th.danger, tui.Color.tint(th.base, th.danger.foreground, 36))
+            "+" => ("$blank ${padded(new, digits)}", th.ok, tui.Color.tint(ground(th), th.ok.foreground, 36))
+            "-" => ("${padded(old, digits)} $blank", th.danger, tui.Color.tint(ground(th), th.danger.foreground, 36))
             _ => ("${padded(old, digits)} ${padded(new, digits)}", th.faint, tui.Color {})
         }
         if sign != "+" { old += 1 }

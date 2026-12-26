@@ -385,6 +385,14 @@ test "a setting is changed, kept and seen" {
     }
 }
 
+test "changes are coloured on a terminal that keeps its own background" {
+    let th = tui.Theme.dark(.Truecolor)
+    th.base = tui.Color {}
+    let patch = "@@ -1,2 +1,2 @@\n a\n-old\n+new\n"
+    assert agentblood.tui.changes("x.txt", patch, 80, th, agentblood.tui.Sides { split: false, wrap: false }).any(|l| !l.background.is_default())
+    assert agentblood.tui.changes("x.txt", patch, 80, th, agentblood.tui.Sides { split: true, wrap: false }).any(|l| l.bits.any(|b| b.text.contains("old") && !b.style.background.is_default()))
+}
+
 test "changes side by side line up" {
     let th = tui.Theme.dark(.Truecolor)
     let patch = "@@ -1,4 +1,5 @@\n a\n-old one\n-old two\n+new one that is so long that it has to be cut somewhere before the end of its half\n c\n+d\n"
