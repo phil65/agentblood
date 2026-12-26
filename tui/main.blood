@@ -98,7 +98,7 @@ priv fn show(o: Options, env: Vec<(str, str)>, private: str) -> u8
         for f in o.setup.folders { s.pool.setup.folders.push(if f.starts_with("/") { f.clone() } else { "${o.cwd}/$f" }) }
         s.settings = settings
         for p in problems { s.complain("${w.config}: $p") }
-        s.album.way = way_of(s.settings.images, best_way(w.caps))
+        s.album.way = way_of(s.settings.images, if is_served(w.env) { .Blocks } else { best_way(w.caps) })
         w.recall(mut s)
         s
     }
@@ -146,6 +146,8 @@ priv fn show(o: Options, env: Vec<(str, str)>, private: str) -> u8
         loop {
             let config = tui.RunConfig { tick_ms: 250 }
             let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, g.w.caps, config)
+            // `auto` is as light or dark as the terminal, and changes with it.
+            rt.set_ground_follow(true)
             status = tui.run(
                 mut rt, mut g, config, wake, news,
                 { mut g, mut v => draw(mut g.s, mut v) },

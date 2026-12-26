@@ -1,0 +1,225 @@
+/// What browsers are given. They only draw rows and pass on what is typed; the terminal itself is in
+/// [[serve]].
+namespace agentblood.tui
+
+const PAGE: str = "<!doctype html>
+<html lang='en'>
+<meta charset='utf-8'>
+<meta name='viewport' content='width=device-width, initial-scale=1, interactive-widget=resizes-content'>
+<title>agentblood</title>
+<link rel='stylesheet' href='style.css'>
+<script src='client.js' defer></script>
+<main id='screen' aria-hidden='true'></main>
+<i id='cursor'></i>
+<textarea id='keys' aria-label='Terminal' autocapitalize='off' autocomplete='off' autocorrect='off' spellcheck='false'></textarea>
+<p id='bar' role='status' hidden></p>
+"
+
+/// Goes on without the token in the address. A redirect would not do: a cookie for this site alone is
+/// not sent along when another site led here.
+const WELCOME: str = "<!doctype html><meta charset='utf-8'><meta http-equiv='refresh' content='0;url=./'><title>agentblood</title>"
+
+const STYLE: str = "html, body { margin: 0; height: 100%; overflow: hidden; background: var(--bg); color: var(--fg) }
+:root { --bg: #0d1117; --fg: #e6edf3; color-scheme: dark }
+@media (prefers-color-scheme: light) { :root { --bg: #ffffff; --fg: #1f2328; color-scheme: light } }
+#screen, #cursor, #keys, #ruler { font: 14px/normal ui-monospace, 'JetBrains Mono', 'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace; font-variant-ligatures: none }
+#screen { position: absolute; inset: 0; cursor: default }
+#screen div { position: absolute; left: 0; right: 0 }
+#screen span, #screen a { position: absolute; top: 0; height: 100%; overflow: hidden; white-space: pre; color: inherit; text-decoration: none }
+#screen a { cursor: pointer }
+#screen .b { font-weight: bold } #screen .i { font-style: italic }
+#screen .u { text-decoration: underline } #screen .s { text-decoration: line-through }
+#cursor { position: absolute; pointer-events: none; background: var(--fg); opacity: .55 }
+#cursor.bar { width: 2px !important; opacity: 1 }
+#keys { position: absolute; width: 1px; height: 1em; padding: 0; border: 0; outline: 0; resize: none; opacity: 0; background: none }
+#ruler { position: absolute; visibility: hidden; white-space: pre }
+#bar { position: absolute; left: 50%; top: 1rem; transform: translateX(-50%); margin: 0; padding: .6rem 1rem; max-width: 80%; overflow-wrap: anywhere; border-radius: .5rem; background: var(--fg); color: var(--bg); font: 14px system-ui, sans-serif }
+#bar a, #bar button { color: inherit; font: inherit; background: none; border: 0; padding: 0; text-decoration: underline; cursor: pointer }
+"
+
+const CLIENT: str = "'use strict'
+const screen_ = document.getElementById('screen'), cursor = document.getElementById('cursor')
+const keys = document.getElementById('keys'), bar = document.getElementById('bar')
+let w = 8, h = 17, cols = 0, lines = 0, rows = [], waiting = null, title = 'agentblood'
+
+function measure() {
+  const r = document.createElement('div')
+  r.id = 'ruler'
+  r.textContent = 'M'.repeat(100)
+  document.body.append(r)
+  const box = r.getBoundingClientRect()
+  r.remove()
+  w = box.width / 100
+  h = Math.max(8, Math.round(box.height))
+}
+measure()
+
+const ws = new WebSocket(new URL('ws', location.href).href.replace(/^http/, 'ws'))
+const say = (kind, x = {}) => { if (ws.readyState === 1) ws.send(JSON.stringify({ kind, ...x })) }
+const light = matchMedia('(prefers-color-scheme: light)')
+
+function size(first) {
+  const c = Math.max(20, Math.min(500, Math.floor(innerWidth / w))), l = Math.max(8, Math.min(300, Math.floor(innerHeight / h)))
+  if (first || c !== cols || l !== lines) { cols = c; lines = l; say('size', { a: c, b: l, on: light.matches }) }
+}
+ws.onopen = () => { size(true); keys.focus() }
+ws.onclose = () => { cursor.hidden = true; tell('The program has ended. ', 'Start it again', () => location.reload()) }
+let later = 0
+addEventListener('resize', () => { clearTimeout(later); later = setTimeout(size, 60) })
+light.addEventListener('change', () => say('light', { on: light.matches }))
+
+function tell(text, action, does) {
+  bar.textContent = text
+  const b = document.createElement(typeof does === 'string' ? 'a' : 'button')
+  b.textContent = action
+  if (typeof does === 'string') { b.href = does; b.target = '_blank'; b.rel = 'noopener noreferrer'; b.onclick = () => { bar.hidden = true; keys.focus() } } else b.onclick = does
+  bar.append(b)
+  bar.hidden = false
+}
+function follow(url) {
+  if (!safe(url)) return
+  const tab = open(url, '_blank')
+  if (tab) tab.opener = null; else tell('Open ', url, url)
+}
+const safe = url => /^(https?:|mailto:)/i.test(url)
+
+// Glyphs that fill their cell are drawn as one, since those of fonts leave gaps.
+const FILLS = { '▀': [0, 50], '▄': [50, 100], '█': [0, 100] }
+
+function draw(y, runs) {
+  let row = rows[y]
+  if (!row) {
+    row = rows[y] = document.createElement('div')
+    row.style.top = y * h + 'px'
+    row.style.height = h + 'px'
+    row.style.lineHeight = h + 'px'
+    screen_.append(row)
+  }
+  let x = 0
+  row.replaceChildren(...runs.map(r => {
+    const link = r.link && safe(r.link), s = document.createElement(link ? 'a' : 'span')
+    if (link) { s.href = r.link; s.target = '_blank'; s.rel = 'noopener noreferrer'; s.tabIndex = -1 }
+    s.style.left = x * w + 'px'
+    s.style.width = r.n * w + 'px'
+    x += r.n
+    const fill = FILLS[r.t[0]]
+    if (fill && r.t === r.t[0].repeat(r.t.length)) {
+      const fg = r.f || 'var(--fg)', bg = r.b || 'transparent'
+      s.style.background = 'linear-gradient(to bottom, ' + bg + ' ' + fill[0] + '%, ' + fg + ' ' + fill[0] + '%, ' + fg + ' ' + fill[1] + '%, ' + bg + ' ' + fill[1] + '%)'
+      return s
+    }
+    if (r.b) s.style.background = r.b
+    if (r.f) s.style.color = r.f
+    if (r.c) s.className = r.c
+    s.textContent = r.t
+    return s
+  }))
+}
+
+function put(m) {
+  for (const y in rows) if (y >= m.lines) { rows[y].remove(); delete rows[y] }
+  for (const r of m.rows) draw(r.y, r.runs)
+  cursor.hidden = m.shape === ''
+  cursor.className = m.shape
+  cursor.style.cssText = 'left:' + m.x * w + 'px;top:' + m.y * h + 'px;width:' + w + 'px;height:' + h + 'px'
+  // Where words are composed, the browser shows them beside this.
+  keys.style.left = m.x * w + 'px'
+  keys.style.top = m.y * h + 'px'
+}
+
+async function copy(text) {
+  try { await navigator.clipboard.writeText(text) } catch {
+    const t = document.createElement('textarea')
+    t.value = text
+    document.body.append(t)
+    t.select()
+    const ok = document.execCommand('copy')
+    t.remove()
+    keys.focus()
+    if (!ok) tell('The browser does not let this be copied. ', 'Copy it', () => { copy(text); bar.hidden = true })
+  }
+}
+
+ws.onmessage = e => {
+  const m = JSON.parse(e.data)
+  if (m.kind === 'rows') put(m)
+  else if (m.kind === 'title') { title = m.text; document.title = title }
+  else if (m.kind === 'copy') copy(m.text)
+  else if (m.kind === 'open') { follow(m.text) }
+  else if (m.kind === 'alert' && !document.hasFocus() && 'Notification' in window) {
+    if (Notification.permission === 'granted') new Notification(m.title || title, { body: m.text }).onclick = () => focus()
+    else if (Notification.permission === 'default') waiting = true
+  } else if (m.kind === 'bell' && !document.hasFocus()) document.title = '● ' + title
+}
+addEventListener('focus', () => { document.title = title; keys.focus(); say('focus', { on: true }) })
+addEventListener('blur', () => say('focus', { on: false }))
+
+const mods = e => (e.shiftKey ? 1 : 0) | (e.altKey ? 2 : 0) | (e.ctrlKey ? 4 : 0)
+keys.addEventListener('keydown', e => {
+  if (waiting) { waiting = null; Notification.requestPermission() }
+  if (e.isComposing || e.keyCode === 229 || e.metaKey) return
+  if ((e.ctrlKey || e.shiftKey) && e.key === 'Insert' || e.ctrlKey && !e.altKey && e.key.toLowerCase() === 'v') return
+  if (e.ctrlKey && e.shiftKey && 'CIJ'.includes(e.key.toUpperCase())) return
+  // On many keyboards characters such as @ are made with AltGr.
+  const letter = [...e.key].length === 1
+  if (letter && (e.getModifierState('AltGraph') || !e.ctrlKey && !e.altKey)) return
+  if (['Shift', 'Control', 'Alt', 'AltGraph', 'Dead', 'Unidentified', 'Process', 'CapsLock', 'F11'].includes(e.key)) return
+  e.preventDefault()
+  // With Alt, some systems turn a letter into another one.
+  const plain = letter && e.altKey && /^Key[A-Z]$$/.test(e.code) && e.key.charCodeAt(0) > 127 ? e.code[3].toLowerCase() : e.key
+  say('key', { text: plain, a: mods(e) })
+})
+keys.addEventListener('input', e => {
+  if (e.isComposing) return
+  if (keys.value) say('text', { text: keys.value })
+  keys.value = ''
+})
+keys.addEventListener('compositionend', () => { if (keys.value) say('text', { text: keys.value }); keys.value = '' })
+keys.addEventListener('paste', e => {
+  e.preventDefault()
+  say('paste', { text: e.clipboardData.getData('text/plain') })
+})
+
+let held = -1, at = '', on = null
+function mouse(what, button, e) {
+  const x = Math.max(0, Math.min(cols - 1, Math.floor(e.clientX / w))), y = Math.max(0, Math.min(lines - 1, Math.floor(e.clientY / h)))
+  const now = x + ',' + y
+  if (what === 'move' && now === at) return
+  at = now
+  say('mouse', { text: what, a: button, b: x, c: y, d: mods(e) })
+}
+// With Shift the browser picks text itself.
+screen_.addEventListener('mousedown', e => {
+  if (e.shiftKey) return
+  e.preventDefault()
+  keys.focus()
+  // What it is on may be drawn anew before the button is let go.
+  const link = e.target.closest('a')
+  if (link && !e.button) { on = { url: link.href, x: e.clientX, y: e.clientY }; return }
+  held = e.button
+  mouse('press', e.button, e)
+})
+screen_.addEventListener('mousemove', e => { if (!e.shiftKey) mouse('move', held, e) })
+screen_.addEventListener('click', e => e.preventDefault())
+addEventListener('mouseup', e => {
+  if (on && Math.abs(e.clientX - on.x) < w && Math.abs(e.clientY - on.y) < h) follow(on.url)
+  on = null
+  if (held >= 0) { mouse('release', held, e); held = -1 }
+})
+screen_.addEventListener('contextmenu', e => { if (!e.shiftKey) e.preventDefault() })
+let rest = 0
+screen_.addEventListener('wheel', e => {
+  e.preventDefault()
+  rest += e.deltaMode ? e.deltaY * h : e.deltaY
+  const n = Math.trunc(rest / h / 2)
+  if (n) rest -= n * h * 2
+  for (let i = 0; i < Math.min(20, Math.abs(n)); i++) mouse(n < 0 ? 'up' : 'down', 0, e)
+}, { passive: false })
+let finger = null
+screen_.addEventListener('touchstart', e => { finger = e.touches[0].clientY }, { passive: true })
+screen_.addEventListener('touchmove', e => {
+  const t = e.touches[0], n = Math.trunc((finger - t.clientY) / h)
+  if (n) finger = t.clientY
+  for (let i = 0; i < Math.abs(n); i++) mouse(n < 0 ? 'up' : 'down', 0, { clientX: t.clientX, clientY: t.clientY })
+}, { passive: true })
+"

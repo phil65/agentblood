@@ -16,6 +16,9 @@ Package {
         Dep { name: "mermaid", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "2e17b5ec415d6d159adc1df85a5cbd34fe018ba2", path: "pkg/mermaid" } }
         Dep { name: "terminal", source: .Path { path: "../pkg/terminal" }, caps: [.Env], allow_ffi: true }
         Dep { name: "tui", source: .Path { path: "../pkg/tui" }, caps: [.Env], allow_ffi: true }
+        // The terminal of those who use a browser.
+        Dep { name: "vt", source: .Path { path: "../pkg/vt" } }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "ui.tokens", source: .Path { path: "../pkg/ui/tokens" } }
     ]
 }
