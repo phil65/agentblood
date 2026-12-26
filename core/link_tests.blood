@@ -29,18 +29,21 @@ fn sent(w: Wire) -> str {
     out
 }
 
+/// Without what is only for the log.
+fn plain(all: Vec<agents.Event>) -> Vec<agents.Event> { [e.clone() for e in all if !(e is .Log(_))] }
+
 /// The agent says `lines`, which use `'` for `"`.
 fn says(mut w: Wire, mut l: agents.Link, lines: str) -> Vec<agents.Event> needs { std.sys.Clock } fails { std.sys.IoError } {
     let _ = w.input.send(std.bytes.of_str(lines.replace("'", "\"")).view_of().to_vec())
     let out: Vec<agents.Event> = Vec.new()
     while w.client.next(1_000_000)? is .Some(e) { l.hear(mut w.client, e, mut out)? }
-    out
+    plain(out)
 }
 
 fn tell(mut w: Wire, mut l: agents.Link, r: agents.Request) -> Vec<agents.Event> fails { std.sys.IoError } {
     let out: Vec<agents.Event> = Vec.new()
     l.tell(mut w.client, r, mut out)?
-    out
+    plain(out)
 }
 
 fn opened(mut w: Wire, answer: str) -> agents.Link needs { std.sys.Clock } fails { std.sys.IoError, acp.CallError } {
@@ -73,10 +76,10 @@ test "a v2 session" {
         assert sent(w).contains("\"cwd\":\"/x\"")
         let e = says(mut w, mut l, "{'jsonrpc':'2.0','id':2,'result':{'sessionId':'s'}}\n")?
         assert e.len() == 1 && e[0] is .Opened { session, cwd, .. } && session == "s" && cwd == "/x"
-        let _ = tell(mut w, mut l, .Prompt { session: "s", text: "hi" })?
+        let _ = tell(mut w, mut l, .Prompt { session: "s", prompt: agents.Prompt.of("hi"), how: .Turn, key: 0 })?
         let answers = says(mut w, mut l, "{'jsonrpc':'2.0','id':3,'result':{'messageId':'u'}}\n${update("s", "{'sessionUpdate':'state_update','state':'running'}")}${update("s", "{'sessionUpdate':'agent_message_chunk','messageId':'m','content':{'type':'text','text':'yo'}}")}${update("s", "{'sessionUpdate':'state_update','state':'idle','stopReason':'end_turn'}")}")?
         assert answers == [
-            .Update { session: "s", update: .Accepted { message: "u" } }
+            .Update { session: "s", update: .Accepted { message: "u", key: .None } }
             .Update { session: "s", update: .State(.Running) }
             .Update { session: "s", update: .Chunk { role: .Agent, message: "m", text: "yo" } }
             .Update { session: "s", update: .State(.Idle { stop: .None }) }
@@ -93,7 +96,7 @@ test "a v1 session has turns, message IDs and modes all the same" {
         let _ = tell(mut w, mut l, .New { cwd: "/x" })?
         let e = says(mut w, mut l, "{'jsonrpc':'2.0','id':2,'result':{'sessionId':'s','modes':{'currentModeId':'ask','availableModes':[{'id':'ask','name':'Ask'},{'id':'code','name':'Code'}]}}}\n")?
         assert e[0] is .Opened { options, .. } && options.len() == 1 && options[0].id == agents.v1.MODE && options[0].shown() == "Ask"
-        assert tell(mut w, mut l, .Prompt { session: "s", text: "hi" })? == [.Update { session: "s", update: .State(.Running) }]
+        assert tell(mut w, mut l, .Prompt { session: "s", prompt: agents.Prompt.of("hi"), how: .Turn, key: 0 })? == [.Update { session: "s", update: .State(.Running) }]
         let a = says(mut w, mut l, "${update("s", "{'sessionUpdate':'user_message_chunk','content':{'type':'text','text':'hi'}}")}${old_text("a")}${old_text("b")}${update("s", "{'sessionUpdate':'tool_call','toolCallId':'c','title':'T','kind':'edit','content':[{'type':'diff','path':'p','oldText':'x','newText':'y'}]}")}${old_text("c")}{'jsonrpc':'2.0','id':3,'result':{'stopReason':'cancelled'}}\n")?
         assert a.len() == 5
         assert a[0] is .Update { update: .Chunk { message: first, .. }, .. } && a[1] is .Update { update: .Chunk { message: same, .. }, .. } && first == same
@@ -139,7 +142,7 @@ test "refusals and answers that make no sense are failures" {
         let _ = tell(mut w, mut l, .New { cwd: "/x" })?
         let e = says(mut w, mut l, "{'jsonrpc':'2.0','id':2,'error':{'code':-32000,'message':'sign in first'}}\n")?
         assert e.len() == 1 && e[0] is .Failed { doing, sign_in, error, .. } && doing is .Start && sign_in && error == "sign in first"
-        let _ = tell(mut w, mut l, .List { more: .None })?
+        let _ = tell(mut w, mut l, .List { more: .None, archived: false })?
         let f = says(mut w, mut l, "{'jsonrpc':'2.0','id':3,'result':7}\n")?
         assert f.len() == 1 && f[0] is .Failed { doing, .. } && doing is .List
         // Something it was not offered.

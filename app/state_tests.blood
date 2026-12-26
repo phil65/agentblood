@@ -94,7 +94,7 @@ test "the composer writes, sends and queues" {
     s.on(.Submit)
     let sent = s.pool.take_orders()
     assert s.draft.text == "" && s.pool.open[0].thread.is_running()
-    assert sent[sent.len() - 1] == .Tell { agent: 1, request: .Prompt { session: "demo", text: "Thanks" } }
+    assert sent[sent.len() - 1] == .Tell { agent: 1, request: .Prompt { session: "demo", prompt: agents.Prompt.of("Thanks"), how: .Turn, key: 0 } }
     s.on(.Write { text: "And then" })
     s.on(.Submit)
     assert s.pool.open[0].queue.waiting.len() == 1

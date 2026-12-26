@@ -40,7 +40,8 @@ fn show(p: agents.Pool) -> str {
         let e = t.entries[r.first]
         match e.kind {
             .User => out.push("> ${e.text}\n")
-            .Agent => out.push("${e.text}\n")
+            .Agent | .Letter => out.push("${e.words()}\n")
+            .Child => out.push("* subagent: ${t.children[e.tool].title}\n")
             .Thought => out.push("~ ${agents.first_line(e.text, 100)}\n")
             .Tool => out.push("* ${t.tools[e.tool].title} (${t.tools[e.tool].status})\n")
             .Compaction => out.push("* compaction: ${e.status}\n")

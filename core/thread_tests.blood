@@ -21,14 +21,14 @@ test "chunks of a message grow one entry, thoughts and answers stay apart" {
 
 test "the agent's copy of a prompt is the prompt" {
     let t = thread()
-    t.prompt("hello")
+    t.prompt(agents.Prompt.of("hello"))
     let _ = t.apply(chunk(.User, "u1", "hel"))
     let _ = t.apply(chunk(.User, "u1", "lo"))
-    let _ = t.apply(.Accepted { message: "u1" })
+    let _ = t.apply(.Accepted { message: "u1", key: .None })
     assert t.entries.len() == 1 && t.entries[0].text == "hello" && t.entries[0].id == "u1"
     // And with the answer first.
-    t.prompt("again")
-    let _ = t.apply(.Accepted { message: "u2" })
+    t.prompt(agents.Prompt.of("again"))
+    let _ = t.apply(.Accepted { message: "u2", key: .None })
     let _ = t.apply(chunk(.User, "u2", "again"))
     assert t.entries.len() == 2 && t.entries[1].text == "again"
 }
@@ -41,9 +41,9 @@ test "a prompt of somebody else is an entry" {
 
 test "being idle counts only once the agent has the prompt" {
     let t = thread()
-    t.prompt("go")
+    t.prompt(agents.Prompt.of("go"))
     assert !t.apply(.State(.Idle { stop: .None })) && t.is_running()
-    let _ = t.apply(.Accepted { message: "u" })
+    let _ = t.apply(.Accepted { message: "u", key: .None })
     let _ = t.apply(.State(.Running))
     assert t.apply(.State(.Idle { stop: .None })) && !t.is_running()
     assert !t.apply(.State(.Idle { stop: .None }))
@@ -109,7 +109,7 @@ fn keys(r: agents.Rows) -> str { std.text.join([x.key.clone() for x in r.rows], 
 test "tool calls that follow each other are one row" {
     let t = thread()
     let r = agents.Rows.new()
-    t.prompt("go")
+    t.prompt(agents.Prompt.of("go"))
     r.update(t)
     let shape = r.shape
     let _ = t.apply(call("a", "Read x", .Read, .Done))
@@ -142,7 +142,7 @@ test "rows do not depend on when they are updated" (seed: u64) {
         match x % 5 {
             0 => { let _ = t.apply(chunk(.Agent, "m${x % 7}", "x")) }
             1 => { let _ = t.apply(.ToolBlock { id, block: if x % 3 == 0 { .Session { id: "k" } } else { .Text("t") } }) }
-            2 => { let _ = t.apply(.Notice { text: "n" }) }
+            2 => { let _ = t.apply(.Notice { text: "n", level: .Fine }) }
             _ => { let _ = t.apply(call(id, "T", .Read, .Running)) }
         }
         if x % 3 == 0 || n == 59 { r.update(t) }
@@ -175,27 +175,27 @@ test "a diff of two texts" {
 }
 
 test "a patch loses the lines that name its files" {
-    let b = agents.patch_block("a", "--- a/a\n+++ b/a\n@@ -1 +1 @@\n-x\n+y\n")
+    let b = agents.patch_block("a", "Modified", "--- a/a\n+++ b/a\n@@ -1 +1 @@\n-x\n+y\n")
     assert b is .Diff { patch, added, removed, .. } && patch == "@@ -1 +1 @@\n-x\n+y\n" && added == 1 && removed == 1
 }
 
 test "the queue sends one prompt per turn, the urgent one first" {
     let q = agents.Queue.new()
-    let _ = q.add("a")
-    let b = q.add("b")
-    let _ = q.add("c")
-    assert q.idle() is .Some(x) && x.text == "a"
+    let _ = q.add(agents.Prompt.of("a"))
+    let b = q.add(agents.Prompt.of("b"))
+    let _ = q.add(agents.Prompt.of("c"))
+    assert q.idle() is .Some(x) && x.prompt.text == "a"
     assert q.now(b, true).is_none() && q.urgent is .Some(u) && u.id == b
     q.pause()
-    assert q.idle().is_none() && q.waiting[0].text == "b"
+    assert q.idle().is_none() && q.waiting[0].prompt.text == "b"
     let c = q.waiting[1].id
     assert q.now(c, true).is_none() && q.now(b, true).is_none()
     assert q.urgent is .Some(u) && u.id == b && q.waiting[0].id == c
     // Urgent ones go even when the rest is paused.
-    assert q.idle() is .Some(x) && x.text == "b"
+    assert q.idle() is .Some(x) && x.prompt.text == "b"
     assert q.idle().is_none()
     q.resume()
-    assert q.idle() is .Some(x) && x.text == "c"
+    assert q.idle() is .Some(x) && x.prompt.text == "c"
     assert q.idle().is_none() && q.now(b, false).is_none()
 }
 
@@ -223,11 +223,11 @@ test "a program gets only the basic variables if its profile says so" {
 
 test "a prompt that failed does not take the next one's ID" {
     let t = thread()
-    t.prompt("first")
+    t.prompt(agents.Prompt.of("first"))
     t.fail("no", true)
-    t.prompt("second")
-    let _ = t.apply(.Accepted { message: "u2" })
-    let _ = t.apply(.Text { role: .User, message: "u2", text: .Set("second") })
+    t.prompt(agents.Prompt.of("second"))
+    let _ = t.apply(.Accepted { message: "u2", key: .None })
+    let _ = t.apply(.Text { role: .User, message: "u2", text: .Set("second"), parts: Vec.new() })
     assert t.entries[0].text == "first" && t.entries[0].id == "" && t.entries[2].id == "u2"
 }
 
@@ -245,4 +245,70 @@ test "a command's output arrives in pieces, and changes the tool call that shows
     let .Some(s) = t.shell("x") else { assert false; return }
     assert s.text() == "é\n99%" && s.command == "make" && s.ended == .Some("exit 2")
     assert t.entries[0].rev > before && t.settled == t.entries[0].rev
+}
+
+fn point(id: str, kind: agents.AnchorKind, at: str) -> agents.Update {
+    .Cursor(agents.CursorPatch { id: id.clone(), fork: .Set(true), rewind: .Set(true), anchor: .Some(agents.Anchor { kind, id: at.clone(), before: true }) })
+}
+
+fn told() -> agents.Thread {
+    let t = thread()
+    for n in ["1", "2"] {
+        t.prompt(agents.Prompt.of("ask $n"))
+        let _ = t.apply(.Accepted { message: "u$n", key: .None })
+        let _ = t.apply(point("c$n", .User, "u$n"))
+        let _ = t.apply(call("t$n", "Run $n", .Execute, .Done))
+        let _ = t.apply(chunk(.Agent, "a$n", "said $n"))
+        let _ = t.apply(.State(.Idle { stop: .None }))
+    }
+    t
+}
+
+test "a rewind takes away what comes after its point, and gives the prompt back" {
+    let t = told()
+    assert t.entries.len() == 6 && t.cursors.len() == 2
+    let _ = t.apply(.Rewound { cursor: "c2" })
+    assert t.entries.len() == 3 && t.returned == .Some("ask 2")
+    assert t.cursors.len() == 1 && t.cursors[0].id == "c1"
+    // What is new does not mix with what is gone.
+    let _ = t.apply(call("t2", "Again", .Execute, .Running))
+    assert t.entries.len() == 4
+    let _ = t.apply(.Rewound { cursor: "nowhere" })
+    assert t.entries[t.entries.len() - 1].kind is .Notice && t.entries.len() == 5
+}
+
+test "a fork starts with what comes before its point" {
+    let t = told()
+    assert t.forked("f", .None).entries.len() == 6
+    let f = t.forked("f", .Some("c2"))
+    assert f.entries.len() == 3 && f.session == "f" && t.entries.len() == 6
+}
+
+test "a prompt sent into a turn joins it when the agent takes it" {
+    let t = thread()
+    t.prompt(agents.Prompt.of("go"))
+    let _ = t.apply(.Accepted { message: "u1", key: .None })
+    let _ = t.apply(.State(.Running))
+    t.pending.push(agents.Pending { key: 5, prompt: agents.Prompt.of("more"), how: .Steer })
+    t.pending.push(agents.Pending { key: 6, prompt: agents.Prompt.of("later"), how: .Queue })
+    let _ = t.apply(.Accepted { message: "u2", key: .Some(5) })
+    assert t.entries.len() == 2 && t.entries[1].text == "more" && t.pending.len() == 1
+    // One that is queued waits for its turn, even when the agent has it.
+    let _ = t.apply(.Accepted { message: "u3", key: .Some(6) })
+    assert t.entries.len() == 2 && t.pending.len() == 1
+    let _ = t.apply(.State(.Idle { stop: .None }))
+    let _ = t.apply(.State(.Running))
+    assert t.entries.len() == 3 && t.entries[2].text == "later" && t.pending.len() == 0
+    let _ = t.apply(chunk(.User, "u3", "later"))
+    assert t.entries.len() == 3
+}
+
+test "tokens add up over a turn" {
+    let t = thread()
+    let _ = t.apply(.Tokens(agents.Tokens { total: 5 }))
+    assert t.turn_tokens.is_none()
+    t.prompt(agents.Prompt.of("go"))
+    let _ = t.apply(.Tokens(agents.Tokens { total: 5, input: 4 }))
+    let _ = t.apply(.Tokens(agents.Tokens { total: 7, input: 1 }))
+    assert t.turn_tokens is .Some(x) && x.total == 12 && x.input == 5
 }

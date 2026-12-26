@@ -110,7 +110,7 @@ pub fn State.on(mut s: State, move m: Msg) {
         .Unqueue { id } => if s.pool.current is .Some(i) {
             // Its text comes back unless something else is being written.
             let gone = s.pool.open[i].queue.remove(id)
-            if gone is .Some(q) && s.draft.text.len() == 0 { s.draft.insert(q.text) }
+            if gone is .Some(q) && s.draft.text.len() == 0 { s.draft.insert(q.prompt.text) }
         }
         .Menu { id } => s.menu = if s.menu == .Some(id.clone()) { .None } else { .Some(id) }
         .Choose { id, value } => {

@@ -1,0 +1,73 @@
+/// What messages and prompts are made of besides text.
+namespace agents
+
+@derive(std.Eq)
+pub enum Part {
+    /// `uri` says where it is from; it is never fetched.
+    Image { mime: str, data: Vec<u8>, uri: Option<str> }
+    Audio { mime: str, data: Vec<u8> }
+    Link { name: str, uri: str, about: Option<str>, mime: Option<str>, size: Option<u64> }
+    /// A file with what is in it.
+    File { uri: str, mime: Option<str>, text: str }
+    /// A file whose content is no text.
+    Blob { uri: str, mime: Option<str>, size: u64 }
+    Skill { name: str }
+    Other { kind: str }
+}
+
+/// A part, and how much of the message's text comes before it, in bytes.
+@derive(std.Eq)
+pub struct Placed { pub at: u64, pub part: Part }
+
+/// In a word or two.
+pub fn Part.label(p: Part) -> str {
+    match p {
+        .Image { mime, data, .. } => "$mime, ${bytes(data.len())}"
+        .Audio { mime, data } => "$mime, ${bytes(data.len())}"
+        .Link { name, .. } => name.clone()
+        .File { uri, .. } | .Blob { uri, .. } => uri.clone()
+        .Skill { name } => "/$name"
+        .Other { kind } => kind.clone()
+    }
+}
+
+/// The text of a message with its parts named in it, for where they cannot be shown.
+pub fn Entry.words(e: Entry) -> str {
+    if e.parts.len() == 0 { return e.text.clone() }
+    let out = ""
+    let from: u64 = 0
+    for p in e.parts {
+        out.push(e.text[from..p.at])
+        from = p.at
+        match p.part {
+            .Link { name, uri, .. } => out.push("[$name]($uri)")
+            x => out.push("[${x.label()}]")
+        }
+    }
+    out.push(e.text[from..e.text.len()])
+    out
+}
+
+/// `n` bytes as a person says it.
+pub fn bytes(n: u64) -> str {
+    if n < 1024 { return "$n B" }
+    if n < 1024 * 1024 { return "${n / 1024} KiB" }
+    "${n / (1024 * 1024)}.${n % (1024 * 1024) * 10 / (1024 * 1024)} MiB"
+}
+
+/// What a person sends.
+@derive(std.Eq)
+pub struct Prompt { pub text: str, pub parts: Vec<Part> = Vec.new() }
+
+pub fn Prompt.of(text: str) -> Prompt { Prompt { text: text.clone() } }
+
+/// When an agent that is at work takes a prompt in.
+@derive(std.Copy, std.Eq, std.Show)
+pub enum Delivery {
+    /// It starts a turn.
+    Turn
+    /// In the running turn, at the next moment that suits the agent.
+    Steer
+    /// After the running turn.
+    Queue
+}

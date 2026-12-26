@@ -14,7 +14,7 @@ const BATCH: u64 = 256
 @derive(std.Eq)
 pub enum Order {
     /// Starts or reaches an agent, from then on known as `agent`.
-    Start { agent: u64, profile: Profile, cwd: str }
+    Start { agent: u64, profile: Profile, cwd: str, setup: Setup }
     Tell { agent: u64, request: Request }
 }
 
@@ -29,7 +29,7 @@ priv linear struct Line {
 }
 
 /// What a new task takes over.
-priv linear struct Job { agent: u64, profile: Profile, cwd: str, inbox: std.sync.Channel<Request> }
+priv linear struct Job { agent: u64, profile: Profile, cwd: str, setup: Setup, inbox: std.sync.Channel<Request> }
 
 priv fn drop_job(move j: Job) {
     let Job { inbox, .. } = move j
@@ -51,10 +51,10 @@ pub fn hub(orders: std.sync.Channel<Order>, out: std.sync.Sink<Heard>, env: Vec<
         let lines: Vec<Line> = Vec.new_linear()
         while (try orders.recv()) is .Ok(o) {
             match o {
-                .Start { agent, profile, cwd } => {
+                .Start { agent, profile, cwd, setup } => {
                     let inbox: std.sync.Channel<Request> = std.sync.Channel.unbounded()
                     let sink = inbox.sink()
-                    match move jobs.send(Job { agent, profile: profile.clone(), cwd: cwd.clone(), inbox: move inbox }) {
+                    match move jobs.send(Job { agent, profile: profile.clone(), cwd: cwd.clone(), setup: setup.clone(), inbox: move inbox }) {
                         .Ok(_) => {}
                         .Err(.Full { item }) | .Err(.Closed { item }) => drop_job(move item)
                     }
@@ -81,12 +81,12 @@ priv fn work(move j: Job, out: std.sync.Sink<Heard>, env: Vec<(str, str)>)
         http.HostLookup
     }
 {
-    let Job { agent, profile: p, cwd, inbox } = move j
+    let Job { agent, profile: p, cwd, setup, inbox } = move j
     defer std.sync.Channel.release(move inbox)
     let end: Option<str> = try {
         if p.url.len() > 0 {
             let options = acp.remote.Options { headers: p.headers.entries() }
-            acp.remote.connect(p.url, options) { mut c => talk(mut c, agent, inbox, out) }?
+            acp.remote.connect(p.url, options) { mut c => talk(mut c, agent, setup, inbox, out) }?
         } else {
             let cmd = std.sys.command(p.command)
             cmd.args = p.args.clone()
@@ -94,7 +94,7 @@ priv fn work(move j: Job, out: std.sync.Sink<Heard>, env: Vec<(str, str)>)
             cmd.env = .Some(p.environment(env))
             let c = acp.Client.open(cmd)?
             defer acp.Client.close(move c)
-            talk(mut c, agent, inbox, out)
+            talk(mut c, agent, setup, inbox, out)
         }
     } catch { std.sys.IoError { path, kind } => .Some(if path.len() > 0 { "$path: $kind" } else { "$kind" }) }
     let _ = out.send(Heard { agent, events: [.Disconnected { reason: end }] })
@@ -106,7 +106,7 @@ pub fn environment() -> Vec<(str, str)> needs { std.sys.Env } {
 }
 
 /// Until one side ends it. Gives the reason unless that was this side.
-priv fn talk(mut c: acp.Client, agent: u64, inbox: std.sync.Channel<Request>, out: std.sync.Sink<Heard>) -> Option<str>
+priv fn talk(mut c: acp.Client, agent: u64, setup: Setup, inbox: std.sync.Channel<Request>, out: std.sync.Sink<Heard>) -> Option<str>
     needs { std.sys.Clock }
 {
     try {
@@ -123,6 +123,7 @@ priv fn talk(mut c: acp.Client, agent: u64, inbox: std.sync.Channel<Request>, ou
         }
         let .Some(first) = answer else { return .None }
         let l = Link.open(c, first)?
+        l.setup = setup.clone()
         let _ = out.send(Heard { agent, events: [.Connected(l.info.clone())] })
         loop {
             let events: Vec<Event> = Vec.new()

@@ -72,11 +72,11 @@ priv fn sidebar(mut v: ui.View<Msg>, s: State, k: Ink) {
                 }
                 title(mut v, "name", "${g.profile.name}$state", k)
                 if g.sign_in && g.state is .Ready(info) {
-                    for w in info.sign_in { v.button_styled("in${w.0}", "Sign in: ${w.1}", quiet(mut v, k), .SignIn { agent: g.key, method: w.0.clone() }) }
+                    for w in info.sign_in { if w.terminal.is_none() { v.button_styled("in${w.id}", "Sign in: ${w.name}", quiet(mut v, k), .SignIn { agent: g.key, method: w.id.clone() }) } }
                 }
                 for i in 0..s.pool.open.len() {
                     let c = s.pool.open[i]
-                    if c.agent != g.key { continue }
+                    if c.agent != g.key || c.parent.is_some() { continue }
                     let mark: Option<ui.Color> = if c.thread.questions.len() > 0 { .Some(k.warn) } else if c.thread.is_running() { .Some(k.accent) } else if c.unread { .Some(k.good) } else { .None }
                     item(mut v, i, c.thread.shown(), s.pool.current == .Some(i), mark, k, .Look { at: i })
                 }

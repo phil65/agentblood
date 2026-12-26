@@ -1,0 +1,139 @@
+/// What only v2 agents can do.
+namespace agents.link_tests
+
+const FULL: str = "{'jsonrpc':'2.0','id':1,'result':{'protocolVersion':2,'info':{'name':'n','version':'3'},'capabilities':{'auth':{'status':{}},'quota':{},'providers':{},'session':{'fork':{},'archive':{},'title':{},'status':{},'options':{},'additionalDirectories':{},'systemPrompt':{'mode':{'override':{}}},'mcp':{'stdio':{}},'prompt':{'image':{},'embeddedContext':{},'skill':{},'delivery':{'steer':{}}}}},'authMethods':[{'type':'terminal','methodId':'t','name':'Log in','args':['login'],'env':[{'name':'A','value':'b'}]}]}}\n"
+
+test "what an agent can do is taken from its answer" {
+    provide { std.sys.Host } {
+        let w = wire()
+        defer end(move w)
+        let l = opened(mut w, FULL)?
+        let c = l.info.can
+        assert c.fork && c.archive && c.rename && c.status && c.offers && c.folders && c.system && c.override && c.account && c.quota && c.providers
+        assert c.images && c.files && c.skills && !c.audio && c.steer && !c.queue && c.mcp_stdio && !c.mcp_http && !c.delete
+        assert l.info.sign_in[0].terminal is .Some(t) && t.0 == ["login"] && t.1 == [("A", "b")]
+    }
+}
+
+test "a session starts with what is set up, as far as the agent takes it" {
+    provide { std.sys.Host } {
+        let w = wire()
+        defer end(move w)
+        let l = opened(mut w, FULL)?
+        l.setup = agents.Setup {
+            folders: ["/more"], system: "Be brief.", override: true, options: [("model", "m"), ("fast", "true")]
+            servers: [agents.McpServer { name: "d", command: "/bin/d", args: ["-x"] }, agents.McpServer { name: "h", url: "http://h" }]
+        }
+        let _ = tell(mut w, mut l, .New { cwd: "/x" })?
+        let s = sent(w)
+        assert s.contains("\"additionalDirectories\":[\"/more\"]") && s.contains("\"mode\":\"override\"") && s.contains("Be brief.")
+        assert s.contains("\"/bin/d\"") && !s.contains("http://h")
+        assert s.contains("\"configId\":\"model\"") && s.contains("true")
+    }
+}
+
+test "attachments, and prompts into a running turn" {
+    provide { std.sys.Host } {
+        let w = wire()
+        defer end(move w)
+        let l = opened(mut w, FULL)?
+        let p = agents.Prompt { text: "see", parts: [.File { uri: "file:///a", mime: .None, text: "A" }, .Image { mime: "image/png", data: std.bytes.of_str("hi"), uri: .None }, .Skill { name: "k" }] }
+        let _ = tell(mut w, mut l, .Prompt { session: "s", prompt: p, how: .Steer, key: 9 })?
+        // The way out is written with the next thing that is said.
+        let _ = says(mut w, mut l, "")?
+        let s = sent(w)
+        assert s.contains("\"delivery\":\"steer\"") && s.contains("\"data\":\"aGk=\"") && s.contains("file:///a") && s.contains("\"skill\"")
+        let _ = tell(mut w, mut l, .Withdraw { session: "s", key: 9 })?
+        assert sent(w).contains("$$/cancel_request")
+        let e = says(mut w, mut l, "{'jsonrpc':'2.0','id':2,'error':{'code':-32800,'message':'cancelled'}}\n")?
+        assert e == [.Update { session: "s", update: .Withdrawn { key: 9 } }]
+    }
+}
+
+const FORM: str = "{'jsonrpc':'2.0','id':50,'method':'elicitation/create','params':{'mode':'form','sessionId':'s','message':'Who?','requestedSchema':{'type':'object','properties':{'name':{'type':'string','minLength':2},'n':{'type':'integer','default':3,'maximum':5},'on':{'type':'boolean'},'c':{'type':'string','oneOf':[{'const':'a','title':'Aa'}]},'m':{'type':'array','items':{'type':'string','enum':['x','y']},'maxItems':1}},'required':['name']}}}\n"
+
+fn at(fields: Vec<agents.Field>, key: str) -> u64 { fields.find_index(|x| x.key == key) ?? 99 }
+
+test "a form is asked, checked and answered" {
+    provide { std.sys.Host } {
+        let w = wire()
+        defer end(move w)
+        let l = opened(mut w, FULL)?
+        let e = says(mut w, mut l, FORM)?
+        let .Update { update: .Form(f), .. } = e[0] else { assert false; return }
+        let .Fields { fields, .. } = f.kind else { assert false; return }
+        assert fields.len() == 5
+        let s = agents.Sheet.new(fields, f.start)
+        assert s.first_problem() == .Some(at(fields, "name")) && s.text[at(fields, "n")] == "3"
+        s.text[at(fields, "name")] = "Jo"
+        s.text[at(fields, "n")] = "9"
+        assert s.problem(at(fields, "n")) == .Some("At most 5")
+        s.text[at(fields, "n")] = "4"
+        s.toggle(at(fields, "on"), "")
+        s.toggle(at(fields, "c"), "a")
+        s.toggle(at(fields, "m"), "x")
+        s.toggle(at(fields, "m"), "y")
+        assert s.problem(at(fields, "m")).is_some()
+        s.toggle(at(fields, "m"), "x")
+        assert s.first_problem().is_none()
+        let gone = tell(mut w, mut l, .Fill { request: f.request, answer: s.answer() })?
+        assert gone == [.Update { session: "s", update: .PermissionGone { request: f.request } }]
+        let out = sent(w)
+        assert out.contains("\"action\":\"accept\"") && out.contains("\"name\":\"Jo\"") && out.contains("\"n\":4") && out.contains("\"on\":true") && out.contains("\"m\":[\"y\"]")
+    }
+}
+
+test "a question that the agent takes back is gone" {
+    provide { std.sys.Host } {
+        let w = wire()
+        defer end(move w)
+        let l = opened(mut w, FULL)?
+        let _ = says(mut w, mut l, ASK)?
+        let e = says(mut w, mut l, "{'jsonrpc':'2.0','method':'$$/cancel_request','params':{'requestId':77}}\n")?
+        assert e == [.Update { session: "s", update: .PermissionGone { request: 1 } }] && sent(w).contains("-32800")
+    }
+}
+
+fn f(format: str, text: str) -> bool {
+    let s = agents.Sheet.new([agents.Field { key: "k", title: "K", kind: .Text { least: .None, most: .None, format: .Some(format.clone()) } }], Vec.new())
+    s.text[0] = text.clone()
+    s.problem(0).is_none()
+}
+
+test "what formats a text field takes" {
+    assert f("email", "a@b.c") && !f("email", "a@") && !f("email", "a b@c")
+    assert f("uri", "https://x") && !f("uri", "x")
+    assert f("date", "2026-12-26") && !f("date", "2026-13-01") && !f("date", "tomorrow")
+    assert f("date-time", "2026-12-26T10:00:00Z") && !f("date-time", "2026-12-26")
+}
+
+test "accounts, quota and providers" {
+    provide { std.sys.Host } {
+        let w = wire()
+        defer end(move w)
+        let l = opened(mut w, FULL)?
+        let e = says(mut w, mut l, "{'jsonrpc':'2.0','method':'quota/status_update','params':{'pools':[{'poolId':'p','label':'Plan','url':'javascript:x','meters':[{'meterId':'a','usedPercent':12},{'meterId':'b','used':9,'limit':10,'unit':'requests','window':'PT5H'}]}]}}\n{'jsonrpc':'2.0','method':'auth/status_update','params':{'state':'authenticated','accounts':[{'label':'old'},{'label':'me','active':true}]}}\n")?
+        let .Quota(q) = e[0] else { assert false; return }
+        assert q[0].url.is_none() && q[0].meters[1].amount == .Some("9 of 10 requests")
+        assert agents.quota_line(q) == .Some(("quota 5h 90%", .Warning))
+        assert e[1] is .Account(a) && a.signed_in == .Some(true) && a.names[0] == "me"
+        let _ = tell(mut w, mut l, .Providers)?
+        let p = says(mut w, mut l, "{'jsonrpc':'2.0','id':2,'result':{'providers':[{'providerId':'main','supported':['anthropic','openai'],'required':true,'current':{'apiType':'openai','baseUrl':'http://l'}}]}}\n")?
+        assert p[0] is .Providers(x) && x[0].current == .Some(("openai", "http://l")) && x[0].kinds.len() == 2
+        // Keys do not get into the log.
+        let log: Vec<agents.Event> = Vec.new()
+        l.tell(mut w.client, .SetProvider { id: "main", kind: "openai", address: "http://m", headers: [("Authorization", "secret")] }, mut log)?
+        assert log.len() > 0
+        assert sent(w).contains("secret") && !log.any(|x| x is .Log(y) && y.text.contains("secret"))
+    }
+}
+
+test "what is only for the model is not shown" {
+    provide { std.sys.Host } {
+        let w = wire()
+        defer end(move w)
+        let l = opened(mut w, FULL)?
+        let e = says(mut w, mut l, update("s", "{'sessionUpdate':'agent_message','messageId':'m','content':[{'type':'text','text':'a'},{'type':'image','data':'aGk=','mimeType':'image/png'},{'type':'text','text':'hidden','annotations':{'audience':['assistant']}},{'type':'text','text':'b'}]}"))?
+        assert e[0] is .Update { update: .Text { text, parts, .. }, .. } && text == .Set("ab") && parts.len() == 1 && parts[0].at == 1 && parts[0].part is .Image { .. }
+    }
+}

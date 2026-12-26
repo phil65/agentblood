@@ -177,7 +177,7 @@ pub fn State.on(mut s: State, move m: Msg) -> bool {
                 let last = s.pool.open[i].queue.waiting.len() - 1
                 let id = s.pool.open[i].queue.waiting[last].id
                 let gone = s.pool.open[i].queue.remove(id)
-                if gone is .Some(q) { s.draft.insert(q.text) }
+                if gone is .Some(q) { s.draft.insert(q.prompt.text) }
             }
         }
         .Sidebar => {
@@ -239,7 +239,7 @@ priv fn State.all_items(s: State, m: Menu) -> Vec<Item> {
             out.push(Item { label: "Open an earlier session", note: "Ctrl+R", msg: .Open { menu: .Sessions } })
             out.push(Item { label: "Start an agent", note: "Ctrl+T", msg: .Open { menu: .Agents } })
             for a in s.pool.agents {
-                if a.sign_in && a.state is .Ready(info) { for w in info.sign_in { out.push(Item { label: "Sign in to ${a.profile.name}: ${w.1}", msg: .SignIn { agent: a.key, method: w.0.clone() } }) } }
+                if a.sign_in && a.state is .Ready(info) { for w in info.sign_in { out.push(Item { label: "Sign in to ${a.profile.name}: ${w.name}", msg: .SignIn { agent: a.key, method: w.id.clone() } }) } }
             }
             let .Some(i) = s.pool.current else {
                 out.push(Item { label: "Quit", note: "Ctrl+Q", msg: .Quit })

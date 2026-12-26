@@ -1,0 +1,166 @@
+/// Questions an agent asks with a form or a web page, and the checks of what is filled in.
+namespace agents
+
+@derive(std.Eq)
+pub struct Form {
+    /// Names it in [[Request.Fill]].
+    pub request: u64
+    pub message: str
+    pub kind: FormKind
+    /// What the fields hold at first, by key.
+    pub start: Vec<(str, Filled)> = Vec.new()
+}
+
+@derive(std.Eq)
+pub enum FormKind {
+    Fields { title: Option<str>, about: Option<str>, fields: Vec<Field> }
+    /// Something is to be done at `url`; `id` tells when it is.
+    Page { url: str, id: str }
+}
+
+@derive(std.Eq)
+pub struct Field {
+    pub key: str
+    pub title: str
+    pub about: Option<str> = .None
+    pub required: bool = false
+    pub kind: FieldKind
+}
+
+@derive(std.Eq)
+pub enum FieldKind {
+    /// `format` is such as `email`, `uri`, `date` or `date-time`.
+    Text { least: Option<u64>, most: Option<u64>, format: Option<str> }
+    Number { whole: bool, least: Option<f64>, most: Option<f64> }
+    Switch
+    One { choices: Vec<Choice> }
+    Many { choices: Vec<Choice>, least: Option<u64>, most: Option<u64> }
+}
+
+/// What a field is filled with.
+@derive(std.Eq)
+pub enum Filled { Text(str), Number(f64), Whole(i64), Switch(bool), Many(Vec<str>) }
+
+@derive(std.Eq)
+pub enum FormAnswer { Accept(Vec<(str, Filled)>), Decline, Cancel }
+
+/// A form while it is filled in: what each field holds as it was typed.
+@derive(std.Eq)
+pub struct Sheet { pub fields: Vec<Field>, pub text: Vec<str>, pub on: Vec<Vec<str>> }
+
+pub fn Sheet.new(fields: Vec<Field>, start: Vec<(str, Filled)>) -> Sheet {
+    let s = Sheet { fields: fields.clone(), text: Vec.new(), on: Vec.new() }
+    for f in fields {
+        let text = ""
+        let on: Vec<str> = Vec.new()
+        if start.find(|x| x.0 == f.key) is .Some(x) {
+            match x.1 {
+                .Text(t) => { text = t.clone(); if f.kind is .One { .. } { on.push(t.clone()) } }
+                .Number(n) => text = number(n)
+                .Whole(n) => text = "$n"
+                .Switch(b) => text = "$b"
+                .Many(m) => on = m.clone()
+            }
+        } else if f.kind is .Switch { text = "false" }
+        s.text.push(move text)
+        s.on.push(move on)
+    }
+    s
+}
+
+/// Chooses or leaves out `id` in field `i`; of a field with one choice, the other goes.
+pub fn Sheet.toggle(mut s: Sheet, i: u64, id: str) {
+    match s.fields[i].kind {
+        .Switch => s.text[i] = if s.text[i] == "true" { "false" } else { "true" }
+        .One { .. } => s.on[i] = if s.on[i].contains(id) && !s.fields[i].required { Vec.new() } else { [id.clone()] }
+        .Many { .. } => if s.on[i].find_index(|x| x == id) is .Some(k) { let _ = (try s.on[i].remove(k)).ok() } else { s.on[i].push(id.clone()) }
+        .Text { .. } | .Number { .. } => {}
+    }
+}
+
+/// A number as people write it.
+pub fn number(x: f64) -> str { if x == std.f64.floor(x) && x > -1.0e15 && x < 1.0e15 { "${x.to_i64()}" } else { "$x" } }
+
+/// What is wrong with field `i`, if anything.
+pub fn Sheet.problem(s: Sheet, i: u64) -> Option<str> {
+    let f = s.fields[i]
+    let t = s.text[i]
+    match f.kind {
+        .Text { least, most, format } => {
+            if t.len() == 0 { return if f.required { .Some("This is needed") } else { .None } }
+            let n = std.text.grapheme_count(t)
+            if least is .Some(x) && n < x { return .Some("At least $x characters") }
+            if most is .Some(x) && n > x { return .Some("At most $x characters") }
+            if format is .Some(x) && !fits(t, x) { return .Some("This is no $x") }
+        }
+        .Number { whole, least, most } => {
+            if t.trim_view().len() == 0 { return if f.required { .Some("This is needed") } else { .None } }
+            let n = (try { std.num.parse_f64(t.trim())? }).ok() ?? return .Some("This is no number")
+            if whole && { let n: Option<i64> = try std.num.parse_i64(t.trim()); n.is_none() } { return .Some("This is no whole number") }
+            if least is .Some(x) && n < x { return .Some("At least ${number(x)}") }
+            if most is .Some(x) && n > x { return .Some("At most ${number(x)}") }
+        }
+        .Switch => {}
+        .One { .. } => if f.required && s.on[i].len() == 0 { return .Some("Choose one") }
+        .Many { least, most, .. } => {
+            let n = s.on[i].len()
+            if f.required && n == 0 { return .Some("Choose at least one") }
+            // Nothing chosen is nothing said, unless it is needed.
+            if n > 0 && least is .Some(x) && n < x { return .Some("Choose at least $x") }
+            if most is .Some(x) && n > x { return .Some("Choose at most $x") }
+        }
+    }
+    .None
+}
+
+priv fn fits(t: str, format: str) -> bool {
+    match format {
+        "email" => {
+            let at = t.find("@") ?? return false
+            at > 0 && at + 1 < t.len() && !t.contains(" ") && !t[at + 1..t.len()].contains("@")
+        }
+        "uri" => {
+            let at = t.find(":") ?? return false
+            at > 0 && !t.contains(" ")
+        }
+        "date" => is_date(t)
+        "date-time" => t.len() >= 16 && is_date(t[0..std.text.floor_char_boundary(t, 10)].clone()) && (t.byte(10) == 'T' || t.byte(10) == ' ')
+        _ => true
+    }
+}
+
+priv fn is_date(t: str) -> bool {
+    if t.len() != 10 { return false }
+    for i in 0..10 {
+        let b = t.byte(i)
+        if i == 4 || i == 7 { if b != '-' { return false } } else if b < '0' || b > '9' { return false }
+    }
+    let month = std.num.parse_u64(t[5..7].clone()) ?? 0
+    let day = std.num.parse_u64(t[8..10].clone()) ?? 0
+    month >= 1 && month <= 12 && day >= 1 && day <= 31
+}
+
+/// The first field that has a problem.
+pub fn Sheet.first_problem(s: Sheet) -> Option<u64> {
+    for i in 0..s.fields.len() { if s.problem(i).is_some() { return .Some(i) } }
+    .None
+}
+
+/// What to send. Fields without anything are left out.
+pub fn Sheet.answer(s: Sheet) -> FormAnswer {
+    let out: Vec<(str, Filled)> = Vec.new()
+    for i in 0..s.fields.len() {
+        let key = s.fields[i].key.clone()
+        let t = s.text[i].trim()
+        match s.fields[i].kind {
+            .Text { .. } => if s.text[i].len() > 0 { out.push((key, .Text(s.text[i].clone()))) }
+            .Number { whole, .. } => if t.len() > 0 {
+                if whole { out.push((key, .Whole(std.num.parse_i64(t) ?? 0))) } else { out.push((key, .Number(std.num.parse_f64(t) ?? 0.0))) }
+            }
+            .Switch => out.push((key, .Switch(t == "true")))
+            .One { .. } => if s.on[i].len() > 0 { out.push((key, .Text(s.on[i][0].clone()))) }
+            .Many { .. } => if s.on[i].len() > 0 || s.fields[i].required { out.push((key, .Many(s.on[i].clone()))) }
+        }
+    }
+    .Accept(out)
+}

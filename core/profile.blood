@@ -13,6 +13,12 @@ pub struct Profile {
     pub inherit_env: bool = true
     /// `http`, `https`, `ws` or `wss`.
     pub url: str = ""
+    /// Variables of this program that the agent does not get.
+    pub drop_env: Vec<str> = Vec.new()
+    /// The agent signs in by itself: it gets no keys and no other addresses for its models.
+    pub use_login: bool = false
+    /// Options for new sessions, by ID.
+    pub options: Map<str, str> = Map.new()
     /// Sent with every request to `url`.
     pub headers: Map<str, str> = Map.new()
 }
@@ -42,10 +48,28 @@ pub const BASIC: [str; 16] = [
 pub fn Profile.environment(p: Profile, own: Vec<(str, str)>) -> Vec<str> {
     let out: Vec<str> = Vec.new()
     for e in own {
-        if !p.env.contains_str(e.0) && (p.inherit_env || BASIC.any(|b| b == e.0)) { out.push("${e.0}=${e.1}") }
+        if !p.env.contains_str(e.0) && (p.inherit_env || BASIC.any(|b| b == e.0)) && p.may_have(e.0, e.1) { out.push("${e.0}=${e.1}") }
     }
-    for e in p.env.entries() { out.push("${e.0}=${e.1}") }
+    for e in p.env.entries() { if p.may_have(e.0, e.1) { out.push("${e.0}=${e.1}") } }
     out
+}
+
+/// Names that end in one of these hold keys.
+const KEY_ENDS: [str; 4] = ["_API_KEY", "_AUTH_TOKEN", "_ACCESS_TOKEN", "_SECRET_KEY"]
+
+/// Variables that send an agent to other models than its own login does.
+const REROUTES: [str; 8] = [
+    "ANTHROPIC_BASE_URL", "OPENAI_API_BASE", "OPENAI_BASE_URL", "GOOGLE_GEMINI_BASE_URL"
+    "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY", "GOOGLE_GENAI_USE_VERTEXAI"
+]
+
+priv fn is_key(name: str) -> bool { name == "OPENAI_API_KEY" || KEY_ENDS.any(|e| name.ends_with(e)) }
+
+/// Whether the agent gets the variable `name`. An empty key would be tried in place of a login.
+pub fn Profile.may_have(p: Profile, name: str, value: str) -> bool {
+    if p.drop_env.contains(name) { return false }
+    if value.len() == 0 && (is_key(name) || name == "CLAUDE_CODE_OAUTH_TOKEN") { return false }
+    !(p.use_login && (is_key(name) || REROUTES.any(|r| r == name)))
 }
 
 /// The folder for this program's settings.
