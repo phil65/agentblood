@@ -79,7 +79,7 @@ test "a click anywhere on a row is for that row" {
         s.epoch += 1
         frame(mut s, mut view)
     }
-    assert std.text.join(hit, " ") == "e1 tc1 t:c4"
+    assert std.text.join(hit, " ") == "e1 tc1 t:c4 t:c5"
 }
 
 test "code is broken where the line ends" {

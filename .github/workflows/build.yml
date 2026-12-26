@@ -13,7 +13,7 @@ jobs:
       VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.json
     steps:
       - uses: actions/checkout@v7
-      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.21
+      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.23
       - name: Install what Blood's ui needs
         run: |
           sudo apt-get update -q
@@ -31,4 +31,6 @@ jobs:
         if: always()
         with:
           name: pictures
-          path: build/*.png
+          path: |
+            build/*.png
+            build/*.txt

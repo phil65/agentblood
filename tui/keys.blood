@@ -1,0 +1,241 @@
+/// What keys do. Those that work everywhere come first, then the menu's, the question's, and at last
+/// those of the composer.
+namespace agentblood.tui
+
+const CTRL: u8 = terminal.MOD_CTRL
+const ALT: u8 = terminal.MOD_ALT
+const SHIFT: u8 = terminal.MOD_SHIFT
+
+/// Takes in what the terminal reports. `input` holds what was pasted.
+pub fn State.heard(mut s: State, e: terminal.Event, input: [u8]) -> tui.Action {
+    match e {
+        .Key { code, mods, kind, .. } => {
+            if kind == terminal.KEY_RELEASE { return .None }
+            if s.pressed(e, code, mods & (CTRL | ALT | SHIFT)) { .Quit } else { .Redraw }
+        }
+        .Paste { span } => {
+            let from = span.off.to_u64()
+            let text = std.text.from_utf8_lossy(input[from..from + span.len.to_u64()]).replace("\r\n", "\n").replace("\r", "\n")
+            s.typed(text)
+            .Redraw
+        }
+        .Mouse { kind, .. } => {
+            if kind == terminal.MOUSE_SCROLL_UP { s.wheel(-3) } else if kind == terminal.MOUSE_SCROLL_DOWN { s.wheel(3) } else { return .None }
+            .Redraw
+        }
+        _ => .None
+    }
+}
+
+priv fn State.wheel(mut s: State, by: i64) { if s.menu.is_some() { s.step(by > 0, s.items().len()) } else { s.scroll(by) } }
+
+/// Text goes to the menu when there is one, else to the composer.
+priv fn State.typed(mut s: State, text: str) {
+    s.busy = s.now
+    if s.menu.is_some() {
+        s.query.push(agents.first_line(text, 200))
+        s.at = 0
+        return
+    }
+    let completing = s.completions().len() > 0
+    s.back = 0
+    s.draft.insert(text)
+    if completing || text == "/" { s.at = 0 }
+}
+
+/// Moves in a list of `n`, around its ends.
+priv fn State.step(mut s: State, down: bool, n: u64) {
+    if n == 0 { return }
+    s.at = if down { if s.at + 1 >= n { 0 } else { s.at + 1 } } else if s.at == 0 { n - 1 } else { std.num.min(s.at, n) - 1 }
+}
+
+priv fn is(e: terminal.Event, key: u32, mods: u8) -> bool { tui.matches_chord(tui.chord(key, mods), e) }
+
+/// `true` to quit.
+priv fn State.pressed(mut s: State, e: terminal.Event, code: u32, mods: u8) -> bool {
+    if is(e, 'q', CTRL) { return true }
+    if is(e, 'c', CTRL) {
+        if s.menu.is_some() { s.menu = .None } else if s.draft.text.len() > 0 { let _ = s.draft.take() } else if s.leaving { return true } else {
+            s.leaving = true
+            return false
+        }
+        s.leaving = false
+        return false
+    }
+    s.leaving = false
+    let page = std.num.max(s.height * 3 / 4, 1).to_i64()
+    if is(e, 'p', CTRL) || code == terminal.KEY_F1 { s.show(.Commands); return false }
+    if is(e, 't', CTRL) { s.show(.Agents); return false }
+    if is(e, 'r', CTRL) { s.show(.Sessions); return false }
+    if is(e, 'o', CTRL) { s.show(.Options); return false }
+    if s.menu.is_some() { return s.in_menu(code, mods) }
+    if is(e, 'n', CTRL) { return s.on(.New) }
+    if is(e, 'b', CTRL) { return s.on(.Sidebar) }
+    if is(e, 'w', ALT) { return s.on(.Close) }
+    if is(e, 's', ALT) { return s.on(.Steer) }
+    if is(e, 'z', ALT) { return s.on(.Unqueue) }
+    if is(e, 'y', ALT) { s.decide(true); return false }
+    if is(e, 'n', ALT) { s.decide(false); return false }
+    if code == terminal.KEY_PAGE_UP { s.scroll(0 - page); return false }
+    if code == terminal.KEY_PAGE_DOWN { s.scroll(page); return false }
+    if code == terminal.KEY_HOME && mods == CTRL { s.list.scroll_to(0, s.height.to_i64()); return false }
+    if code == terminal.KEY_END && mods == CTRL { s.list.set_follow_tail(true, s.height.to_i64()); return false }
+    if mods == ALT && code == terminal.KEY_UP { s.mark(false); return false }
+    if mods == ALT && code == terminal.KEY_DOWN { s.mark(true); return false }
+    if mods == ALT && (code == terminal.KEY_LEFT || code == terminal.KEY_RIGHT) { s.next(code == terminal.KEY_RIGHT); return false }
+    if code == terminal.KEY_TAB && mods == SHIFT { s.next_mode(); return false }
+    if code == terminal.KEY_ESCAPE { s.escape(); return false }
+    if s.in_question(code, mods) || s.in_completion(code, mods) { return false }
+    if code == terminal.KEY_ENTER && mods == 0 && s.draft.text.len() == 0 && s.marked.is_some() {
+        let key = s.marked.clone() ?? ""
+        return s.on(.Fold { key })
+    }
+    s.in_composer(e, code, mods)
+    false
+}
+
+/// The first thing of these that there is.
+priv fn State.escape(mut s: State) {
+    if s.pool.problems.len() > 0 { s.pool.problems.clear() } else if s.question().is_some() { s.decide(false) } else if s.marked.is_some() {
+        s.marked = .None
+    } else if s.running() { let _ = s.on(.Cancel) }
+}
+
+/// Answers the question with the narrowest option that allows it, or that does not.
+priv fn State.decide(mut s: State, allow: bool) {
+    let .Some(i) = s.pool.current else { return }
+    let .Some(q) = s.question() else { return }
+    let once: agents.PermissionKind = if allow { .AllowOnce } else { .RejectOnce }
+    if q.options.find(|o| o.kind == once) is .Some(o) { s.pool.answer(i, q.request, .Some(o.id)) } else if !allow { s.pool.answer(i, q.request, .None) }
+}
+
+priv fn State.next(mut s: State, right: bool) {
+    let n = s.pool.open.len()
+    let .Some(i) = s.pool.current else { return }
+    if n > 1 { s.pool.look(if right { (i + 1) % n } else { (i + n - 1) % n }) }
+}
+
+/// Goes on to the next choice of the session's mode.
+priv fn State.next_mode(mut s: State) {
+    let .Some(i) = s.pool.current else { return }
+    let .Some(o) = s.pool.open[i].thread.options.find(|o| o.category == .Some("mode") || o.id == "mode") else { return }
+    if o.choices.len() == 0 { return }
+    let at = o.choices.find_index(|c| c.id == o.value) ?? 0
+    s.pool.set_option(i, o.id, o.choices[(at + 1) % o.choices.len()].id)
+}
+
+priv fn State.in_menu(mut s: State, code: u32, mods: u8) -> bool {
+    let items = s.items()
+    if code == terminal.KEY_ESCAPE { s.menu = .None } else if code == terminal.KEY_UP { s.step(false, items.len()) } else if code == terminal.KEY_DOWN || code == terminal.KEY_TAB {
+        s.step(true, items.len())
+    } else if code == terminal.KEY_BACKSPACE {
+        s.query = s.query[0..std.text.floor_char_boundary(s.query, s.query.len().saturating_sub(1))].clone()
+        s.at = 0
+    } else if code == terminal.KEY_ENTER {
+        if s.at < items.len() { return s.on(items[s.at].msg.clone()) }
+    } else if printable(code, mods) { s.typed(std.text.from_scalar(code)) }
+    false
+}
+
+priv fn printable(code: u32, mods: u8) -> bool { code >= 32 && code != 127 && !(code >= 57344 && code <= 63743) && mods & (CTRL | ALT) == 0 }
+
+/// Whether the question took the key.
+priv fn State.in_question(mut s: State, code: u32, mods: u8) -> bool {
+    let .Some(q) = s.question() else { return false }
+    if !s.is_calm() || mods != 0 { return false }
+    if code == terminal.KEY_UP || code == terminal.KEY_LEFT { s.step(false, q.options.len()) } else if code == terminal.KEY_DOWN || code == terminal.KEY_RIGHT || code == terminal.KEY_TAB {
+        s.step(true, q.options.len())
+    } else if code == terminal.KEY_ENTER && s.at < q.options.len() { let _ = s.on(.Answer { request: q.request, option: q.options[s.at].id.clone() }) } else if code == 'y' { s.decide(true) } else if code == 'n' {
+        s.decide(false)
+    } else if code >= '1' && code <= '9' && (code - '1').to_u64() < q.options.len() {
+        let _ = s.on(.Answer { request: q.request, option: q.options[(code - '1').to_u64()].id.clone() })
+    } else { return false }
+    true
+}
+
+/// Whether the list of commands took the key.
+priv fn State.in_completion(mut s: State, code: u32, mods: u8) -> bool {
+    let all = s.completions()
+    if all.len() == 0 || mods != 0 { return false }
+    if code == terminal.KEY_UP { s.step(false, all.len()) } else if code == terminal.KEY_DOWN { s.step(true, all.len()) } else if code == terminal.KEY_TAB || code == terminal.KEY_ENTER {
+        let c = all[std.num.min(s.at, all.len() - 1)]
+        // Written out already: Enter sends it.
+        if code == terminal.KEY_ENTER && s.draft.text == "/${c.name}" { return false }
+        s.draft.set("/${c.name} ")
+        s.draft.go(.End, false)
+    } else { return false }
+    true
+}
+
+priv fn State.in_composer(mut s: State, e: terminal.Event, code: u32, mods: u8) {
+    let select = mods & SHIFT != 0
+    let word = mods & (CTRL | ALT) != 0
+    if code == terminal.KEY_ENTER && mods & (SHIFT | ALT) != 0 || is(e, 'j', CTRL) || code == 10 { s.typed("\n") } else if code == terminal.KEY_ENTER { s.submit() } else if code == terminal.KEY_BACKSPACE || is(e, 'w', CTRL) {
+        s.edited()
+        s.draft.erase(if word { .WordLeft } else { .Left })
+    } else if code == terminal.KEY_DELETE {
+        s.edited()
+        s.draft.erase(if word { .WordRight } else { .Right })
+    } else if is(e, 'u', CTRL) {
+        s.edited()
+        s.draft.erase(.LineStart)
+    } else if is(e, 'k', CTRL) {
+        s.edited()
+        s.draft.erase(.LineEnd)
+    } else if is(e, 'z', CTRL) { s.draft.undo() } else if is(e, 'a', CTRL) { s.draft.go(.LineStart, false) } else if is(e, 'e', CTRL) { s.draft.go(.LineEnd, false) } else if code == terminal.KEY_LEFT { s.draft.go(if word { .WordLeft } else { .Left }, select) } else if code == terminal.KEY_RIGHT {
+        s.draft.go(if word { .WordRight } else { .Right }, select)
+    } else if code == terminal.KEY_HOME { s.draft.go(.LineStart, select) } else if code == terminal.KEY_END { s.draft.go(.LineEnd, select) } else if code == terminal.KEY_UP { s.vertical(false, select) } else if code == terminal.KEY_DOWN {
+        s.vertical(true, select)
+    } else if printable(code, mods) { s.typed(std.text.from_scalar(code)) }
+}
+
+priv fn State.edited(mut s: State) {
+    s.busy = s.now
+    s.back = 0
+}
+
+/// Up and down go by the lines on the screen. Past the first and the last one they go through the prompts
+/// that were sent, unless something else is being written.
+priv fn State.vertical(mut s: State, down: bool, select: bool) {
+    let lines = s.written()
+    let on = agents.line_of(lines, s.draft.caret)
+    if down && on + 1 >= lines.len() || !down && on == 0 {
+        if select || s.back == 0 && (down || s.draft.text.len() > 0) { s.draft.go(if down { .End } else { .Start }, select) } else { s.recall(down) }
+        return
+    }
+    let t = s.draft.text.clone()
+    let want = wide_written(t[lines[on].0..s.draft.caret])
+    let (a, b) = lines[if down { on + 1 } else { on - 1 }]
+    let at = a
+    while at < b {
+        let end = std.text.next_grapheme(t, at)
+        // The end of a line that was broken belongs to the next one.
+        if wide_written(t[a..end]) > want || end == b && b < t.len() && t.byte(b) != '\n' { break }
+        at = end
+    }
+    s.draft.place(at, select)
+}
+
+priv fn State.recall(mut s: State, down: bool) {
+    let .Some(i) = s.pool.current else { return }
+    let old: Vec<str> = [e.text.clone() for e in s.pool.open[i].thread.entries if e.kind is .User && e.text.len() > 0]
+    let back = if down { s.back - 1 } else { std.num.min(s.back + 1, old.len()) }
+    s.back = back
+    s.draft.set(if back == 0 { "" } else { old[old.len() - back] })
+    s.draft.go(.End, false)
+}
+
+priv fn State.submit(mut s: State) {
+    s.edited()
+    if s.draft.text.trim_view().len() == 0 { return }
+    let .Some(i) = s.pool.current else {
+        s.pool.problems.push("There is no session to send this to")
+        return
+    }
+    // What cannot be sent stays.
+    if s.pool.prompt(i, s.draft.text.clone()) {
+        let _ = s.draft.take()
+        s.marked = .None
+        s.list.set_follow_tail(true, s.height.to_i64())
+    }
+}

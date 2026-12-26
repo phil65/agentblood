@@ -69,3 +69,15 @@ pub fn Profiles.load(path: str) -> Profiles needs { std.sys.Fs } fails { Profile
 pub fn Profiles.read(text: str) -> Profiles fails { std.json.Bad } { std.json.decode<Profiles>(text)? }
 
 pub fn Profiles.find(p: Profiles, id: str) -> Option<Profile> { p.agents.find(|a| a.id == id) }
+
+/// The profile for `agent`, which may also be a URL, or a program with its arguments in one word.
+pub fn Profiles.any(p: Profiles, agent: str) -> Profile {
+    if p.find(agent) is .Some(known) { return known }
+    if agent.contains("://") { return Profile { id: agent.clone(), name: agent.clone(), url: agent.clone() } }
+    let words: Vec<str> = [w.clone() for w in agent.split(" ") if w.len() > 0]
+    if words.len() == 0 { return Profile { id: agent.clone(), name: agent.clone() } }
+    let args: Vec<str> = [words[i].clone() for i in 1..words.len()]
+    let parts = words[0].split("/")
+    let name = parts[parts.len() - 1].clone()
+    Profile { id: agent.clone(), name: move name, command: words[0].clone(), args: move args }
+}

@@ -36,6 +36,35 @@ pub struct Tool {
     pub output: Option<str> = .None
 }
 
+/// A command that the agent runs, as far as it is known.
+@derive(std.Eq)
+pub struct Shell {
+    pub id: str
+    pub command: str = ""
+    /// The last [[MOST_OUTPUT]] bytes.
+    pub output: Vec<u8> = Vec.new()
+    pub ended: Option<str> = .None
+}
+
+/// How much of a command's output is kept; one may well run for hours.
+const MOST_OUTPUT: u64 = 1_048_576
+
+/// The output as plain text. Of a line that is written over again and again, such as a progress bar,
+/// the last state is left.
+pub fn Shell.text(s: Shell) -> str {
+    let kept = std.bytes.Bytes.new()
+    let pending: ansi.Pending = .None
+    ansi.strip_into(s.output.view_of(), mut pending, .All, mut kept)
+    let out = ""
+    for line in std.text.from_utf8_lossy(kept.view_of()).trim_end().split("\n") {
+        let shown = ""
+        for part in line.split("\r") { if part.len() > 0 { shown = part.clone() } }
+        if out.len() > 0 { out.push("\n") }
+        out.push(shown)
+    }
+    out
+}
+
 pub struct Thread {
     pub session: str
     pub cwd: str = ""
@@ -61,6 +90,7 @@ pub struct Thread {
     pub options: Vec<ConfigOption> = Vec.new()
     pub commands: Vec<Command> = Vec.new()
     pub plans: Vec<Plan> = Vec.new()
+    pub shells: Vec<Shell> = Vec.new()
     pub used: Option<u64> = .None
     pub size: Option<u64> = .None
     pub cost: Option<Cost> = .None
@@ -199,6 +229,25 @@ priv fn Thread.compaction(mut t: Thread, id: str) -> u64 {
     i
 }
 
+/// The command, if the agent has said anything about it.
+pub fn Thread.shell(t: Thread, id: str) -> Option<Shell> { t.shells.find(|s| s.id == id) }
+
+priv fn Thread.shell_at(mut t: Thread, id: str) -> u64 {
+    if t.shells.find_index(|s| s.id == id) is .Some(k) { return k }
+    t.shells.push(Shell { id: id.clone() })
+    t.shells.len() - 1
+}
+
+/// The tool calls that show the command have changed with it.
+priv fn Thread.shell_changed(mut t: Thread, k: u64) {
+    let n = t.shells[k].output.len()
+    if n > MOST_OUTPUT { t.shells[k].output = t.shells[k].output.slice(n - MOST_OUTPUT, n) }
+    for i in 0..t.entries.len() {
+        if !(t.entries[i].kind is .Tool) { continue }
+        if t.tools[t.entries[i].tool].blocks.any(|b| b is .Terminal { id } && id == t.shells[k].id) { t.touch(i) }
+    }
+}
+
 /// Takes in what the agent said about this session. `true` when its turn just ended.
 pub fn Thread.apply(mut t: Thread, u: Update) -> bool {
     match u {
@@ -228,6 +277,18 @@ pub fn Thread.apply(mut t: Thread, u: Update) -> bool {
             let i = t.call(id)
             t.tools[t.entries[i].tool].blocks.push(block.clone())
             t.touch(i)
+        }
+        .Shell(p) => {
+            let k = t.shell_at(p.id)
+            match p.command { .Set(x) => t.shells[k].command = x.clone(), .Clear => t.shells[k].command = "", .Unchanged => {} }
+            match p.output { .Set(x) => t.shells[k].output = x.clone(), .Clear => t.shells[k].output.clear(), .Unchanged => {} }
+            p.ended.clone().apply(mut t.shells[k].ended)
+            t.shell_changed(k)
+        }
+        .ShellOutput { id, bytes } => {
+            let k = t.shell_at(id)
+            t.shells[k].output.append_cloned(bytes)
+            t.shell_changed(k)
         }
         .State(a) => return t.become(a)
         .Plan(p) => if t.plans.find_index(|x| x.id == p.id) is .Some(i) { t.plans[i] = p.clone() } else { t.plans.push(p.clone()) }

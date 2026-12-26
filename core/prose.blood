@@ -32,6 +32,8 @@ pub struct Para {
     pub words: Vec<Words> = Vec.new()
     /// For code.
     pub code: str = ""
+    /// What the code is written in, as the author named it; empty when that is unknown.
+    pub lang: str = ""
 }
 
 @derive(std.Copy)
@@ -75,9 +77,9 @@ priv fn Reader.block(mut r: Reader, batch: md.Batch, mut inlines: md.Inlines, e:
         .Heading { level, text } => r.put(.Heading { level }, words(mut inlines, text.slice(batch.text), false))
         .Para { text, .. } => r.put(.Text, words(mut inlines, text.slice(batch.text), false))
         .Rule => r.put(.Rule, Vec.new())
-        .Code { text, .. } => r.code(decoded(text.slice(batch.text)))
-        .Raw { text } => r.code(decoded(text.slice(batch.text)))
-        .Table { text, layout } => r.code(table(mut inlines, text.slice(batch.text), batch.columns[layout.start..layout.end], layout.body - layout.start))
+        .Code { info, text } => r.code(decoded(text.slice(batch.text)), first_word(decoded(info.slice(batch.text))))
+        .Raw { text } => r.code(decoded(text.slice(batch.text)), "html")
+        .Table { text, layout } => r.code(table(mut inlines, text.slice(batch.text), batch.columns[layout.start..layout.end], layout.body - layout.start), "")
     }
 }
 
@@ -91,8 +93,13 @@ priv fn Reader.add(mut r: Reader, move p: Para) {
 
 priv fn Reader.put(mut r: Reader, kind: ParaKind, move w: Vec<Words>) { r.add(Para { kind, words: w }) }
 
-priv fn Reader.code(mut r: Reader, move text: str) {
-    r.add(Para { kind: .Code, code: text.trim_end().clone() })
+priv fn first_word(s: str) -> str {
+    let t = s.trim()
+    t[0..std.text.find_byte_from(t, 0, |b| b == ' ' || b == '\t' || b == ',') ?? t.len()].clone()
+}
+
+priv fn Reader.code(mut r: Reader, move text: str, move lang: str) {
+    r.add(Para { kind: .Code, code: text.trim_end().clone(), lang })
 }
 
 priv fn words(mut inlines: md.Inlines, text: [u8], cell: bool) -> Vec<Words> {
@@ -210,7 +217,7 @@ pub fn broken(words: Vec<Words>, width: f32, measure: (str, Look) -> f32) -> Vec
             if x > 0.0 && x + gap_w + size > width {
                 lines.push(std.mem.take(mut line))
                 x = 0.0
-            } else if gap.text.len() > 0 { put(mut line, mut x, gap.text.clone(), gap_w, gap) }
+            } else if gap.text.len() > 0 { put(mut line, mut x, gap.text, gap_w, gap) }
             gap.text = ""
             gap_w = 0.0
             while size > width && part.len() > 1 {

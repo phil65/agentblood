@@ -29,15 +29,6 @@ fn options() -> Option<Options> needs { std.sys.Env } {
     if o.prompt.trim_view().len() == 0 || o.agent.trim_view().len() == 0 { .None } else { .Some(o) }
 }
 
-/// The profile for `agent`, which need not be a known one.
-fn profile_of(known: agents.Profiles, agent: str) -> agents.Profile {
-    if known.find(agent) is .Some(p) { return p }
-    if agent.contains("://") { return agents.Profile { id: agent.clone(), name: agent.clone(), url: agent.clone() } }
-    let words: Vec<str> = [w.clone() for w in agent.split(" ") if w.len() > 0]
-    let args: Vec<str> = [words[i].clone() for i in 1..words.len()]
-    agents.Profile { id: agent.clone(), name: words[0].clone(), command: words[0].clone(), args: move args }
-}
-
 fn show(p: agents.Pool) -> str {
     let out = ""
     let t = p.open[0].thread
@@ -104,7 +95,7 @@ fn run(o: Options) -> u8
     fails { std.sys.IoError, agents.ProfileError }
 {
     let known = agents.Profiles.load("${agents.config_dir()}/agents.json")?
-    let profile = profile_of(known, o.agent)
+    let profile = known.any(o.agent)
     if o.clean_env { profile.inherit_env = false }
     let p = agents.Pool.new(agents.Profiles { agents: [profile.clone()] })
     let _ = p.connect(profile.id, o.cwd)

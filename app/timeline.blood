@@ -33,7 +33,7 @@ priv fn row(mut v: ui.View<Msg>, s: State, t: agents.Thread, r: agents.Row, widt
         if open {
             v.col("inside", ui.Box { gap: 2.0, pad: ui.Insets { left: 16.0, top: 4.0, right: 0.0, bottom: 0.0 } }) { mut v =>
                 for n in r.first..r.last + 1 {
-                    v.col_ix(n, ui.Box {}) { mut v => tool(mut v, s, t.tools[t.entries[n].tool], width - 16.0) }
+                    v.col_ix(n, ui.Box {}) { mut v => tool(mut v, s, t, t.tools[t.entries[n].tool], width - 16.0) }
                 }
             }
         }
@@ -48,7 +48,7 @@ priv fn row(mut v: ui.View<Msg>, s: State, t: agents.Thread, r: agents.Row, widt
             head(mut v, r.key, k.faint, "Thought", if open { "" } else { agents.first_line(e.text, 90) }, "", open)
             if open { v.col("inside", ui.Box { pad: ui.Insets { left: 16.0, top: 4.0, right: 0.0, bottom: 0.0 } }) { mut v => prose(mut v, "text", e.text, width - 16.0, k.muted) } }
         }
-        .Tool => tool(mut v, s, t.tools[e.tool], width)
+        .Tool => tool(mut v, s, t, t.tools[e.tool], width)
         .Compaction => head(mut v, r.key, k.faint, "Context compacted", e.status, "", false)
         .Notice => boxed(mut v, e.text, width, k.warn)
         .Error => boxed(mut v, e.text, width, k.bad)
@@ -80,7 +80,7 @@ priv fn head(mut v: ui.View<Msg>, key: str, mark: ui.Color, verb: str, detail: s
 /// A title in one line, without the marks that some agents put around commands.
 fn plain(title: str) -> str { agents.first_line(title.replace("`", ""), 80) }
 
-priv fn tool(mut v: ui.View<Msg>, s: State, t: agents.Tool, width: f32) {
+priv fn tool(mut v: ui.View<Msg>, s: State, of: agents.Thread, t: agents.Tool, width: f32) {
     let k = ink()
     let key = "t:${t.id}"
     let open = s.is_unfolded(key)
@@ -104,7 +104,10 @@ priv fn tool(mut v: ui.View<Msg>, s: State, t: agents.Tool, width: f32) {
                         v.text("path", path, v.style(words(SMALL, ui.FACE_MEDIUM, k.muted)))
                         code_block(mut v, "diff", patch, w, k.side, |x| if x.starts_with("+") { k.good } else if x.starts_with("-") { k.bad } else if x.starts_with("@@") { k.accent } else { k.muted })
                     }
-                    .Terminal { id } => v.text("terminal", "Terminal $id", v.style(words(SMALL, ui.FACE_REGULAR, k.faint)))
+                    .Terminal { id } => if of.shell(id) is .Some(x) {
+                        code_block(mut v, "terminal", x.text(), w, k.side, |_s| k.text)
+                        if x.ended is .Some(how) { v.text("ended", how, v.style(words(SMALL, ui.FACE_REGULAR, k.faint))) }
+                    }
                     .Session { id } => v.text("session", "Subagent $id", v.style(words(SMALL, ui.FACE_REGULAR, k.faint)))
                     .Other { kind } => v.text("other", "Cannot show $kind", v.style(words(SMALL, ui.FACE_REGULAR, k.faint)))
                 }

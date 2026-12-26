@@ -1,0 +1,15 @@
+/// The same as the window, in a terminal. It draws [[agents.Pool]] and turns keys into messages; what
+/// agents do is decided in `agents`.
+Package {
+    name: "agentblood.tui"
+    version: "0.1.0"
+    entry: "agentblood.tui.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "agents", source: .Path { path: "../core" }, allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "syntax", source: .Blood }
+        Dep { name: "terminal", source: .Path { path: "../pkg/terminal" }, caps: [.Env], allow_ffi: true }
+        Dep { name: "tui", source: .Path { path: "../pkg/tui" }, caps: [.Env], allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Path { path: "../pkg/ui/tokens" } }
+    ]
+}
