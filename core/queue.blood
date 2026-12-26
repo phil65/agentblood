@@ -2,7 +2,7 @@
 namespace agents
 
 @derive(std.Eq)
-pub struct Queued { pub id: u64, pub text: str }
+pub struct Queued { pub id: u64, pub prompt: Prompt }
 
 pub struct Queue {
     pub waiting: Vec<Queued> = Vec.new()
@@ -14,9 +14,9 @@ pub struct Queue {
 
 pub fn Queue.new() -> Queue { Queue {} }
 
-pub fn Queue.add(mut q: Queue, text: str) -> u64 {
+pub fn Queue.add(mut q: Queue, p: Prompt) -> u64 {
     q.next += 1
-    q.waiting.push(Queued { id: q.next, text: text.clone() })
+    q.waiting.push(Queued { id: q.next, prompt: p.clone() })
     q.next
 }
 

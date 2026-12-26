@@ -39,14 +39,14 @@ pub fn demo(scene: str) -> Pool {
         ] }
     ] })
     p.prompt(0, "The client drops messages when an answer is long. Can you find out why, and fix it?")
-    said(mut p, .Accepted { message: "p1" })
+    said(mut p, .Accepted { message: "p1", key: .None })
     said(mut p, .Chunk { role: .Thought, message: "t", text: "Long answers arrive in several reads. The reader may well decode each one by itself." })
     said(mut p, .Chunk { role: .Agent, message: "m1", text: "I'll look at how the reader splits what it gets." })
     said(mut p, call("c1", "Read src/reader.blood", .Read, .Done, Vec.new()))
     said(mut p, call("c2", "Read src/client.blood", .Read, .Done, Vec.new()))
     said(mut p, call("c3", "Search for `decode(`", .Search, .Done, Vec.new()))
     said(mut p, .Chunk { role: .Agent, message: "m2", text: "It decodes every read by itself. A character that is cut in two is lost, and the line with it." })
-    said(mut p, call("c4", "Edit src/reader.blood", .Edit, .Done, [.Diff { path: "src/reader.blood", patch: DEMO_DIFF, added: 2, removed: 1 }]))
+    said(mut p, call("c4", "Edit src/reader.blood", .Edit, .Done, [.Diff { path: "src/reader.blood", how: "Modified", patch: DEMO_DIFF, added: 2, removed: 1 }]))
     said(mut p, .Usage { used: .Set(48_200), size: .Set(200_000), cost: .Unchanged })
     if scene == "question" {
         said(mut p, .Plan(Plan { id: "p", steps: [

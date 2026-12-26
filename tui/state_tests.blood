@@ -120,7 +120,7 @@ test "prompts are sent, queued, taken back and recalled" {
     let x = screen("chat", 100, 40)
     x.write("first")
     let _ = x.hit(terminal.KEY_ENTER, 0)
-    assert x.told()[0] is .Prompt { text, .. } && text == "first"
+    assert x.told()[0] is .Prompt { prompt: p, .. } && p.text == "first"
     x.write("second")
     let _ = x.hit(terminal.KEY_ENTER, 0)
     assert x.told().len() == 0 && x.app.contains("Next  second")

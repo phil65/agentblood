@@ -9,7 +9,19 @@ priv enum Ask {
     New { cwd: str }
     Load { session: str, cwd: str, title: Option<str> }
     List { first: bool }
-    Prompt { session: str }
+    Prompt { session: str, key: Option<u64> }
+    Fork { session: str, cwd: str, at: Option<str> }
+    Rewind { session: str }
+    Rename { session: str }
+    Archive { session: str, on: bool }
+    Status { session: str }
+    Offers
+    Stop { session: str }
+    SignOut
+    Account
+    Quota
+    Providers
+    SetProvider
     Close { session: str }
     Delete { session: str }
     Option { session: str }
@@ -20,10 +32,14 @@ priv enum Ask {
 priv struct Waiting { id: jsonrpc.Id, ask: Ask }
 
 /// A question of the agent.
-priv struct Question { request: u64, id: jsonrpc.Id, session: str }
+priv struct Question { request: u64, id: jsonrpc.Id, session: str, form: bool = false }
 
 pub struct Link {
     pub info: AgentInfo
+    /// What sessions are started with.
+    pub setup: Setup = Setup {}
+    /// Whether what is said is told to the log, too.
+    priv logs: bool = true
     priv waiting: Vec<Waiting> = Vec.new()
     priv questions: Vec<Question> = Vec.new()
     priv asked: u64 = 0
@@ -50,6 +66,15 @@ pub fn greet(mut c: acp.Client, name: str, version: str) -> jsonrpc.Id fails { s
     c.send("initialize", acp.InitializeRequest {
         protocol_version: acp.ProtocolVersion { value: acp.VERSION }
         info: acp.Implementation { name: name.clone(), version: version.clone() }
+        capabilities: acp.ClientCapabilities {
+            auth: .Some(acp.ClientAuthCapabilities { terminal: .Some(acp.TerminalAuthCapabilities {}) })
+            elicitation: .Some(acp.ElicitationCapabilities { form: .Some(acp.ElicitationFormCapabilities {}), url: .Some(acp.ElicitationUrlCapabilities {}) })
+            session: .Some(acp.ClientSessionCapabilities {
+                prompt_suggestions: .Some(acp.PromptSuggestionsCapabilities {})
+                commands: .Some(acp.CommandsCapabilities { skill: .Some(acp.CommandsSkillCapabilities {}) })
+                rewind: .Some(acp.SessionRewindCapabilities {})
+            })
+        }
     })?
 }
 
@@ -62,7 +87,7 @@ pub fn Link.open(c: acp.Client, answer: jsonrpc.Response) -> Link fails { acp.Ca
                 if c.version == 1 { old_info_of(std.json.decode<acp.v1.InitializeResponse>(raw)?) } else {
                     let r: acp.InitializeResponse = std.json.decode(raw)?
                     if r.protocol_version.value != 2 { fail acp.CallError.Malformed("it speaks version ${r.protocol_version.value} of the protocol") }
-                    info_of(r)
+                    info_of(r, raw)
                 }
             } catch {
                 std.json.Bad { .. } => fail acp.CallError.Malformed(raw.clone())
@@ -73,14 +98,53 @@ pub fn Link.open(c: acp.Client, answer: jsonrpc.Response) -> Link fails { acp.Ca
     }
 }
 
-priv fn info_of(r: acp.InitializeResponse) -> AgentInfo {
-    let can = Abilities {}
+priv fn info_of(r: acp.InitializeResponse, raw: str) -> AgentInfo {
+    let can = Abilities { providers: r.capabilities.providers.is_some(), quota: r.capabilities.quota.is_some() }
+    if r.capabilities.auth is .Some(a) { can.account = a.status.is_some() }
     if r.capabilities.session is .Some(s) {
         // v2 agents must be able to list, resume and close.
-        can = Abilities { list: true, load: true, close: true, delete: s.delete.is_some() }
+        can.list = true
+        can.load = true
+        can.close = true
+        can.delete = s.delete.is_some()
+        can.fork = s.r#fork.is_some()
+        can.archive = s.archive.is_some()
+        can.status = s.status.is_some()
+        can.offers = s.options.is_some()
+        can.rename = s.title.is_some()
+        can.folders = s.additional_directories.is_some()
+        if s.system_prompt is .Some(p) {
+            can.system = true
+            if p.mode is .Some(m) { can.override = m.override.is_some() }
+        }
+        if s.mcp is .Some(m) {
+            can.mcp_stdio = m.stdio.is_some()
+            can.mcp_http = m.http.is_some()
+        }
+        if s.prompt is .Some(p) {
+            can.images = p.image.is_some()
+            can.audio = p.audio.is_some()
+            can.files = p.embedded_context.is_some()
+            can.skills = p.skill.is_some()
+        }
     }
-    let sign_in: Vec<(str, str)> = Vec.new()
-    for m in r.auth_methods { if m is .Agent(a) { sign_in.push((a.method_id.value.clone(), a.name.clone())) } }
+    // Not in the schema yet: https://github.com/agentclientprotocol/agent-client-protocol/pull/1261
+    let delivery: Option<std.json.Value> = (try { std.json.decode<std.json.Value>(raw)?.get("capabilities")?.get("session")?.get("prompt")?.get("delivery")? }).ok()
+    if delivery is .Some(d) {
+        can.steer = (try d.get("steer")).is_ok()
+        can.queue = (try d.get("queue")).is_ok()
+    }
+    let sign_in: Vec<SignIn> = Vec.new()
+    for m in r.auth_methods {
+        match m {
+            .Agent(a) => sign_in.push(SignIn { id: a.method_id.value.clone(), name: a.name.clone(), about: a.description.clone() })
+            .Terminal(a) => sign_in.push(SignIn {
+                id: a.method_id.value.clone(), name: a.name.clone(), about: a.description.clone()
+                terminal: .Some((a.args.clone(), [(e.name.clone(), e.value.clone()) for e in a.env]))
+            })
+            .Other(_) => {}
+        }
+    }
     AgentInfo { name: r.info.title.clone() ?? r.info.name.clone(), version: r.info.version.clone(), protocol: 2, can, sign_in: move sign_in }
 }
 
@@ -90,11 +154,17 @@ priv fn old_info_of(r: acp.v1.InitializeResponse) -> AgentInfo {
         let s = a.session_capabilities
         can = Abilities {
             load: a.load_session == .Some(true)
-            list: s.list.is_some(), delete: s.delete.is_some(), close: s.close.is_some()
+            list: s.list.is_some(), delete: s.delete.is_some(), close: s.close.is_some(), mcp_stdio: true
+        }
+        if a.mcp_capabilities is .Some(m) { can.mcp_http = m.http == .Some(true) }
+        if a.prompt_capabilities is .Some(p) {
+            can.images = p.image == .Some(true)
+            can.audio = p.audio == .Some(true)
+            can.files = p.embedded_context == .Some(true)
         }
     }
-    let sign_in: Vec<(str, str)> = Vec.new()
-    for m in r.auth_methods { if m is .Agent(a) { sign_in.push((a.id.value.clone(), a.name.clone())) } }
+    let sign_in: Vec<SignIn> = Vec.new()
+    for m in r.auth_methods { if m is .Agent(a) { sign_in.push(SignIn { id: a.id.value.clone(), name: a.name.clone(), about: a.description.clone() }) } }
     let name = "agent"
     let version = ""
     if r.agent_info is .Some(i) {
@@ -105,6 +175,38 @@ priv fn old_info_of(r: acp.v1.InitializeResponse) -> AgentInfo {
 }
 
 priv fn Link.wait(mut l: Link, move id: jsonrpc.Id, move ask: Ask) { l.waiting.push(Waiting { id, ask }) }
+
+/// Sends a request, and tells the log.
+priv fn Link.send<P: std.Json>(l: Link, mut c: acp.Client, method: str, params: P, mut out: Vec<Event>) -> jsonrpc.Id fails { std.sys.IoError } {
+    let id = c.send(method, params)?
+    l.note(.Sent, "$method $id ${std.json.encode(params)}", mut out)
+    id
+}
+
+/// The longest line of the log; a picture says nothing there.
+const MOST_LINE: u64 = 4000
+
+priv fn Link.note(l: Link, kind: LogKind, text: str, mut out: Vec<Event>) {
+    if !l.logs { return }
+    let end = std.text.floor_char_boundary(text, std.num.min(text.len(), MOST_LINE))
+    out.push(.Log(LogLine { kind, text: if end < text.len() { "${text[0..end]}…" } else { text.clone() } }))
+}
+
+priv fn folders_of(l: Vec<str>) -> Vec<acp.AbsolutePath> { [acp.AbsolutePath.new(x) for x in l] }
+
+priv fn Link.folders(l: Link) -> Vec<acp.AbsolutePath> { if l.info.can.folders { folders_of(l.setup.folders) } else { Vec.new() } }
+
+priv fn Link.system(l: Link) -> Option<acp.SystemPrompt> {
+    if l.setup.system.len() == 0 || !l.info.can.system { return .None }
+    .Some(acp.SystemPrompt { mode: if l.setup.override && l.info.can.override { .Override } else { .Append }, content: [.Text(acp.TextContent { text: l.setup.system.clone() })] })
+}
+
+priv fn Link.first_options(l: Link) -> Vec<acp.InitialSessionConfigOption> {
+    [acp.InitialSessionConfigOption {
+        config_id: acp.SessionConfigId { value: o.0.clone() }
+        kind: if o.1 == "true" || o.1 == "false" { .Boolean(o.1 == "true") } else { .Id(acp.SessionConfigValueId { value: o.1.clone() }) }
+    } for o in l.setup.options]
+}
 
 priv fn session(id: str) -> acp.SessionId { acp.SessionId.new(id) }
 
@@ -117,48 +219,137 @@ pub fn Link.tell(mut l: Link, mut c: acp.Client, r: Request, mut out: Vec<Event>
     match r {
         .New { cwd } => {
             let id: jsonrpc.Id = if old {
-                c.send("session/new", acp.v1.NewSessionRequest { cwd: cwd.clone(), mcp_servers: Vec.new() })?
+                l.send(mut c, "session/new", acp.v1.NewSessionRequest { cwd: cwd.clone(), mcp_servers: agents.v1.servers_of(l.setup.servers, l.info.can) }, mut out)?
             } else {
-                c.send("session/new", acp.NewSessionRequest { cwd: acp.AbsolutePath.new(cwd) })?
+                l.send(mut c, "session/new", acp.NewSessionRequest {
+                    cwd: acp.AbsolutePath.new(cwd), additional_directories: l.folders(), mcp_servers: agents.v2.servers_of(l.setup.servers, l.info.can)
+                    system_prompt: l.system(), config_options: l.first_options()
+                }, mut out)?
             }
             l.wait(move id, .New { cwd: cwd.clone() })
         }
         .Load { session: s, cwd, title } => {
             out.push(.Loading { session: s.clone(), cwd: cwd.clone(), title: title.clone() })
             let id: jsonrpc.Id = if old {
-                c.send("session/load", acp.v1.LoadSessionRequest { session_id: old_session(s), cwd: cwd.clone(), mcp_servers: Vec.new() })?
+                l.send(mut c, "session/load", acp.v1.LoadSessionRequest { session_id: old_session(s), cwd: cwd.clone(), mcp_servers: agents.v1.servers_of(l.setup.servers, l.info.can) }, mut out)?
             } else {
-                c.send("session/resume", acp.ResumeSessionRequest {
+                l.send(mut c, "session/resume", acp.ResumeSessionRequest {
                     session_id: session(s), cwd: acp.AbsolutePath.new(cwd), replay_from: .Some(.Start(acp.ReplayFromStart {}))
-                })?
+                    additional_directories: l.folders(), mcp_servers: agents.v2.servers_of(l.setup.servers, l.info.can), system_prompt: l.system()
+                }, mut out)?
             }
             l.wait(move id, .Load { session: s.clone(), cwd: cwd.clone(), title: title.clone() })
         }
-        .List { more } => {
+        .List { more, archived } => {
             let id: jsonrpc.Id = if old {
-                c.send("session/list", acp.v1.ListSessionsRequest { cursor: more.clone() })?
+                l.send(mut c, "session/list", acp.v1.ListSessionsRequest { cursor: more.clone() }, mut out)?
             } else {
                 let cursor: Option<acp.SessionListCursor> = if more is .Some(m) { .Some(acp.SessionListCursor { value: m.clone() }) } else { .None }
-                c.send("session/list", acp.ListSessionsRequest { cursor: move cursor })?
+                l.send(mut c, "session/list", acp.ListSessionsRequest { cursor: move cursor, archived: if archived && l.info.can.archive { .Some(.Include) } else { .None } }, mut out)?
             }
             l.wait(move id, .List { first: more.is_none() })
         }
-        .Prompt { session: s, text } => {
+        .Prompt { session: s, prompt, how, key } => {
             if old {
-                let id = c.send("session/prompt", acp.v1.PromptRequest {
-                    session_id: old_session(s), prompt: [.Text(acp.v1.TextContent { text: text.clone() })]
-                })?
+                let id = l.send(mut c, "session/prompt", acp.v1.PromptRequest { session_id: old_session(s), prompt: agents.v1.blocks_of(prompt) }, mut out)?
                 let i = l.old_of(s)
                 l.old[i].naming.cut()
                 l.old[i].turn = true
                 out.push(.Update { session: s.clone(), update: .State(.Running) })
-                l.wait(move id, .Prompt { session: s.clone() })
+                l.wait(move id, .Prompt { session: s.clone(), key: .None })
             } else {
-                let id = c.send("session/prompt", acp.PromptRequest {
-                    session_id: session(s), prompt: [.Text(acp.TextContent { text: text.clone() })]
-                })?
-                l.wait(move id, .Prompt { session: s.clone() })
+                let p = acp.PromptRequest { session_id: session(s), prompt: agents.v2.blocks_of(prompt) }
+                if how is .Turn {
+                    let id = l.send(mut c, "session/prompt", p, mut out)?
+                    l.wait(move id, .Prompt { session: s.clone(), key: .None })
+                } else {
+                    let raw = std.json.encode(p)
+                    let id = c.peer.request_raw("session/prompt", .Some("${raw[0..raw.len() - 1]},\"delivery\":\"${if how is .Steer { "steer" } else { "queue" }}\"}"))
+                    l.note(.Sent, "session/prompt $id $how", mut out)
+                    l.wait(move id, .Prompt { session: s.clone(), key: .Some(key) })
+                }
             }
+        }
+        .Withdraw { session: s, key } => for w in l.waiting {
+            if w.ask is .Prompt { session: x, key: k } && x == s && k == .Some(key) {
+                c.notify("$$/cancel_request", acp.CancelRequestNotification { request_id: w.id.clone() })?
+                l.note(.Sent, "$$/cancel_request ${w.id}", mut out)
+            }
+        }
+        .Fork { session: s, cwd, at } => {
+            let id = l.send(mut c, "session/fork", acp.ForkSessionRequest {
+                session_id: session(s), cwd: acp.AbsolutePath.new(cwd), cursor_id: if at is .Some(x) { .Some(acp.CursorId.new(x)) } else { .None }
+                additional_directories: l.folders(), mcp_servers: agents.v2.servers_of(l.setup.servers, l.info.can), system_prompt: l.system()
+            }, mut out)?
+            l.wait(move id, .Fork { session: s.clone(), cwd: cwd.clone(), at: at.clone() })
+        }
+        .Rewind { session: s, cursor } => {
+            l.leave_questions(mut c, s, mut out)?
+            let id = l.send(mut c, "session/rewind", acp.RewindSessionRequest { session_id: session(s), cursor_id: acp.CursorId.new(cursor) }, mut out)?
+            l.wait(move id, .Rewind { session: s.clone() })
+        }
+        .Rename { session: s, title } => {
+            let id = l.send(mut c, "session/set_title", acp.SetSessionTitleRequest { session_id: session(s), title: title.clone() }, mut out)?
+            l.wait(move id, .Rename { session: s.clone() })
+        }
+        .Archive { session: s, on } => {
+            let id = if on { l.send(mut c, "session/archive", acp.ArchiveSessionRequest { session_id: session(s) }, mut out)? } else {
+                l.send(mut c, "session/unarchive", acp.UnarchiveSessionRequest { session_id: session(s) }, mut out)?
+            }
+            l.wait(move id, .Archive { session: s.clone(), on })
+        }
+        .Status { session: s } => {
+            let id = l.send(mut c, "session/status", acp.SessionStatusRequest { session_id: session(s) }, mut out)?
+            l.wait(move id, .Status { session: s.clone() })
+        }
+        .Offers { cwd } => {
+            let id = l.send(mut c, "session/options", acp.SessionOptionsRequest { cwd: acp.AbsolutePath.new(cwd), additional_directories: l.folders() }, mut out)?
+            l.wait(move id, .Offers)
+        }
+        .StopTool { session: s, tool } => {
+            let id = l.send(mut c, "tool_call/cancel", acp.CancelToolCallRequest { session_id: session(s), tool_call_id: acp.ToolCallId.new(tool) }, mut out)?
+            l.wait(move id, .Stop { session: s.clone() })
+        }
+        .StopShell { session: s, shell } => {
+            let id = l.send(mut c, "terminal/cancel", acp.CancelTerminalRequest { session_id: session(s), terminal_id: acp.TerminalId.new(shell) }, mut out)?
+            l.wait(move id, .Stop { session: s.clone() })
+        }
+        .Fill { request, answer } => {
+            let at = l.questions.find_index(|q| q.request == request && q.form)
+            if at is .Some(i) {
+                let q = l.questions.remove(i) ?? return
+                c.reply(q.id, agents.v2.form_answer(answer))?
+                l.note(.Sent, "answer ${q.id}", mut out)
+                if q.session.len() > 0 { out.push(.Update { session: q.session.clone(), update: .PermissionGone { request } }) } else { out.push(.FormGone { request }) }
+            }
+        }
+        .SignOut => {
+            let id = l.send(mut c, "auth/logout", acp.LogoutAuthRequest {}, mut out)?
+            l.wait(move id, .SignOut)
+        }
+        .Account => {
+            let id = l.send(mut c, "auth/status", acp.AuthStatusRequest {}, mut out)?
+            l.wait(move id, .Account)
+        }
+        .Quota => {
+            let id = l.send(mut c, "quota/status", acp.QuotaStatusRequest {}, mut out)?
+            l.wait(move id, .Quota)
+        }
+        .Providers => {
+            let id = l.send(mut c, "providers/list", acp.ListProvidersRequest {}, mut out)?
+            l.wait(move id, .Providers)
+        }
+        .SetProvider { id: provider, kind, address, headers } => {
+            // The headers may hold keys, so the log is not told them.
+            let id = if address.len() == 0 { c.send("providers/disable", acp.DisableProviderRequest { provider_id: acp.ProviderId.new(provider) })? } else {
+                let all: Map<str, str> = Map.new()
+                for (k, v) in headers { all.insert(k.clone(), v.clone()) }
+                c.send("providers/set", acp.SetProviderRequest {
+                    provider_id: acp.ProviderId.new(provider), api_type: agents.v2.protocol_of(kind), base_url: address.clone(), headers: if headers.len() > 0 { .Some(all) } else { .None }
+                })?
+            }
+            l.note(.Sent, "providers/set $id $provider", mut out)
+            l.wait(move id, .SetProvider)
         }
         .Cancel { session: s } => {
             if old { c.notify("session/cancel", acp.v1.CancelNotification { session_id: old_session(s) })? } else {
@@ -168,15 +359,15 @@ pub fn Link.tell(mut l: Link, mut c: acp.Client, r: Request, mut out: Vec<Event>
         }
         .Close { session: s } => {
             l.leave_questions(mut c, s, mut out)?
-            let id: jsonrpc.Id = if old { c.send("session/close", acp.v1.CloseSessionRequest { session_id: old_session(s) })? } else {
-                c.send("session/close", acp.CloseSessionRequest { session_id: session(s) })?
+            let id: jsonrpc.Id = if old { l.send(mut c, "session/close", acp.v1.CloseSessionRequest { session_id: old_session(s) }, mut out)? } else {
+                l.send(mut c, "session/close", acp.CloseSessionRequest { session_id: session(s) }, mut out)?
             }
             l.wait(move id, .Close { session: s.clone() })
         }
         .Delete { session: s } => {
             l.leave_questions(mut c, s, mut out)?
-            let id: jsonrpc.Id = if old { c.send("session/delete", acp.v1.DeleteSessionRequest { session_id: old_session(s) })? } else {
-                c.send("session/delete", acp.DeleteSessionRequest { session_id: session(s) })?
+            let id: jsonrpc.Id = if old { l.send(mut c, "session/delete", acp.v1.DeleteSessionRequest { session_id: old_session(s) }, mut out)? } else {
+                l.send(mut c, "session/delete", acp.DeleteSessionRequest { session_id: session(s) }, mut out)?
             }
             l.wait(move id, .Delete { session: s.clone() })
         }
@@ -188,10 +379,10 @@ pub fn Link.tell(mut l: Link, mut c: acp.Client, r: Request, mut out: Vec<Event>
                 out.push(.Update { session: s.clone(), update: .PermissionGone { request } })
             }
         }
-        .SetOption { session: s, id: option, value } => l.set_option(mut c, s, option, value)?
+        .SetOption { session: s, id: option, value } => l.set_option(mut c, s, option, value, mut out)?
         .SignIn { method } => {
-            let id: jsonrpc.Id = if old { c.send("authenticate", acp.v1.AuthenticateRequest { method_id: acp.v1.AuthMethodId { value: method.clone() } })? } else {
-                c.send("auth/login", acp.LoginAuthRequest { method_id: acp.AuthMethodId { value: method.clone() } })?
+            let id: jsonrpc.Id = if old { l.send(mut c, "authenticate", acp.v1.AuthenticateRequest { method_id: acp.v1.AuthMethodId { value: method.clone() } }, mut out)? } else {
+                l.send(mut c, "auth/login", acp.LoginAuthRequest { method_id: acp.AuthMethodId { value: method.clone() } }, mut out)?
             }
             l.wait(move id, .SignIn)
         }
@@ -200,34 +391,34 @@ pub fn Link.tell(mut l: Link, mut c: acp.Client, r: Request, mut out: Vec<Event>
 }
 
 /// `true` and `false` are sent as a switch; no choice of a list is called that in practice.
-priv fn Link.set_option(mut l: Link, mut c: acp.Client, s: str, option: str, value: str) fails { std.sys.IoError } {
+priv fn Link.set_option(mut l: Link, mut c: acp.Client, s: str, option: str, value: str, mut out: Vec<Event>) fails { std.sys.IoError } {
     let switch = value == "true" || value == "false"
     if l.info.protocol != 1 {
-        let id = c.send("session/set_config_option", acp.SetSessionConfigOptionRequest {
+        let id = l.send(mut c, "session/set_config_option", acp.SetSessionConfigOptionRequest {
             session_id: session(s), config_id: acp.SessionConfigId { value: option.clone() }
             kind: if switch { .Boolean(value == "true") } else { .Id(acp.SessionConfigValueId { value: value.clone() }) }
-        })?
+        }, mut out)?
         l.wait(move id, .Option { session: s.clone() })
         return
     }
     if option == agents.v1.MODE {
-        let id = c.send("session/set_mode", acp.v1.SetSessionModeRequest {
+        let id = l.send(mut c, "session/set_mode", acp.v1.SetSessionModeRequest {
             session_id: old_session(s), mode_id: acp.v1.SessionModeId { value: value.clone() }
-        })?
+        }, mut out)?
         l.wait(move id, .Mode { session: s.clone(), value: value.clone() })
         return
     }
-    let id = c.send("session/set_config_option", acp.v1.SetSessionConfigOptionRequest {
+    let id = l.send(mut c, "session/set_config_option", acp.v1.SetSessionConfigOptionRequest {
         session_id: old_session(s), config_id: acp.v1.SessionConfigId { value: option.clone() }
         kind: if switch { .Boolean(value == "true") } else { .ValueId(acp.v1.SessionConfigValueId { value: value.clone() }) }
-    })?
+    }, mut out)?
     l.wait(move id, .Option { session: s.clone() })
 }
 
 /// Tells the agent that nobody will answer what it still asks in session `s`; it may wait for that.
 priv fn Link.leave_questions(mut l: Link, mut c: acp.Client, s: str, mut out: Vec<Event>) fails { std.sys.IoError } {
     for q in l.take_questions(s) {
-        l.choose(mut c, q.id, .None)?
+        if q.form { c.reply(q.id, agents.v2.form_answer(.Cancel))? } else { l.choose(mut c, q.id, .None)? }
         out.push(.Update { session: s.clone(), update: .PermissionGone { request: q.request } })
     }
 }
@@ -259,8 +450,36 @@ priv fn Link.take_questions(mut l: Link, s: str) -> Vec<Question> {
 
 /// What `e` means here, added to `out`.
 pub fn Link.hear(mut l: Link, mut c: acp.Client, e: acp.ClientEvent, mut out: Vec<Event>) fails { std.sys.IoError } {
+    l.log_heard(e, mut out)
     match e {
-        .Note(.Update(n)) => if agents.v2.update_of(n.update) is .Some(u) { out.push(.Update { session: n.session_id.value.clone(), update: u }) }
+        .Note(.Update(n)) => for u in agents.v2.updates_of(n.update) { out.push(.Update { session: n.session_id.value.clone(), update: u.clone() }) }
+        .Note(.ElicitationComplete(n)) => {
+            let id = n.elicitation_id.value.clone()
+            out.push(.PageDone { id })
+        }
+        .Note(.AuthStatusUpdate(n)) => out.push(.Account(agents.v2.account_of(n.state, n.accounts)))
+        .Note(.QuotaStatusUpdate(n)) => out.push(.Quota(agents.v2.quota_of(n.pools)))
+        // The agent does not want to know any more.
+        .Note(.CancelRequest(n)) => if l.questions.find_index(|q| q.id == n.request_id) is .Some(i) {
+            let q = l.questions.remove(i) ?? return
+            c.reject(q.id, jsonrpc.RpcError.new(acp.ErrorCode.REQUEST_CANCELLED, "cancelled"))?
+            if q.session.len() > 0 { out.push(.Update { session: q.session.clone(), update: .PermissionGone { request: q.request } }) } else { out.push(.FormGone { request: q.request }) }
+        }
+        .Call { id, call: .ElicitationCreate(r) } => {
+            l.asked += 1
+            let s = match r.kind {
+                .Form(f) => if f.r#scope is .Session(x) { x.session_id.value.clone() } else { "" }
+                .Url(u) => if u.r#scope is .Session(x) { x.session_id.value.clone() } else { "" }
+                .Other(_) => ""
+            }
+            let .Some(f) = agents.v2.form_of(l.asked, r) else {
+                // Nobody could fill it in here.
+                c.reply(id, agents.v2.form_answer(.Decline))?
+                return
+            }
+            l.questions.push(Question { request: l.asked, id: id.clone(), session: s.clone(), form: true })
+            if s.len() > 0 { out.push(.Update { session: s, update: .Form(f) }) } else { out.push(.Form(f)) }
+        }
         .V1Note(.Update(n)) => l.old_update(n, mut out)
         .Call { id, call: .RequestPermission(r) } => {
             l.asked += 1
@@ -286,6 +505,29 @@ pub fn Link.hear(mut l: Link, mut c: acp.Client, e: acp.ClientEvent, mut out: Ve
     }
 }
 
+/// The names of what is heard; requests and answers with what is in them.
+priv fn Link.log_heard(l: Link, e: acp.ClientEvent, mut out: Vec<Event>) {
+    match e {
+        .Reply(r) => match r.outcome {
+            .Result { raw } => l.note(.Got, "answer ${r.id} $raw", mut out)
+            .Error(x) => l.note(.Got, "error ${r.id} ${x.code} ${x.message}", mut out)
+        }
+        .Note(.Update(n)) => l.note(.Got, "session/update ${std.json.encode(n)}", mut out)
+        .Note(.AuthStatusUpdate(n)) => l.note(.Got, "auth/status_update ${std.json.encode(n)}", mut out)
+        .Note(.QuotaStatusUpdate(n)) => l.note(.Got, "quota/status_update ${std.json.encode(n)}", mut out)
+        .Note(.ElicitationComplete(n)) => l.note(.Got, "elicitation/complete ${std.json.encode(n)}", mut out)
+        .Note(.CancelRequest(n)) => l.note(.Got, "$$/cancel_request ${n.request_id}", mut out)
+        .Note(.Ext { method, params }) => l.note(.Got, "$method ${std.json.encode(params)}", mut out)
+        .V1Note(.Update(n)) => l.note(.Got, "session/update ${std.json.encode(n)}", mut out)
+        .Call { id, call: .RequestPermission(r) } => l.note(.Got, "session/request_permission $id ${std.json.encode(r)}", mut out)
+        .Call { id, call: .ElicitationCreate(r) } => l.note(.Got, "elicitation/create $id ${std.json.encode(r)}", mut out)
+        .V1Call { id, call: .RequestPermission(r) } => l.note(.Got, "session/request_permission $id ${std.json.encode(r)}", mut out)
+        .Call { id, .. } | .V1Call { id, .. } => l.note(.Got, "a request that is not known here, $id", mut out)
+        .Invalid { method, problem } => l.note(.Got, "$method that could not be read: $problem", mut out)
+        .Note(_) | .V1Note(_) => {}
+    }
+}
+
 priv fn Link.old_update(mut l: Link, n: acp.v1.SessionNotification, mut out: Vec<Event>) {
     let s = n.session_id.value.clone()
     let i = l.old_of(s)
@@ -304,27 +546,44 @@ priv fn Ask.doing(a: Ask) -> Doing {
         .Delete { .. } => .Delete
         .Option { .. } | .Mode { .. } => .SetOption
         .SignIn => .SignIn
+        .Fork { .. } => .Fork
+        .Rewind { .. } => .Rewind
+        .Rename { .. } => .Rename
+        .Archive { .. } => .Archive
+        .Status { .. } => .Status
+        .Offers => .Offers
+        .Stop { .. } => .Stop
+        .SignOut => .SignOut
+        .Account => .SignIn
+        .Quota => .Quota
+        .Providers | .SetProvider => .Providers
     }
 }
 
 priv fn Ask.session(a: Ask) -> Option<str> {
     match a {
-        .Load { session: s, .. } | .Prompt { session: s } | .Close { session: s } | .Delete { session: s }
+        .Load { session: s, .. } | .Prompt { session: s, .. } | .Fork { session: s, .. } | .Rewind { session: s } | .Rename { session: s } | .Archive { session: s, .. } | .Status { session: s } | .Stop { session: s } | .Close { session: s } | .Delete { session: s }
             | .Option { session: s } | .Mode { session: s, .. } => .Some(s.clone())
-        .New { .. } | .List { .. } | .SignIn => .None
+        .New { .. } | .List { .. } | .SignIn | .Offers | .SignOut | .Account | .Quota | .Providers | .SetProvider => .None
     }
 }
 
 priv fn Link.answered(mut l: Link, r: jsonrpc.Response, mut out: Vec<Event>) {
     let .Some(i) = l.waiting.find_index(|w| w.id == r.id) else { return }
     let w = l.waiting.remove(i) ?? return
-    if w.ask is .Prompt { session: s } && l.info.protocol == 1 {
+    if w.ask is .Prompt { session: s, .. } && l.info.protocol == 1 {
         let at = l.old_of(s)
         l.old[at].turn = false
     }
     match r.outcome {
         .Error { error: e } => {
-            let why: str = if e.data is .Some(d) { "${e.message} ($d)" } else { e.message.clone() }
+            // What nobody asked for by hand needs no complaint; it is in the log.
+            if w.ask is .Account | .Quota { return }
+            if w.ask is .Prompt { session: s, key: .Some(key) } {
+                out.push(.Update { session: s.clone(), update: .Withdrawn { key } })
+                if e.code == acp.ErrorCode.REQUEST_CANCELLED { return }
+            }
+            let why = reason(e)
             out.push(.Failed { doing: w.ask.doing(), session: w.ask.session(), error: move why, sign_in: e.code == acp.ErrorCode.AUTHENTICATION_REQUIRED })
         }
         .Result { raw } => {
@@ -334,6 +593,22 @@ priv fn Link.answered(mut l: Link, r: jsonrpc.Response, mut out: Vec<Event>) {
             }
         }
     }
+}
+
+/// An error for a person to read.
+priv fn reason(e: jsonrpc.RpcError) -> str {
+    let more: str = if e.data is .Some(d) { " ($d)" } else { "" }
+    if e.code == acp.ErrorCode.OVERLOADED { return "the agent is overloaded, try again later: ${e.message}" }
+    if e.code != acp.ErrorCode.QUOTA_EXCEEDED { return "${e.message}$more" }
+    let out = "the quota is used up: ${e.message}"
+    if e.data is .Some(d) {
+        let known: Result<acp.QuotaExceededErrorData, std.json.Bad> = try std.json.decode("$d")
+        if known is .Ok(q) {
+            if q.pool_id is .Some(p) { out.push(", ${p.value}") }
+            if q.resets_at is .Some(at) { out.push(", it resets at $at") }
+        }
+    }
+    out
 }
 
 priv fn Link.result(mut l: Link, ask: Ask, raw: str, mut out: Vec<Event>) fails { std.json.Bad } {
@@ -377,16 +652,16 @@ priv fn Link.result(mut l: Link, ask: Ask, raw: str, mut out: Vec<Event>) fails 
             out.push(.Listed {
                 first, more: if r.next_cursor is .Some(m) { .Some(m.value.clone()) } else { .None }
                 sessions: [SessionInfo {
-                    id: x.session_id.value.clone(), cwd: x.cwd.value.clone(), title: x.title.clone(), updated: x.updated_at.clone()
+                    id: x.session_id.value.clone(), cwd: x.cwd.value.clone(), title: x.title.clone(), updated: x.updated_at.clone(), archived: x.archived == .Some(true)
                 } for x in r.sessions]
             })
         }
-        .Prompt { session: s } => if old {
+        .Prompt { session: s, key } => if old {
             let r: acp.v1.PromptResponse = std.json.decode(raw)?
             out.push(.Update { session: s.clone(), update: .State(.Idle { stop: agents.v1.stop_of(r.stop_reason) }) })
         } else {
             let r: acp.PromptResponse = std.json.decode(raw)?
-            out.push(.Update { session: s.clone(), update: .Accepted { message: r.message_id.value.clone() } })
+            out.push(.Update { session: s.clone(), update: .Accepted { message: r.message_id.value.clone(), key } })
         }
         .Close { session: s } => {
             l.old.retain(|o| o.session != s)
@@ -404,5 +679,41 @@ priv fn Link.result(mut l: Link, ask: Ask, raw: str, mut out: Vec<Event>) fails 
         }
         .Mode { session: s, value } => out.push(.Update { session: s.clone(), update: .OptionSet { id: agents.v1.MODE, value: value.clone() } })
         .SignIn => out.push(.Connected(l.info.clone()))
+        .Fork { session: s, cwd, at } => {
+            let r: acp.ForkSessionResponse = std.json.decode(raw)?
+            out.push(.Forked {
+                session: r.session_id.value.clone(), from: s.clone(), cwd: cwd.clone(), at: at.clone()
+                options: agents.v2.options_of(r.config_options), commands: agents.v2.commands_of(r.available_commands)
+            })
+        }
+        .Rename { session: s } => {
+            let r: acp.SetSessionTitleResponse = std.json.decode(raw)?
+            out.push(.Update { session: s.clone(), update: .Title(.Set(r.title.clone())) })
+        }
+        .Archive { session: s, on } => out.push(.Archived { session: s.clone(), on })
+        .Status { session: s } => {
+            let r: acp.SessionStatusResponse = std.json.decode(raw)?
+            let doing = if r.state is .Some(x) && agents.v2.activity_of(x) is .Some(a) { match a { .Running => ", working", .Asking => ", waits for an answer", .Idle { .. } => ", idle" } } else { "" }
+            out.push(.Status { session: s.clone(), text: "${match r.status { .Open => "open", .Saved => "saved", .Unrecognized(o) => o.clone() }}$doing" })
+        }
+        .Offers => {
+            let r: acp.SessionOptionsResponse = std.json.decode(raw)?
+            out.push(.Offers { options: agents.v2.options_of(r.config_options), commands: agents.v2.commands_of(r.available_commands) })
+        }
+        .SignOut => out.push(.Account(Account { signed_in: .Some(false) }))
+        .Account => {
+            let r: acp.AuthStatusResponse = std.json.decode(raw)?
+            out.push(.Account(agents.v2.account_of(r.state, r.accounts)))
+        }
+        .Quota => {
+            let r: acp.QuotaStatusResponse = std.json.decode(raw)?
+            out.push(.Quota(agents.v2.quota_of(r.pools)))
+        }
+        .Providers => {
+            let r: acp.ListProvidersResponse = std.json.decode(raw)?
+            out.push(.Providers(agents.v2.providers_of(r.providers)))
+        }
+        // `session_rewound` says what is gone.
+        .Rewind { .. } | .Stop { .. } | .SetProvider => {}
     }
 }

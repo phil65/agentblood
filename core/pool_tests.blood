@@ -20,7 +20,7 @@ fn working() -> agents.Pool {
 fn prompts(orders: Vec<agents.Order>) -> str {
     let out: Vec<str> = Vec.new()
     for o in orders {
-        if o is .Tell { request: .Prompt { text, .. }, .. } { out.push(text.clone()) }
+        if o is .Tell { request: .Prompt { prompt: x, .. }, .. } { out.push(x.text.clone()) }
         if o is .Tell { request: .Cancel { .. }, .. } { out.push("<cancel>") }
     }
     std.text.join(out, " ")
@@ -41,7 +41,7 @@ test "a prompt while a turn runs waits for its end" {
     let _ = p.prompt(0, "two")
     let _ = p.prompt(0, "  ")
     assert prompts(p.take_orders()) == "one"
-    say(mut p, .Accepted { message: "u" })
+    say(mut p, .Accepted { message: "u", key: .None })
     say(mut p, .State(.Idle { stop: .None }))
     assert prompts(p.take_orders()) == "two" && p.open[0].thread.entries.len() == 2
 }
@@ -99,7 +99,7 @@ test "closing keeps the right session in view" {
 test "other sessions are marked when something happens in them" {
     let p = working()
     p.hear(agents.Heard { agent: 1, events: [.Opened { session: "t", cwd: "/w", title: .None, options: Vec.new(), commands: Vec.new() }] })
-    say(mut p, .Notice { text: "x" })
+    say(mut p, .Notice { text: "x", level: .Fine })
     assert p.open[0].unread && !p.open[1].unread
     p.look(0)
     assert !p.open[0].unread
@@ -107,7 +107,7 @@ test "other sessions are marked when something happens in them" {
 
 test "events of an unknown agent are nobody's" {
     let p = working()
-    p.hear(agents.Heard { agent: 9, events: [.Update { session: "s", update: .Notice { text: "x" } }] })
+    p.hear(agents.Heard { agent: 9, events: [.Update { session: "s", update: .Notice { text: "x", level: .Fine } }] })
     assert p.open[0].thread.entries.len() == 0
 }
 
@@ -147,7 +147,7 @@ test "a session closed while it loads stays closed" {
     p.hear(agents.Heard { agent: 1, events: [.Loading { session: "t", cwd: "/w", title: .None }] })
     p.close(1)
     let opened: agents.Event = .Opened { session: "t", cwd: "/w", title: .None, options: Vec.new(), commands: Vec.new() }
-    p.hear(agents.Heard { agent: 1, events: [opened.clone(), .Closed { session: "t", deleted: false }, .Update { session: "t", update: .Notice { text: "x" } }] })
+    p.hear(agents.Heard { agent: 1, events: [opened.clone(), .Closed { session: "t", deleted: false }, .Update { session: "t", update: .Notice { text: "x", level: .Fine } }] })
     assert p.open.len() == 1 && p.open[0].thread.session == "s"
 }
 
@@ -166,8 +166,51 @@ test "a prompt that is accepted after its turn does not count for the next" {
     let _ = p.prompt(0, "two")
     say(mut p, .State(.Running))
     say(mut p, .State(.Idle { stop: .None }))
-    say(mut p, .Accepted { message: "u1" })
-    say(mut p, .Accepted { message: "u2" })
+    say(mut p, .Accepted { message: "u1", key: .None })
+    say(mut p, .Accepted { message: "u2", key: .None })
     let t = p.open[0].thread
     assert t.entries.len() == 2 && t.entries[0].id == "" && t.entries[1].id == "u2" && t.is_running()
+}
+
+test "a subagent's session belongs to its parent, and goes with it" {
+    let p = working()
+    // Its own updates may come first.
+    p.hear(agents.Heard { agent: 1, events: [.Update { session: "k", update: .Chunk { role: .Agent, message: "m", text: "hi" } }] })
+    say(mut p, .Child(agents.ChildPatch { session: "k", title: .Set("Helper") }))
+    assert p.open.len() == 2 && p.children(0) == [1] && p.open[1].thread.title == .Some("Helper")
+    assert p.open[0].thread.entries[0].kind is .Child
+    p.close(0)
+    assert p.open.len() == 0 && p.current.is_none()
+}
+
+test "a fork is looked at, with the history before its point" {
+    let p = working()
+    let _ = p.prompt(0, "one")
+    say(mut p, .Accepted { message: "u", key: .None })
+    say(mut p, .State(.Idle { stop: .None }))
+    let _ = p.take_orders()
+    p.fork(0, .None)
+    assert p.take_orders()[0] is .Tell { request: .Fork { session: s, .. }, .. } && s == "s"
+    p.hear(agents.Heard { agent: 1, events: [.Forked { session: "f", from: "s", cwd: "/w", at: .None, options: Vec.new(), commands: Vec.new() }] })
+    assert p.current == .Some(1) && p.open[1].thread.entries.len() == 1
+}
+
+test "an agent that is started again loads its session" {
+    let p = working()
+    p.agents[0].state = .Ready(agents.AgentInfo { name: "A", version: "1", protocol: 2, can: agents.Abilities { load: true } })
+    let _ = p.prompt(0, "one")
+    let _ = p.take_orders()
+    p.restart(0)
+    let o = p.take_orders()
+    assert o[0] is .Tell { request: .Disconnect, .. } && o[1] is .Start { agent: 2, .. } && p.open.len() == 0
+    p.hear(agents.Heard { agent: 2, events: [.Connected(agents.AgentInfo { name: "A", version: "1", protocol: 2, can: agents.Abilities { load: true } })] })
+    assert p.take_orders()[0] is .Tell { agent: 2, request: .Load { session: s, .. } } && s == "s"
+}
+
+test "an agent with its own login gets no keys" {
+    let p = agents.Profile { id: "a", name: "A", use_login: true, drop_env: ["PROXY"], env: Map.new() }
+    let e = p.environment([("ANTHROPIC_API_KEY", "k"), ("CLAUDE_CODE_OAUTH_TOKEN", "t"), ("OPENAI_BASE_URL", "u"), ("PROXY", "x"), ("HOME", "/h")])
+    assert e == ["CLAUDE_CODE_OAUTH_TOKEN=t", "HOME=/h"]
+    let q = agents.Profile { id: "a", name: "A" }
+    assert q.environment([("ANTHROPIC_API_KEY", ""), ("B", "")]) == ["B="]
 }

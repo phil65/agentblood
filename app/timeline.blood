@@ -41,8 +41,8 @@ priv fn row(mut v: ui.View<Msg>, s: State, t: agents.Thread, r: agents.Row, widt
     }
     let e = t.entries[r.first]
     match e.kind {
-        .User => v.col("user", ui.Box { style: v.style(card(k.raised, 14.0, 11.0)) }) { mut v => prose(mut v, "text", e.text, width - 28.0, k.text) }
-        .Agent => prose(mut v, "text", e.text, width, k.text)
+        .User => v.col("user", ui.Box { style: v.style(card(k.raised, 14.0, 11.0)) }) { mut v => prose(mut v, "text", e.words(), width - 28.0, k.text) }
+        .Agent => prose(mut v, "text", e.words(), width, k.text)
         .Thought => {
             let open = s.is_unfolded(r.key)
             head(mut v, r.key, k.faint, "Thought", if open { "" } else { agents.first_line(e.text, 90) }, "", open)
@@ -52,6 +52,11 @@ priv fn row(mut v: ui.View<Msg>, s: State, t: agents.Thread, r: agents.Row, widt
         .Compaction => head(mut v, r.key, k.faint, "Context compacted", e.status, "", false)
         .Notice => boxed(mut v, e.text, width, k.warn)
         .Error => boxed(mut v, e.text, width, k.bad)
+        .Child => {
+            let c = t.children[e.tool]
+            head(mut v, r.key, if c.activity is .Idle { .. } { k.good } else { k.accent }, "Subagent", agents.first_line(c.title, 90), "", false)
+        }
+        .Letter => boxed(mut v, e.words(), width, k.muted)
     }
 }
 
@@ -85,7 +90,7 @@ priv fn tool(mut v: ui.View<Msg>, s: State, of: agents.Thread, t: agents.Tool, w
     let key = "t:${t.id}"
     let open = s.is_unfolded(key)
     let mark = match t.status {
-        .Pending | .Running => k.accent
+        .Pending | .Running | .Paused => k.accent
         .Done => k.good
         .Failed => k.bad
         .Cancelled => k.faint
@@ -109,6 +114,7 @@ priv fn tool(mut v: ui.View<Msg>, s: State, of: agents.Thread, t: agents.Tool, w
                         if x.ended is .Some(how) { v.text("ended", how, v.style(words(SMALL, ui.FACE_REGULAR, k.faint))) }
                     }
                     .Session { id } => v.text("session", "Subagent $id", v.style(words(SMALL, ui.FACE_REGULAR, k.faint)))
+                    .Part(p) => v.text("part", p.label(), v.style(words(SMALL, ui.FACE_REGULAR, k.faint)))
                     .Other { kind } => v.text("other", "Cannot show $kind", v.style(words(SMALL, ui.FACE_REGULAR, k.faint)))
                 }
             }

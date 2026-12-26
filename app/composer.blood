@@ -55,7 +55,7 @@ priv fn queue(mut v: ui.View<Msg>, q: agents.Queue, k: Ink) {
     if q.urgent is .Some(u) {
         v.row("urgent", ui.Box { gap: 8.0, align: .Center, style: v.style(card(k.raised, 12.0, 6.0)) }) { mut v =>
             v.text("what", "Sending", v.style(words(SMALL, ui.FACE_MEDIUM, k.accent)))
-            v.text("text", agents.first_line(u.text, 80), v.style(words(BODY, ui.FACE_REGULAR, k.muted)))
+            v.text("text", agents.first_line(u.prompt.text, 80), v.style(words(BODY, ui.FACE_REGULAR, k.muted)))
             v.space()
             v.button_styled("away", "Remove", quiet(mut v, k), .Unqueue { id: u.id })
         }
@@ -63,7 +63,7 @@ priv fn queue(mut v: ui.View<Msg>, q: agents.Queue, k: Ink) {
     for w in q.waiting {
         v.row("w${w.id}", ui.Box { gap: 8.0, align: .Center, style: v.style(card(k.raised, 12.0, 6.0)) }) { mut v =>
             v.text("what", if q.paused { "Held" } else { "Next" }, v.style(words(SMALL, ui.FACE_MEDIUM, k.faint)))
-            v.text("text", agents.first_line(w.text, 80), v.style(words(BODY, ui.FACE_REGULAR, k.muted)))
+            v.text("text", agents.first_line(w.prompt.text, 80), v.style(words(BODY, ui.FACE_REGULAR, k.muted)))
             v.space()
             v.button_styled("now", "Send now", quiet(mut v, k), .Steer { id: w.id })
             v.button_styled("away", "Remove", quiet(mut v, k), .Unqueue { id: w.id })

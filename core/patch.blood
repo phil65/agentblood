@@ -12,7 +12,7 @@ pub fn pretty(v: std.json.Value) -> str {
 }
 
 /// A [[Block.Diff]] from a unified diff, without the lines before its first hunk.
-pub fn patch_block(path: str, patch: str) -> Block {
+pub fn patch_block(path: str, how: str, patch: str) -> Block {
     let lines = patch.lines()
     let from: u64 = 0
     for i in 0..lines.len() { if lines[i].starts_with("@@") { from = i; break } }
@@ -25,7 +25,7 @@ pub fn patch_block(path: str, patch: str) -> Block {
         kept.push(l)
         kept.push("\n")
     }
-    .Diff { path: path.clone(), patch: move kept, added, removed }
+    .Diff { path: path.clone(), how: how.clone(), patch: move kept, added, removed }
 }
 
 /// A [[Block.Diff]] between two texts.
@@ -45,7 +45,7 @@ pub fn diff_block(path: str, old: str, new: str) -> Block {
             }
         }
     }
-    .Diff { path: path.clone(), patch: move out, added: stats.added, removed: stats.deleted }
+    .Diff { path: path.clone(), how: if old.len() == 0 { "Added" } else { "Modified" }, patch: move out, added: stats.added, removed: stats.deleted }
 }
 
 /// The line at `i`, or nothing past the end: a text's last empty line counts in a diff only.

@@ -19,13 +19,32 @@ pub enum Event {
     Closed { session: str, deleted: bool }
     /// Something about an open session.
     Update { session: str, update: Update }
+    /// `session` goes on in a new one, from [[Cursor]] `at` or from its end.
+    Forked { session: str, from: str, cwd: str, at: Option<str>, options: Vec<ConfigOption>, commands: Vec<Command> }
+    /// A form that belongs to no session.
+    Form(Form)
+    /// The form is settled without an answer from here.
+    FormGone { request: u64 }
+    /// What was to be done at a page is done.
+    PageDone { id: str }
+    Account(Account)
+    Quota(Vec<QuotaPool>)
+    Providers(Vec<Provider>)
+    /// A session was put into the archive, or taken out of it.
+    Archived { session: str, on: bool }
+    /// How a session stands, in words.
+    Status { session: str, text: str }
+    /// What a new session would offer.
+    Offers { options: Vec<ConfigOption>, commands: Vec<Command> }
+    /// Something for the log.
+    Log(LogLine)
     /// A request the agent refused.
     Failed { doing: Doing, session: Option<str>, error: str, sign_in: bool }
 }
 
 /// What a request was for.
 @derive(std.Copy, std.Eq, std.Show)
-pub enum Doing { Start, Load, List, Prompt, Close, Delete, SetOption, SignIn, Read }
+pub enum Doing { Start, Load, List, Prompt, Close, Delete, SetOption, SignIn, Read, Fork, Rewind, Rename, Archive, Status, Stop, SignOut, Quota, Providers, Offers }
 
 /// As in "Could not …".
 pub fn Doing.words(d: Doing) -> str {
@@ -39,6 +58,16 @@ pub fn Doing.words(d: Doing) -> str {
         .SetOption => "change the option"
         .SignIn => "sign in"
         .Read => "read what the agent sent"
+        .Fork => "fork the session"
+        .Rewind => "rewind the session"
+        .Rename => "rename the session"
+        .Archive => "archive the session"
+        .Status => "get the session's status"
+        .Stop => "stop that"
+        .SignOut => "sign out"
+        .Quota => "get the quota"
+        .Providers => "reach the providers"
+        .Offers => "get the options"
     }
 }
 
@@ -46,10 +75,14 @@ pub fn Doing.words(d: Doing) -> str {
 pub enum Update {
     /// More text at the end of a message.
     Chunk { role: Role, message: str, text: str }
+    /// More of a message that is no text.
+    Part { role: Role, message: str, part: Part }
     /// All of a message.
-    Text { role: Role, message: str, text: std.FieldPatch<str> }
-    /// The agent took the prompt sent last, under this ID.
-    Accepted { message: str }
+    Text { role: Role, message: str, text: std.FieldPatch<str>, parts: Vec<Placed> }
+    /// The agent took a prompt, under this ID. `key` names it if it was sent into a running turn.
+    Accepted { message: str, key: Option<u64> }
+    /// A prompt that was sent into a running turn will not be taken.
+    Withdrawn { key: u64 }
     Tool(ToolPatch)
     /// More content of a tool call.
     ToolBlock { id: str, block: Block }
@@ -57,6 +90,8 @@ pub enum Update {
     /// More output of a command.
     ShellOutput { id: str, bytes: Vec<u8> }
     State(Activity)
+    /// What goes on while no turn runs, or beside it.
+    Background(Vec<str>)
     Plan(Plan)
     PlanGone { id: str }
     Options(Vec<ConfigOption>)
@@ -65,12 +100,26 @@ pub enum Update {
     Commands(Vec<Command>)
     Title(std.FieldPatch<str>)
     Usage { used: std.FieldPatch<u64>, size: std.FieldPatch<u64>, cost: std.FieldPatch<Cost> }
+    /// The tokens of one call of a model.
+    Tokens(Tokens)
+    /// All tokens of the session, and those by model.
+    AllTokens(std.FieldPatch<(Tokens, Vec<(str, Tokens)>)>)
+    /// Prompts the agent proposes to send next.
+    Suggestions(Vec<str>)
+    Cursor(CursorPatch)
+    /// Everything after the cursor is gone.
+    Rewound { cursor: str }
+    Child(ChildPatch)
+    /// A message between sessions.
+    Letter { id: str, from: std.FieldPatch<str>, to: std.FieldPatch<str>, text: std.FieldPatch<str>, parts: Vec<Placed> }
+    LetterChunk { id: str, text: str }
+    Form(Form)
     Compaction { id: str, status: std.FieldPatch<str>, summary: std.FieldPatch<str>, error: std.FieldPatch<str> }
     CompactionChunk { id: str, text: str }
     Permission(Permission)
     /// The question is settled without an answer from here.
     PermissionGone { request: u64 }
-    Notice { text: str }
+    Notice { text: str, level: Level }
     Error { text: str }
     /// All of a loaded session's history has arrived.
     Replayed
@@ -94,8 +143,7 @@ pub struct AgentInfo {
     pub version: str
     pub protocol: u16
     pub can: Abilities = Abilities {}
-    /// Ways to sign in, as `(id, name)`.
-    pub sign_in: Vec<(str, str)> = Vec.new()
+    pub sign_in: Vec<SignIn> = Vec.new()
 }
 
 @derive(std.Copy, std.Eq)
@@ -104,6 +152,60 @@ pub struct Abilities {
     pub load: bool = false
     pub delete: bool = false
     pub close: bool = false
+    pub fork: bool = false
+    pub archive: bool = false
+    pub status: bool = false
+    pub offers: bool = false
+    pub rename: bool = false
+    /// What prompts may hold besides text and links.
+    pub images: bool = false
+    pub audio: bool = false
+    pub files: bool = false
+    pub skills: bool = false
+    pub steer: bool = false
+    pub queue: bool = false
+    /// What sessions may be started with.
+    pub folders: bool = false
+    pub system: bool = false
+    pub override: bool = false
+    pub mcp_stdio: bool = false
+    pub mcp_http: bool = false
+    pub account: bool = false
+    pub quota: bool = false
+    pub providers: bool = false
+}
+
+/// A line of the log: what went to the agent, what came from it, and what it wrote to stderr.
+@derive(std.Eq)
+pub struct LogLine { pub kind: LogKind, pub text: str }
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum LogKind { Sent, Got, Stderr }
+
+/// A point of a session that it can be forked at or rewound to.
+@derive(std.Eq)
+pub struct CursorPatch {
+    pub id: str
+    pub fork: std.FieldPatch<bool> = .Unchanged
+    pub rewind: std.FieldPatch<bool> = .Unchanged
+    /// The entry it stands at, and whether before it. `.None` for the end.
+    pub anchor: Option<Anchor> = .None
+}
+
+@derive(std.Eq)
+pub struct Anchor { pub kind: AnchorKind, pub id: str, pub before: bool }
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum AnchorKind { User, Agent, Thought, Letter, Tool, Compaction }
+
+/// What changed about the session of a subagent.
+@derive(std.Eq)
+pub struct ChildPatch {
+    pub session: str
+    pub title: std.FieldPatch<str> = .Unchanged
+    pub about: std.FieldPatch<str> = .Unchanged
+    pub state: std.FieldPatch<Activity> = .Unchanged
+    pub can_stop: std.FieldPatch<bool> = .Unchanged
 }
 
 @derive(std.Eq)
@@ -112,6 +214,7 @@ pub struct SessionInfo {
     pub cwd: str
     pub title: Option<str> = .None
     pub updated: Option<str> = .None
+    pub archived: bool = false
 }
 
 /// What changed in a tool call, or all of a new one.
@@ -126,13 +229,14 @@ pub struct ToolPatch {
     pub places: std.FieldPatch<Vec<Place>> = .Unchanged
     pub input: std.FieldPatch<str> = .Unchanged
     pub output: std.FieldPatch<str> = .Unchanged
+    pub can_stop: std.FieldPatch<bool> = .Unchanged
 }
 
 @derive(std.Copy, std.Eq, std.Hash, std.Show)
 pub enum ToolKind { Read, Edit, Delete, Move, Search, Execute, Think, Fetch, SwitchMode, Other }
 
 @derive(std.Copy, std.Eq, std.Show)
-pub enum ToolStatus { Pending, Running, Done, Failed, Cancelled }
+pub enum ToolStatus { Pending, Running, Paused, Done, Failed, Cancelled }
 
 pub fn ToolStatus.is_over(s: ToolStatus) -> bool { s is .Done | .Failed | .Cancelled }
 
@@ -141,6 +245,8 @@ pub fn ToolStatus.is_over(s: ToolStatus) -> bool { s is .Done | .Failed | .Cance
 pub struct ShellPatch {
     pub id: str
     pub command: std.FieldPatch<str> = .Unchanged
+    pub cwd: std.FieldPatch<str> = .Unchanged
+    pub can_stop: std.FieldPatch<bool> = .Unchanged
     /// All of the output so far.
     pub output: std.FieldPatch<Vec<u8>> = .Unchanged
     /// How it ended, such as `exit 0`.
@@ -152,13 +258,14 @@ pub struct ShellPatch {
 pub enum Block {
     /// Markdown.
     Text(str)
-    /// A unified diff, without the lines that name the files.
-    Diff { path: str, patch: str, added: u64, removed: u64 }
+    /// A unified diff, without the lines that name the files. `how` is such as `Modified`.
+    Diff { path: str, how: str, patch: str, added: u64, removed: u64 }
+    Part(Part)
     /// The output of a command, in [[Thread.shells]].
     Terminal { id: str }
     /// The session of a subagent.
     Session { id: str }
-    /// Something this program cannot show, such as `image/png`.
+    /// Something this program does not know.
     Other { kind: str }
 }
 
@@ -166,16 +273,24 @@ pub enum Block {
 pub struct Place { pub path: str, pub line: Option<u32> = .None }
 
 @derive(std.Eq)
-pub struct Plan { pub id: str, pub steps: Vec<Step> = Vec.new(), pub text: Option<str> = .None }
+pub struct Plan { pub id: str, pub steps: Vec<Step> = Vec.new(), pub text: Option<str> = .None, pub path: Option<str> = .None }
 
 @derive(std.Eq)
-pub struct Step { pub text: str, pub status: ToolStatus }
+pub struct Step { pub text: str, pub status: ToolStatus, pub priority: Priority = .Medium }
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum Priority { High, Medium, Low }
 
 @derive(std.Eq)
 pub struct Cost { pub amount: f64, pub currency: str }
 
 @derive(std.Eq)
-pub struct Command { pub name: str, pub about: str, pub hint: Option<str> = .None }
+pub struct Command {
+    pub name: str
+    pub about: str
+    pub hint: Option<str> = .None
+    pub skill: bool = false
+}
 
 @derive(std.Eq)
 pub struct ConfigOption {
@@ -225,8 +340,28 @@ pub enum Request {
     /// Opens a session the agent keeps, with its history.
     Load { session: str, cwd: str, title: Option<str> }
     /// Asks for the sessions the agent keeps, from the start or from [[Event.Listed]]'s `more` on.
-    List { more: Option<str> }
-    Prompt { session: str, text: str }
+    /// `archived` for those in the archive as well.
+    List { more: Option<str>, archived: bool }
+    /// `key` names a prompt that is sent into a running turn.
+    Prompt { session: str, prompt: Prompt, how: Delivery, key: u64 }
+    /// Takes back a prompt that was sent into a running turn.
+    Withdraw { session: str, key: u64 }
+    Fork { session: str, cwd: str, at: Option<str> }
+    Rewind { session: str, cursor: str }
+    Rename { session: str, title: str }
+    Archive { session: str, on: bool }
+    Status { session: str }
+    /// Asks what a new session would offer.
+    Offers { cwd: str }
+    StopTool { session: str, tool: str }
+    StopShell { session: str, shell: str }
+    Fill { request: u64, answer: FormAnswer }
+    SignOut
+    Account
+    Quota
+    Providers
+    /// `address` is empty to switch the provider off.
+    SetProvider { id: str, kind: str, address: str, headers: Vec<(str, str)> }
     /// Stops the turn that is running.
     Cancel { session: str }
     Close { session: str }

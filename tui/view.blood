@@ -120,7 +120,7 @@ priv fn step_line(x: agents.Step, th: tui.Theme) -> (str, tui.Style) {
     match x.status {
         .Done => ("✔ ", tui.Style { strike: true, ..pen(th.faint) })
         .Running => ("● ", tui.Style { bold: true, ..pen(th.text) })
-        .Pending => ("○ ", pen(th.quiet))
+        .Pending | .Paused => ("○ ", pen(th.quiet))
         .Failed => ("✘ ", pen(th.danger))
         .Cancelled => ("⊘ ", tui.Style { strike: true, ..pen(th.faint) })
     }
@@ -167,8 +167,8 @@ priv fn foot(s: State, width: u64, now: u64, side: bool, th: tui.Theme) -> Vec<L
     if t.replaying { out.push(one("${spin(now)} Loading the history…", pen(th.faint))) } else if t.is_running() && t.questions.len() == 0 { out.push(Line { bits: [bit("${spin(now)} ", pen(th.link)), bit("Working  ", pen(th.quiet)), bit("Esc stops", pen(th.faint))] }) }
     if !side { for p in t.plans { if p.steps.len() > 0 { plan(mut out, p, width, th) } } }
     let q = s.pool.open[i].queue
-    if q.urgent is .Some(u) { out.push(Line { bits: [bit("Sending  ", pen(th.accent)), bit(fit(u.text, less(width, 9)), pen(th.quiet))] }) }
-    for w in q.waiting { out.push(Line { bits: [bit(if q.paused { "Held  " } else { "Next  " }, pen(th.faint)), bit(fit(w.text, less(width, 6)), pen(th.quiet))] }) }
+    if q.urgent is .Some(u) { out.push(Line { bits: [bit("Sending  ", pen(th.accent)), bit(fit(u.prompt.text, less(width, 9)), pen(th.quiet))] }) }
+    for w in q.waiting { out.push(Line { bits: [bit(if q.paused { "Held  " } else { "Next  " }, pen(th.faint)), bit(fit(w.prompt.text, less(width, 6)), pen(th.quiet))] }) }
     if s.question() is .Some(x) { question(mut out, s, x, t.questions.len(), width, th) } else { completions(mut out, s, width, th) }
     out
 }

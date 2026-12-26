@@ -30,16 +30,22 @@ pub fn Naming.of(mut n: Naming, role: agents.Role, given: Option<str>) -> str {
 /// What comes next is a new message.
 pub fn Naming.cut(mut n: Naming) { n.role = .None }
 
-pub fn text_of(b: acp.v1.ContentBlock) -> str {
+/// A block that is no text.
+priv fn part_of(b: acp.v1.ContentBlock) -> Option<agents.Part> {
     match b {
-        .Text(t) => t.text.clone()
-        .Image(i) => "[image ${i.mime_type}]"
-        .Audio(a) => "[audio ${a.mime_type}]"
-        .ResourceLink(l) => "[${l.name}](${l.uri})"
-        .Resource(_) => "[attached resource]"
-        .Other(u) => "[${u.tag}]"
+        .Text(_) => .None
+        .Image(i) => .Some(.Image { mime: i.mime_type.clone(), data: agents.v2.bytes_of(i.data), uri: i.uri.clone() })
+        .Audio(a) => .Some(.Audio { mime: a.mime_type.clone(), data: agents.v2.bytes_of(a.data) })
+        .ResourceLink(l) => .Some(.Link { name: l.name.clone(), uri: l.uri.clone(), about: l.description.clone(), mime: l.mime_type.clone(), size: .None })
+        .Resource(r) => match r.resource {
+            .TextResourceContents(x) => .Some(.File { uri: x.uri.clone(), mime: x.mime_type.clone(), text: x.text.clone() })
+            .BlobResourceContents(x) => .Some(.Blob { uri: x.uri.clone(), mime: x.mime_type.clone(), size: x.blob.len() * 3 / 4 })
+        }
+        .Other(u) => .Some(.Other { kind: u.tag.clone() })
     }
 }
+
+priv fn text_of(b: acp.v1.ContentBlock) -> str { if b is .Text(t) { t.text.clone() } else { "" } }
 
 priv fn joined(blocks: Vec<acp.v1.ContentBlock>) -> str {
     let out = ""
@@ -47,9 +53,41 @@ priv fn joined(blocks: Vec<acp.v1.ContentBlock>) -> str {
     out
 }
 
+/// A prompt as blocks.
+pub fn blocks_of(p: agents.Prompt) -> Vec<acp.v1.ContentBlock> {
+    let out: Vec<acp.v1.ContentBlock> = Vec.new()
+    let text = p.text.clone()
+    // v1 has no skills; they are commands in the text.
+    for x in p.parts { if x is .Skill { name } { text = "/$name $text" } }
+    if text.len() > 0 { out.push(.Text(acp.v1.TextContent { text })) }
+    for x in p.parts {
+        match x {
+            .Image { mime, data, uri } => out.push(.Image(acp.v1.ImageContent { data: std.enc.base64_str(data.view_of(), .Standard), mime_type: mime.clone(), uri: uri.clone() }))
+            .Audio { mime, data } => out.push(.Audio(acp.v1.AudioContent { data: std.enc.base64_str(data.view_of(), .Standard), mime_type: mime.clone() }))
+            .Link { name, uri, about, mime, .. } => out.push(.ResourceLink(acp.v1.ResourceLink { name: name.clone(), uri: uri.clone(), description: about.clone(), mime_type: mime.clone() }))
+            .File { uri, mime, text } => out.push(.Resource(acp.v1.EmbeddedResource { resource: .TextResourceContents(acp.v1.TextResourceContents { uri: uri.clone(), text: text.clone(), mime_type: mime.clone() }) }))
+            .Skill { .. } | .Blob { .. } | .Other { .. } => {}
+        }
+    }
+    out
+}
+
+pub fn servers_of(l: Vec<agents.McpServer>, can: agents.Abilities) -> Vec<acp.v1.McpServer> {
+    let out: Vec<acp.v1.McpServer> = Vec.new()
+    for s in l {
+        if s.url.len() > 0 {
+            if can.mcp_http { out.push(.Http(acp.v1.McpServerHttp { name: s.name.clone(), url: s.url.clone(), headers: [acp.v1.HttpHeader { name: h.0.clone(), value: h.1.clone() } for h in s.headers] })) }
+        } else {
+            out.push(.Stdio(acp.v1.McpServerStdio { name: s.name.clone(), command: s.command.clone(), args: s.args.clone(), env: [acp.v1.EnvVariable { name: e.0.clone(), value: e.1.clone() } for e in s.env] }))
+        }
+    }
+    out
+}
+
 priv fn chunk(mut n: Naming, role: agents.Role, c: acp.v1.ContentChunk) -> agents.Update {
     let given: Option<str> = if c.message_id is .Some(id) { .Some(id.value.clone()) } else { .None }
-    .Chunk { role, message: n.of(role, given), text: text_of(c.content) }
+    let message = n.of(role, given)
+    if part_of(c.content) is .Some(part) { .Part { role, message, part } } else { .Chunk { role, message, text: text_of(c.content) } }
 }
 
 priv fn kind_of(k: acp.v1.ToolKind) -> agents.ToolKind {
@@ -78,7 +116,7 @@ priv fn status_of(s: acp.v1.ToolCallStatus) -> agents.ToolStatus {
 
 priv fn block_of(c: acp.v1.ToolCallContent) -> agents.Block {
     match c {
-        .Content(x) => if x.content is .Image(i) { .Other { kind: i.mime_type.clone() } } else { .Text(text_of(x.content)) }
+        .Content(x) => if part_of(x.content) is .Some(p) { .Part(p) } else { .Text(text_of(x.content)) }
         .Diff(d) => agents.diff_block(d.path, d.old_text ?? "", d.new_text)
         .Terminal(t) => .Terminal { id: t.terminal_id.value.clone() }
         .Session(s) => .Session { id: s.session_id.value.clone() }
@@ -144,7 +182,7 @@ priv fn plan_of(p: acp.v1.PlanUpdateContent) -> agents.Update {
     match p {
         .Items(i) => .Plan(agents.Plan { id: i.plan_id.value.clone(), steps: steps_of(i.entries) })
         .Markdown(m) => .Plan(agents.Plan { id: m.plan_id.value.clone(), text: .Some(m.content.clone()) })
-        .Other(u) => .Notice { text: "a plan of an unknown kind: ${u.tag}" }
+        .Other(u) => .Notice { text: "a plan of an unknown kind: ${u.tag}", level: .Fine }
     }
 }
 
@@ -262,7 +300,7 @@ pub fn update_of(mut n: Naming, u: acp.v1.SessionUpdate) -> Option<agents.Update
             used: .Set(x.used), size: .Set(x.size)
             cost: if x.cost is .Some(c) { .Set(agents.Cost { amount: c.amount, currency: c.currency.clone() }) } else { .Unchanged }
         })
-        .Notice(x) => .Some(.Notice { text: if x.description is .Some(d) { "${x.title}: $d" } else { x.title.clone() } })
+        .Notice(x) => .Some(.Notice { text: if x.description is .Some(d) { "${x.title}: $d" } else { x.title.clone() }, level: .Fine })
         .CompactionUpdate(c) => {
             n.cut()
             .Some(.Compaction {

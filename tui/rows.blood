@@ -3,7 +3,7 @@ namespace agentblood.tui
 
 priv fn mark_of(s: agents.ToolStatus, th: tui.Theme) -> Bit {
     match s {
-        .Pending => bit("○ ", pen(th.faint))
+        .Pending | .Paused => bit("○ ", pen(th.faint))
         .Running => bit("● ", pen(th.link))
         .Done => bit("✔ ", pen(th.ok))
         .Failed => bit("✘ ", pen(th.danger))
@@ -39,11 +39,11 @@ pub fn lines_of(t: agents.Thread, r: agents.Row, unfolded: Vec<str>, width: u64,
     let e = t.entries[r.first]
     let more: Vec<Line> = match e.kind {
         .User => {
-            let lines = edge(prose(e.text, less(width, 3), pen(th.text), th), bit("▌ ", pen(th.accent)))
+            let lines = edge(prose(e.words(), less(width, 3), pen(th.text), th), bit("▌ ", pen(th.accent)))
             for l in mut lines { l.background = th.raised }
             lines
         }
-        .Agent => prose(e.text, width, pen(th.text), th)
+        .Agent => prose(e.words(), width, pen(th.text), th)
         .Thought => {
             let bits: Vec<Bit> = [bit("Thought", tui.Style { italic: true, ..pen(th.quiet) })]
             if !open { bits.push(bit("  ${fit(e.text, less(width, 12))}", pen(th.faint))) }
@@ -54,6 +54,12 @@ pub fn lines_of(t: agents.Thread, r: agents.Row, unfolded: Vec<str>, width: u64,
         .Tool => tool(t, t.tools[e.tool], unfolded, width, th)
         .Compaction => [Line { bits: [bit("≡ Context compacted", pen(th.quiet)), bit("  ${fit(e.status.replace("_", " "), 40)}", pen(th.faint))] }]
         .Notice => edge(prose(e.text, less(width, 2), pen(th.warn), th), bit("▌ ", pen(th.warn)))
+        .Child => {
+            let c = t.children[e.tool]
+            let bits: Vec<Bit> = [mark_of(match c.activity { .Running => .Running, .Asking => .Paused, .Idle { .. } => .Done }, th), bit(fit(if c.title.len() > 0 { c.title } else { "Subagent" }, less(width, 20)), pen(th.text)), bit("  subagent", pen(th.faint))]
+            [Line { bits }]
+        }
+        .Letter => edge(prose(e.words(), less(width, 2), pen(th.quiet), th), bit("▌ ", pen(th.link)))
         .Error => edge(prose(e.text, less(width, 2), pen(th.danger), th), bit("▌ ", pen(th.danger)))
     }
     for l in move more { out.push(l) }
@@ -95,6 +101,7 @@ priv fn tool(t: agents.Thread, x: agents.Tool, unfolded: Vec<str>, width: u64, t
                 if s.output.len() > 0 { for l in move code(clean(s.text()), "", w, true, th) { inside.push(l) } }
             }
             .Session { id } => inside.push(one("Subagent ${fit(id, less(w, 9))}", pen(th.faint)))
+            .Part(p) => inside.push(one(fit(p.label(), w), pen(th.faint)))
             .Other { kind } => inside.push(one("Cannot show ${fit(kind, less(w, 12))}", pen(th.faint)))
         }
     }

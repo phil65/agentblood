@@ -5,7 +5,7 @@
 namespace agents
 
 @derive(std.Copy, std.Eq, std.Hash, std.Show)
-pub enum EntryKind { User, Agent, Thought, Tool, Compaction, Notice, Error }
+pub enum EntryKind { User, Agent, Thought, Tool, Compaction, Notice, Error, Child, Letter }
 
 @derive(std.Eq)
 pub struct Entry {
@@ -14,6 +14,13 @@ pub struct Entry {
     pub id: str = ""
     /// Markdown; a tool call's content is in [[Thread.tools]].
     pub text: str = ""
+    /// What the message holds besides text.
+    pub parts: Vec<Placed> = Vec.new()
+    /// The sessions a letter goes from and to.
+    pub from: str = ""
+    pub to: str = ""
+    /// How bad a notice is.
+    pub level: Level = .Warning
     /// A tool call's place in [[Thread.tools]].
     pub tool: u64 = 0
     /// How a compaction stands, such as `in_progress`.
@@ -34,13 +41,40 @@ pub struct Tool {
     pub places: Vec<Place> = Vec.new()
     pub input: Option<str> = .None
     pub output: Option<str> = .None
+    pub can_stop: bool = false
 }
+
+/// The session of a subagent, as its parent speaks of it.
+@derive(std.Eq)
+pub struct Child {
+    pub session: str
+    pub title: str = ""
+    pub about: str = ""
+    pub activity: Activity = .Running
+    pub can_stop: bool = false
+}
+
+/// A point the session can be forked at or rewound to.
+@derive(std.Eq)
+pub struct Cursor {
+    pub id: str
+    pub fork: bool = false
+    pub rewind: bool = false
+    /// How many entries come before it.
+    pub at: u64
+}
+
+/// A prompt that was sent into a running turn and that the agent has not taken in yet.
+@derive(std.Eq)
+pub struct Pending { pub key: u64, pub prompt: Prompt, pub how: Delivery }
 
 /// A command that the agent runs, as far as it is known.
 @derive(std.Eq)
 pub struct Shell {
     pub id: str
     pub command: str = ""
+    pub cwd: str = ""
+    pub can_stop: bool = false
     /// The last [[MOST_OUTPUT]] bytes.
     pub output: Vec<u8> = Vec.new()
     pub ended: Option<str> = .None
@@ -84,6 +118,8 @@ pub struct Thread {
     priv newest: Option<u64> = .None
     /// Turns that ended before the agent said that it took their prompt; it may still say so.
     priv owed: u64 = 0
+    /// Prompts that the agent has accepted for the next turns, by the IDs of their messages.
+    priv queued: Vec<(str, u64)> = Vec.new()
     /// Its history is still arriving.
     pub replaying: bool = false
     pub questions: Vec<Permission> = Vec.new()
@@ -91,6 +127,18 @@ pub struct Thread {
     pub commands: Vec<Command> = Vec.new()
     pub plans: Vec<Plan> = Vec.new()
     pub shells: Vec<Shell> = Vec.new()
+    pub children: Vec<Child> = Vec.new()
+    pub cursors: Vec<Cursor> = Vec.new()
+    pub pending: Vec<Pending> = Vec.new()
+    /// Forms and pages that wait for an answer.
+    pub forms: Vec<Form> = Vec.new()
+    pub suggestions: Vec<str> = Vec.new()
+    /// The prompt that a rewind took away; whoever shows it takes it out.
+    pub returned: Option<str> = .None
+    pub background: Vec<str> = Vec.new()
+    /// The tokens of this turn or the last one.
+    pub turn_tokens: Option<Tokens> = .None
+    pub all_tokens: Option<(Tokens, Vec<(str, Tokens)>)> = .None
     pub used: Option<u64> = .None
     pub size: Option<u64> = .None
     pub cost: Option<Cost> = .None
@@ -150,10 +198,15 @@ priv fn Thread.add(mut t: Thread, move e: Entry) -> u64 {
     t.entries.len() - 1
 }
 
+/// The parts of a prompt at the end of its text.
+priv fn at_end(p: Prompt) -> Vec<Placed> { [Placed { at: p.text.len(), part: x.clone() } for x in p.parts] }
+
 /// Shows a prompt before the agent has it.
-pub fn Thread.prompt(mut t: Thread, text: str) {
-    t.unbound = .Some(t.add(Entry { kind: .User, text: text.clone(), own: true }))
+pub fn Thread.prompt(mut t: Thread, p: Prompt) {
+    t.unbound = .Some(t.add(Entry { kind: .User, text: p.text.clone(), parts: at_end(p), own: true }))
     t.newest = t.unbound
+    t.suggestions.clear()
+    t.turn_tokens = .None
     t.activity = .Running
     t.sending = true
 }
@@ -170,6 +223,7 @@ pub fn Thread.stop(mut t: Thread) {
     t.sending = false
     t.unbound = .None
     t.questions.clear()
+    t.forms.clear()
     for i in 0..t.entries.len() {
         if !(t.entries[i].kind is .Tool) { continue }
         let k = t.entries[i].tool
@@ -186,11 +240,13 @@ priv fn role_kind(r: Role) -> EntryKind {
 
 /// Where the message is. A user's message with an unknown ID is this turn's prompt, if that has
 /// none yet.
-priv fn Thread.message(mut t: Thread, role: Role, id: str) -> u64 {
+pub fn Thread.message(mut t: Thread, role: Role, id: str) -> u64 {
     // Thoughts and answers may share an ID.
     let key = "${role_mark(role)}$id"
     if t.messages.get_cloned_str(key) is .Some(i) { return i }
     if role is .User && t.bind(id) is .Some(i) { return i }
+    // The agent took a prompt in before it answered the request with it.
+    if role is .User && t.pending.len() > 0 && t.is_running() { return t.join(0, id) }
     let i = t.add(Entry { kind: role_kind(role), id: id.clone() })
     t.messages.insert(key, i)
     i
@@ -198,6 +254,14 @@ priv fn Thread.message(mut t: Thread, role: Role, id: str) -> u64 {
 
 priv fn role_mark(r: Role) -> str {
     match r { .User => "u", .Agent => "a", .Thought => "t" }
+}
+
+/// A pending prompt becomes an entry.
+priv fn Thread.join(mut t: Thread, k: u64, id: str) -> u64 {
+    let p = t.pending.remove(k) ?? return 0
+    let i = t.add(Entry { kind: .User, id: id.clone(), text: p.prompt.text.clone(), parts: at_end(p.prompt), own: true })
+    t.messages.insert("u$id", i)
+    i
 }
 
 /// Gives the prompt of this turn its ID.
@@ -257,13 +321,28 @@ pub fn Thread.apply(mut t: Thread, u: Update) -> bool {
             t.entries[i].text.push(text)
             t.touch(i)
         }
-        .Text { role, message, text } => {
+        .Part { role, message, part } => {
+            let i = t.message(role, message)
+            if t.entries[i].own { return false }
+            t.entries[i].parts.push(Placed { at: t.entries[i].text.len(), part: part.clone() })
+            t.touch(i)
+        }
+        .Text { role, message, text, parts } => {
             if text is .Unchanged { return false }
             let i = t.message(role, message)
             t.entries[i].text = match text { .Set(x) => x.clone(), .Clear | .Unchanged => "" }
+            t.entries[i].parts = parts.clone()
             t.touch(i)
         }
-        .Accepted { message } => {
+        .Withdrawn { key } => t.pending.retain(|p| p.key != key)
+        .Accepted { message, key } => {
+            if key is .Some(k) {
+                // Its message may have come first, and then it is an entry already.
+                if t.messages.get_cloned_str("u$message").is_some() { t.pending.retain(|p| p.key != k) } else if t.pending.find_index(|p| p.key == k) is .Some(n) {
+                    if t.pending[n].how is .Queue { t.queued.push((message.clone(), k)) } else { let _ = t.join(n, message) }
+                }
+                return false
+            }
             // The message itself may have come first.
             if t.messages.get_cloned_str("u$message") is .Some(i) {
                 if t.newest == .Some(i) { t.sending = false }
@@ -281,6 +360,8 @@ pub fn Thread.apply(mut t: Thread, u: Update) -> bool {
         .Shell(p) => {
             let k = t.shell_at(p.id)
             match p.command { .Set(x) => t.shells[k].command = x.clone(), .Clear => t.shells[k].command = "", .Unchanged => {} }
+            match p.cwd { .Set(x) => t.shells[k].cwd = x.clone(), .Clear => t.shells[k].cwd = "", .Unchanged => {} }
+            match p.can_stop { .Set(x) => t.shells[k].can_stop = x, .Clear => t.shells[k].can_stop = false, .Unchanged => {} }
             match p.output { .Set(x) => t.shells[k].output = x.clone(), .Clear => t.shells[k].output.clear(), .Unchanged => {} }
             p.ended.clone().apply(mut t.shells[k].ended)
             t.shell_changed(k)
@@ -291,6 +372,35 @@ pub fn Thread.apply(mut t: Thread, u: Update) -> bool {
             t.shell_changed(k)
         }
         .State(a) => return t.become(a)
+        .Background(work) => t.background = work.clone()
+        .Tokens(x) => {
+            // Between turns they belong to none.
+            if !t.is_running() { return false }
+            let sum = t.turn_tokens ?? Tokens {}
+            sum.add(x)
+            t.turn_tokens = .Some(sum)
+        }
+        .AllTokens(x) => x.clone().apply(mut t.all_tokens)
+        .Suggestions(l) => t.suggestions = l.clone()
+        .Cursor(c) => t.point(c)
+        .Rewound { cursor } => t.rewound(cursor)
+        .Child(c) => t.child(c)
+        .Letter { id, from, to, text, parts } => {
+            let i = t.letter(id)
+            match from { .Set(x) => t.entries[i].from = x.clone(), .Clear => t.entries[i].from = "", .Unchanged => {} }
+            match to { .Set(x) => t.entries[i].to = x.clone(), .Clear => t.entries[i].to = "", .Unchanged => {} }
+            match text { .Set(x) => { t.entries[i].text = x.clone(); t.entries[i].parts = parts.clone() }, .Clear => t.entries[i].text = "", .Unchanged => {} }
+            t.touch(i)
+        }
+        .LetterChunk { id, text } => {
+            let i = t.letter(id)
+            t.entries[i].text.push(text)
+            t.touch(i)
+        }
+        .Form(f) => {
+            t.forms.push(f.clone())
+            t.activity = .Asking
+        }
         .Plan(p) => if t.plans.find_index(|x| x.id == p.id) is .Some(i) { t.plans[i] = p.clone() } else { t.plans.push(p.clone()) }
         .PlanGone { id } => t.plans.retain(|x| x.id != id)
         .Options(o) => {
@@ -325,17 +435,115 @@ pub fn Thread.apply(mut t: Thread, u: Update) -> bool {
         }
         .PermissionGone { request } => {
             t.questions.retain(|q| q.request != request)
-            if t.questions.len() == 0 && t.activity is .Asking { t.activity = .Running }
+            t.forms.retain(|f| f.request != request)
+            if t.questions.len() == 0 && t.forms.len() == 0 && t.activity is .Asking { t.activity = .Running }
         }
-        .Notice { text } => { let _ = t.add(Entry { kind: .Notice, text: text.clone() }) }
+        .Notice { text, level } => { let _ = t.add(Entry { kind: .Notice, text: text.clone(), level }) }
         .Error { text } => { let _ = t.add(Entry { kind: .Error, text: text.clone() }) }
         .Replayed => t.replaying = false
     }
     false
 }
 
+priv fn Thread.letter(mut t: Thread, id: str) -> u64 {
+    if t.messages.get_cloned_str("l$id") is .Some(i) { return i }
+    let i = t.add(Entry { kind: .Letter, id: id.clone() })
+    t.messages.insert("l$id", i)
+    i
+}
+
+priv fn Thread.child(mut t: Thread, c: ChildPatch) {
+    let k = if t.children.find_index(|x| x.session == c.session) is .Some(k) { k } else {
+        t.children.push(Child { session: c.session.clone() })
+        let i = t.add(Entry { kind: .Child, id: c.session.clone(), tool: t.children.len() - 1 })
+        t.messages.insert("c${c.session}", i)
+        t.children.len() - 1
+    }
+    match c.title { .Set(x) => t.children[k].title = x.clone(), .Clear => t.children[k].title = "", .Unchanged => {} }
+    match c.about { .Set(x) => t.children[k].about = x.clone(), .Clear => t.children[k].about = "", .Unchanged => {} }
+    match c.state { .Set(x) => t.children[k].activity = x.clone(), .Clear | .Unchanged => {} }
+    match c.can_stop { .Set(x) => t.children[k].can_stop = x, .Clear => t.children[k].can_stop = false, .Unchanged => {} }
+    if t.messages.get_cloned_str("c${c.session}") is .Some(i) { t.touch(i) }
+}
+
+/// Where the anchor's entry is.
+priv fn Thread.anchored(t: Thread, a: Anchor) -> Option<u64> {
+    match a.kind {
+        .User => t.messages.get_cloned_str("u${a.id}")
+        .Agent => t.messages.get_cloned_str("a${a.id}")
+        .Thought => t.messages.get_cloned_str("t${a.id}")
+        .Letter => t.messages.get_cloned_str("l${a.id}")
+        .Tool => t.calls.get_cloned_str(a.id)
+        .Compaction => t.compactions.get_cloned_str(a.id)
+    }
+}
+
+priv fn Thread.point(mut t: Thread, c: CursorPatch) {
+    let k = t.cursors.find_index(|x| x.id == c.id)
+    let at: Option<u64> = if c.anchor is .Some(a) {
+        if t.anchored(a) is .Some(i) { .Some(if a.before { i } else { i + 1 }) } else { .None }
+    } else if k.is_some() { .None } else { .Some(t.entries.len()) }
+    let n = if k is .Some(n) { n } else {
+        // Without its entry nobody could tell what it is a point of.
+        let .Some(x) = at else { return }
+        t.cursors.push(Cursor { id: c.id.clone(), at: x })
+        t.cursors.len() - 1
+    }
+    if at is .Some(x) { t.cursors[n].at = x }
+    match c.fork { .Set(x) => t.cursors[n].fork = x, .Clear => t.cursors[n].fork = false, .Unchanged => {} }
+    match c.rewind { .Set(x) => t.cursors[n].rewind = x, .Clear => t.cursors[n].rewind = false, .Unchanged => {} }
+}
+
+/// Takes away all entries from `n` on, and what belongs to them. Plans, options and usage stay.
+priv fn Thread.cut(mut t: Thread, n: u64) {
+    t.entries.truncate(n)
+    t.messages.retain(|_k, i| i < n)
+    t.calls.retain(|_k, i| i < n)
+    t.compactions.retain(|_k, i| i < n)
+    t.cursors.retain(|c| c.at <= n)
+    t.unbound = .None
+    t.newest = .None
+    t.rev += 1
+    t.settled = t.rev
+}
+
+priv fn Thread.rewound(mut t: Thread, cursor: str) {
+    let .Some(k) = t.cursors.find_index(|c| c.id == cursor) else {
+        let _ = t.add(Entry { kind: .Notice, text: "The agent rewound the session to a point that is not known here; what is shown may be more than it knows" })
+        return
+    }
+    let at = t.cursors[k].at
+    if at < t.entries.len() && t.entries[at].kind is .User { t.returned = .Some(t.entries[at].text.clone()) }
+    t.cut(at)
+    // The point itself is used up.
+    t.cursors.retain(|c| c.id != cursor)
+}
+
+/// What a session forked from this one starts with: everything before the cursor, or all.
+pub fn Thread.forked(t: Thread, session: str, at: Option<str>) -> Thread {
+    let f = Thread.new(session, t.cwd)
+    f.entries = t.entries.clone()
+    f.tools = t.tools.clone()
+    f.shells = t.shells.clone()
+    f.children = t.children.clone()
+    f.messages = t.messages.clone()
+    f.calls = t.calls.clone()
+    f.compactions = t.compactions.clone()
+    f.plans = t.plans.clone()
+    f.rev = t.rev
+    if at is .Some(id) && t.cursors.find(|c| c.id == id) is .Some(c) { f.cut(c.at) }
+    f.stop()
+    f
+}
+
 priv fn Thread.become(mut t: Thread, a: Activity) -> bool {
+    // A prompt that waited for the end of the turn starts the next one.
+    if a is .Running && !t.is_running() && t.queued.len() > 0 {
+        let q = t.queued.remove(0) ?? ("", 0)
+        if t.pending.find_index(|p| p.key == q.1) is .Some(n) { let _ = t.join(n, q.0) }
+    }
     let .Idle { stop } = a else {
+        if !t.is_running() { t.turn_tokens = .None }
         t.activity = a.clone()
         t.sending = false
         return false
@@ -361,5 +569,6 @@ priv fn Thread.patch(mut t: Thread, p: ToolPatch) {
     match p.places { .Set(x) => t.tools[k].places = x.clone(), .Clear => t.tools[k].places = Vec.new(), .Unchanged => {} }
     p.input.clone().apply(mut t.tools[k].input)
     p.output.clone().apply(mut t.tools[k].output)
+    match p.can_stop { .Set(x) => t.tools[k].can_stop = x, .Clear => t.tools[k].can_stop = false, .Unchanged => {} }
     t.touch(i)
 }
