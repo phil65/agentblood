@@ -212,14 +212,20 @@ priv fn World.change(w: World, mut s: State, text: Option<str>) needs { std.sys.
 }
 
 /// Adds a line to a file of what was. It is cut when it has twice as many as wanted.
+/// Makes a folder that nobody else can read, if it is not there. Whether it is there now.
+fn ready_for(path: str) -> bool needs { std.sys.Fs } {
+    (try {
+        if !std.sys.Fs.exists(path)? {
+            std.sys.Fs.make_dir_all(path[0..last_of(path, "/") ?? 0])?
+            std.sys.Fs.create_dir_mode(path, 448)?
+        }
+    }).is_ok()
+}
+
 priv fn World.append(w: World, name: str, line: str, most: u64) needs { std.sys.Fs } {
     let path = "${w.states}/$name"
     let _ = (try {
-        if !std.sys.Fs.exists(w.states)? {
-            std.sys.Fs.make_dir_all(w.states[0..w.states.rfind("/") ?? 0])?
-            // Nobody else is to read what was asked.
-            std.sys.Fs.create_dir_mode(w.states, 448)?
-        }
+        let _ = ready_for(w.states)
         let fd = std.sys.Fs.open(path, .Append)?
         {
             defer { let _ = (try std.sys.Fs.close(move fd)).ok() }

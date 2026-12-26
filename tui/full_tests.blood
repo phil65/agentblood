@@ -325,6 +325,48 @@ test "text is picked with the mouse and copied" {
     assert x.jobs() == [.Copy("line\n\nsecond")]
 }
 
+fn Screen.mouse(mut x: Screen, kind: u8, col: u64, row: u64) {
+    let _ = x.s.heard(terminal.Event.Mouse { kind, button: 0, col: col.to_u32(), row: row.to_u32(), mods: 0 }, b"")
+    x.frame()
+}
+
+test "the composer is used with the mouse: a click sets the caret, a drag selects, two take the word" {
+    for side in [false, true] {
+        let x = screen("chat", 130, 40)
+        if side { x.on(.Sidebar) }
+        x.write("first line")
+        let _ = x.hit('j', terminal.MOD_CTRL)
+        x.write("second word")
+        let rows = x.app.text().lines()
+        let y: u64 = 0
+        for i in 0..rows.len() { if rows[i].contains("second word") { y = i } }
+        let left = wide_before(rows[y], "second")
+        x.mouse(terminal.MOUSE_PRESS, left + 7, y)
+        x.mouse(terminal.MOUSE_RELEASE, left + 7, y)
+        assert x.s.draft.caret == 18
+        x.mouse(terminal.MOUSE_PRESS, left + 7, y)
+        assert x.s.draft.selected() == "word"
+        x.mouse(terminal.MOUSE_RELEASE, left + 7, y)
+        x.s.now += 1_000_000_000
+        x.mouse(terminal.MOUSE_PRESS, left, y - 1)
+        x.mouse(terminal.MOUSE_DRAG, left + 3, y)
+        x.mouse(terminal.MOUSE_RELEASE, left + 3, y)
+        assert x.s.draft.selected() == "first line\nsec"
+        let _ = x.key('c', terminal.MOD_CTRL)
+        assert x.jobs() == [.Copy("first line\nsec")] && x.s.draft.text.len() == 22
+        let _ = x.key('x', terminal.MOD_CTRL)
+        assert x.jobs() == [.Copy("first line\nsec")] && x.s.draft.text == "ond word"
+    }
+}
+
+/// The column where `what` begins.
+fn wide_before(line: str, what: str) -> u64 {
+    let k = line.find(what) ?? return 0
+    let n: u64 = 0
+    for _c in line[0..k].chars() { n += 1 }
+    n
+}
+
 test "a block is copied as it was written, quoted and saved" {
     let x = screen("chat", 100, 40)
     x.says(.Chunk { role: .Agent, message: "b", text: "**bold** <tag>" })

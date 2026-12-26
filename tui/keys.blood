@@ -26,7 +26,7 @@ pub fn State.heard(mut s: State, e: terminal.Event, input: [u8]) -> tui.Action {
             .Redraw
         }
         .Mouse { kind, button, col, row, .. } => {
-            if kind == terminal.MOUSE_SCROLL_UP { s.wheel(-3) } else if kind == terminal.MOUSE_SCROLL_DOWN { s.wheel(3) } else if button == 0 && s.menu.is_none() && s.page.is_none() && s.filling.is_none() && s.pick(kind, col, row) {} else { return .None }
+            if kind == terminal.MOUSE_SCROLL_UP { s.wheel(-3) } else if kind == terminal.MOUSE_SCROLL_DOWN { s.wheel(3) } else if button == 0 && s.menu.is_none() && s.page.is_none() && s.filling.is_none() && (s.in_field(kind, col, row) || s.pick(kind, col, row)) {} else { return .None }
             .Redraw
         }
         .Focus { gained } => {
@@ -122,7 +122,7 @@ priv fn State.everywhere(mut s: State, e: terminal.Event, code: u32, mods: u8) -
 
 /// Ctrl+C: copies, closes, clears or stops whatever there is of these, and else quits the second time.
 priv fn State.interrupted(mut s: State) -> bool {
-    if s.copy_picked() { s.picked = .None } else if s.filling is .Some(w) {
+    if s.copy_picked() { s.picked = .None } else if s.menu.is_none() && s.page.is_none() && s.filling.is_none() && s.draft.selected().len() > 0 { s.take_selected(false) } else if s.filling is .Some(w) {
         s.pool.fill(w.agent, w.form.request, .Cancel)
         s.filling = .None
     } else if s.menu.is_some() || s.page.is_some() { s.shut() } else if s.in_shell() && s.shell { s.interrupt() } else if s.draft.text.len() > 0 { let _ = s.draft.take() } else if s.shell { s.shell = false } else if s.leaving { return true } else {
@@ -257,13 +257,56 @@ pub fn edit(mut d: agents.Draft, e: terminal.Event, code: u32, mods: u8) {
     let word = mods & (CTRL | ALT) != 0
     if code == terminal.KEY_BACKSPACE || is(e, 'w', CTRL) { d.erase(if word { .WordLeft } else { .Left }) } else if code == terminal.KEY_DELETE { d.erase(if word { .WordRight } else { .Right }) } else if is(e, 'u', CTRL) { d.erase(.LineStart) } else if is(e, 'k', CTRL) {
         d.erase(.LineEnd)
-    } else if is(e, 'z', CTRL) { d.undo() } else if is(e, 'a', CTRL) { d.go(.LineStart, false) } else if is(e, 'e', CTRL) { d.go(.LineEnd, false) } else if code == terminal.KEY_LEFT { d.go(if word { .WordLeft } else { .Left }, select) } else if code == terminal.KEY_RIGHT {
+    } else if is(e, 'z', CTRL) { d.undo() } else if is(e, 'y', CTRL) { d.redo() } else if is(e, 'a', CTRL) { d.go(.LineStart, false) } else if is(e, 'e', CTRL) { d.go(.LineEnd, false) } else if code == terminal.KEY_LEFT { d.go(if word { .WordLeft } else { .Left }, select) } else if code == terminal.KEY_RIGHT {
         d.go(if word { .WordRight } else { .Right }, select)
     } else if code == terminal.KEY_HOME { d.go(.LineStart, select) } else if code == terminal.KEY_END { d.go(.LineEnd, select) } else if printable(code, mods) { d.insert(std.text.from_scalar(code)) }
 }
 
+/// Copies what is selected in the composer, or cuts it out.
+priv fn State.take_selected(mut s: State, cut: bool) {
+    let t = s.draft.selected()
+    if t.len() == 0 { return }
+    s.jobs.push(.Copy(t))
+    if cut { s.draft.erase(.Left); s.edited() } else { s.pool.news.push("Copied") }
+}
+
+/// The mouse in the composer. `false` when it is somewhere else.
+priv fn State.in_field(mut s: State, kind: u8, col: u32, row: u32) -> bool {
+    let FieldAt { top, from, lines: n } = s.field_at
+    let y = row.to_u64()
+    let press = kind == terminal.MOUSE_PRESS
+    if press && (y < top || y >= top + n || col.to_u64() + 1 < s.origin.x) || !press && !s.dragging { return false }
+    if kind == terminal.MOUSE_RELEASE {
+        s.dragging = false
+        if s.settings.auto_copy { s.take_selected(false) }
+        return true
+    }
+    let lines = s.written()
+    let on = std.num.min(from + std.num.min(y.saturating_sub(top), n.saturating_sub(1)), lines.len() - 1)
+    let (a, b) = lines[on]
+    // The cell after the frame and a gap is where the text begins.
+    let want = col.to_u64().saturating_sub(s.origin.x + (if s.settings.compact_input { 0 } else { 1 }))
+    let at = a
+    while at < b {
+        let end = std.text.next_grapheme(s.draft.text, at)
+        if wide_written(s.draft.text[a..end]) > want { break }
+        at = end
+    }
+    if press {
+        s.tree.focused = false
+        s.marked = .None
+        s.picked = .None
+        let twice = s.clicked.at == at && s.now - s.clicked.when < 400_000_000
+        s.clicked = Click { at, when: s.now }
+        s.draft.place(at, false)
+        if twice { s.draft.select_word() } else { s.dragging = true }
+    } else { s.draft.place(at, true) }
+    true
+}
+
 priv fn State.in_composer(mut s: State, e: terminal.Event, code: u32, mods: u8) {
     let select = mods & SHIFT != 0
+    if is(e, 'x', CTRL) { s.take_selected(true); return }
     if code == terminal.KEY_ENTER && mods & (SHIFT | ALT) != 0 || is(e, 'j', CTRL) || code == 10 { s.typed("\n") } else if code == terminal.KEY_ENTER && s.draft.text.len() == 0 && s.barred().is_some() {
         s.show(.Commands)
         s.field.set("Sign in to")

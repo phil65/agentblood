@@ -103,6 +103,14 @@ pub struct PageSize { pub lines: u64 = 0, pub room: u64 = 1 }
 
 pub struct Hits { pub word: str = "", pub files: Vec<str> = Vec.new() }
 
+/// The first row of the composer's text, which of its lines is there, and how many of them are seen.
+@derive(std.Copy)
+pub struct FieldAt { pub top: u64 = 0, pub from: u64 = 0, pub lines: u64 = 0 }
+
+/// The last click in the composer: before which byte, and when.
+@derive(std.Copy)
+pub struct Click { pub at: u64 = 0, pub when: u64 = 0 }
+
 pub struct State {
     pub pool: agents.Pool
     pub settings: agents.Settings = agents.Settings {}
@@ -146,6 +154,11 @@ pub struct State {
     pub height: u64 = 1
     pub origin: Spot = Spot { y: 0, x: 0 }
     pub size: PageSize = PageSize { lines: 24, room: 80 }
+    /// Where the composer's text is on the screen.
+    pub field_at: FieldAt = FieldAt {}
+    pub clicked: Click = Click {}
+    /// Whether the mouse is selecting in the composer.
+    pub dragging: bool = false
     pub room: u64 = 1
     pub history: Vec<Past> = Vec.new()
     pub recent: Vec<Recent> = Vec.new()
