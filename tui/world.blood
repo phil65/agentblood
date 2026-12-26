@@ -31,7 +31,10 @@ pub struct World {
 fn variable(env: Vec<(str, str)>, name: str) -> str { if env.find(|e| e.0 == name) is .Some(e) { e.1.clone() } else { "" } }
 
 /// Whether the screen is on another computer, where nothing that is opened here would be seen.
-fn is_remote(env: Vec<(str, str)>) -> bool { variable(env, "SSH_CONNECTION").len() > 0 || variable(env, "SSH_TTY").len() > 0 || variable(env, "AGENTBLOOD_SERVED").len() > 0 }
+fn is_remote(env: Vec<(str, str)>) -> bool { variable(env, "SSH_CONNECTION").len() > 0 || variable(env, "SSH_TTY").len() > 0 || is_served(env) }
+
+/// Whether the terminal is a browser, by [[serve]].
+fn is_served(env: Vec<(str, str)>) -> bool { variable(env, "AGENTBLOOD_SERVED").len() > 0 }
 
 pub fn states_dir(env: Vec<(str, str)>) -> str {
     let x = variable(env, "XDG_STATE_HOME")
@@ -52,6 +55,18 @@ priv fn World.emit(w: World, raw: str, through: bool) needs { std.sys.Stdio } {
 
 /// Puts text on the clipboard.
 priv fn World.clip(w: World, text: str) needs { std.sys.Stdio } {
+    if is_served(w.env) {
+        // A sequence holds 16 KiB there, and what is for `s` goes on.
+        let from: u64 = 0
+        while text.len() - from > 9000 {
+            let to = from + 9000
+            while !std.text.is_char_boundary(text, to) { to -= 1 }
+            w.emit(terminal.clip_seq(text[from..to].clone()).replace("]52;c;", "]52;s;"), false)
+            from = to
+        }
+        w.emit(terminal.clip_seq(text[from..text.len()].clone()), false)
+        return
+    }
     // tmux may take it for itself, hand it on, or both; which of these it does is a setting.
     if w.caps.mux is .Tmux { w.emit(terminal.clip_seq(text), false) }
     w.emit(terminal.clip_seq_for(text, w.caps.mux), false)
@@ -110,7 +125,9 @@ priv fn World.do_job(mut w: World, mut s: State, j: Job, slow: std.sync.Channel<
             w.change(mut s, new)
         }
         .Copy(text) => w.clip(text)
-        .Browse(url) => if is_remote(w.env) {
+        .Browse(url) => if is_served(w.env) {
+            w.emit("\x1b]777;notify;$OPENS;${clean(url)}\x1b\\", false)
+        } else if is_remote(w.env) {
             w.clip(url)
             s.pool.news.push("The link is on the clipboard, as there is no browser here")
         } else { let _ = slow.send(.Start { words: [if std.os.target() is .MacOs { "open" } else { "xdg-open" }, url.clone()] }) }

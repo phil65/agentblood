@@ -1,7 +1,679 @@
-/// The program in browsers.
+/// The program in browsers. Each one gets a program of its own, in a terminal that is kept here; the
+/// browser is told the rows that have changed, and says what is typed.
+///
+/// Whoever gets in can run commands here. So there is a token, which the first address holds and a
+/// cookie keeps; and since browsers let any page open a WebSocket to any place, the place it comes from
+/// is looked at too.
 namespace agentblood.tui
 
-fn serve(o: Options, env: Vec<(str, str)>) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out("not yet ${o.port} ${env.len()}\n")?
+/// The most that wait or look at once.
+const GUESTS: u64 = 64
+/// The most a browser may say in one go, which is enough for a long text that is pasted.
+const SAID: u64 = 4 << 20
+/// How long a connection may take to say what it wants, and a program to end.
+const PATIENCE_NS: u64 = 5_000_000_000
+/// Between two pictures of the screen.
+const FRAME_NS: u64 = 12_000_000
+const PING_NS: u64 = 25_000_000_000
+
+/// Someone at the other end of a connection.
+priv linear struct Guest {
+    id: u64
+    fd: std.os.Fd
+    since: u64
+    heard: std.bytes.Bytes = std.bytes.Bytes.new()
+    said: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// How much of `said` has gone out.
+    gone: u64 = 0
+    /// Whether it speaks WebSocket by now.
+    live: bool = false
+    /// Whether the connection ends when all is said.
+    last: bool = false
+    /// The parts so far of what is said in several.
+    parts: Vec<u8> = Vec.new()
+    pinged: u64 = 0
+    waits: bool = false
+}
+
+/// A program and its terminal.
+priv linear struct Seat {
+    id: u64
+    pty: pty.Pty
+    term: vt.Terminal
+    /// What it has yet to read.
+    typed: std.bytes.Bytes = std.bytes.Bytes.new()
+    waits: bool = false
+    /// The size and colours that the browser was last given.
+    fresh: bool = true
+    drawn: u64 = 0
+    /// Text for the clipboard comes in pieces, as a terminal takes no long ones.
+    copied: str = ""
+    /// When its browser went.
+    left: u64 = 0
+}
+
+/// What a browser says.
+@derive(std.Json)
+struct Said {
+    kind: str
+    text: str = ""
+    a: i64 = 0
+    b: i64 = 0
+    c: i64 = 0
+    d: i64 = 0
+    on: bool = false
+}
+
+/// Cells that look alike.
+@derive(std.Json, std.Eq)
+struct Run { t: str, n: u64, f: str, b: str, c: str, link: str }
+
+@derive(std.Json)
+struct Drawn { y: u64, runs: Vec<Run> }
+
+@derive(std.Json)
+struct Rows { kind: str, rows: Vec<Drawn>, lines: u64, x: u64, y: u64, shape: str }
+
+@derive(std.Json)
+struct Tell { kind: str, title: str, text: str }
+
+/// Who may come in.
+struct Door {
+    token: str
+    cookie: str
+    /// Where the pages are seen, when something stands in front of this.
+    public: str
+    /// The name this was started with.
+    host: str
+}
+
+/// What the head of a request gets.
+@derive(std.Eq)
+enum Answer {
+    Page { code: u64, kind: str, body: str, cookie: str }
+    /// It speaks WebSocket from here on.
+    Live { key: str }
+}
+
+priv fn refused(code: u64, why: str) -> Answer { .Page { code, kind: "text/plain", body: "$why\n", cookie: "" } }
+
+priv fn kept(b: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b)
+    out
+}
+
+/// Compares without telling by the time it takes how much of it was right.
+priv fn same(a: str, b: str) -> bool { std.crypto.ct_eq(std.crypto.sha256(std.bytes.of_str(a)), std.crypto.sha256(std.bytes.of_str(b))) }
+
+/// A token as a cookie holds it, whatever is in it.
+fn pressed(token: str) -> str { std.enc.hex_str_in(std.crypto.sha256(std.bytes.of_str(token)), .Lower) }
+
+/// `%41` as `A`.
+fn unquoted(text: str) -> str {
+    let b = std.bytes.of_str(text)
+    let out: Vec<u8> = Vec.new()
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == 0x25 && i + 2 < b.len() && std.enc.hex_nibble(b[i + 1]) is .Some(x) && std.enc.hex_nibble(b[i + 2]) is .Some(y) {
+            out.push(x * 16 + y)
+            i += 3
+        } else {
+            out.push(if b[i] == 0x2b { 0x20 } else { b[i] })
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// `https://a.b` of `https://a.b/c`.
+fn origin_of(url: str) -> str {
+    let from: u64 = if place_of(url, "://") is .Some(k) { k + 3 } else { 0 }
+    let end: u64 = if place_of(url[from..url.len()], "/") is .Some(k) { from + k } else { url.len() }
+    let o = url[0..end].clone()
+    std.text.ascii_lower_str(o).clone()
+}
+
+fn is_loopback(host: str) -> bool { host == "localhost" || host == "::1" || host == "[::1]" || host.starts_with("127.") && std.bytes.of_str(host).all(|b| b == 0x2e || b >= 0x30 && b <= 0x39) }
+
+/// The name in `name:80`.
+priv fn name_of(host: str) -> str {
+    if host.starts_with("[") { return if place_of(host, "]") is .Some(k) { host[0..k + 1].clone() } else { host.clone() } }
+    if place_of(host, ":") is .Some(k) { host[0..k].clone() } else { host.clone() }
+}
+
+/// A line in the head of a request.
+priv fn field(rx: [u8], head: http.RequestHead, name: str) -> str {
+    match try http.header(rx, head, name) { .Ok(s) => std.text.from_utf8_lossy(rx[s.off.to_u64()..s.off.to_u64() + s.len.to_u64()]), .Err(_) => "" }
+}
+
+/// What a request with this head gets. `rx` is all of it.
+fn Door.answer(d: Door, rx: [u8]) -> Answer {
+    let head = match try http.parse_head(rx, rx.len()) { .Ok(h) => h, .Err(e) => return refused(e.status.to_u64(), "This is no request") }
+    if !(head.method is .Get) { return refused(405, "Only GET") }
+    let host = std.text.ascii_lower_str(field(rx, head, "Host"))
+    if d.token.len() == 0 {
+        // A page elsewhere can give its own name this address, and then it is no stranger to the browser.
+        let name = name_of(host)
+        if !is_loopback(name) && name != d.host { return refused(403, "This is not the place for $name") }
+    } else {
+        for part in http.query_text(rx, head).split("&") {
+            if part.starts_with("token=") {
+                if !same(unquoted(part[6..part.len()]), d.token) { return refused(401, "The token is wrong") }
+                let safe = if d.public.starts_with("https:") { "; Secure" } else { "" }
+                return .Page { code: 200, kind: "text/html", body: WELCOME, cookie: "${d.cookie}=${pressed(d.token)}; Path=/; HttpOnly; SameSite=Strict$safe" }
+            }
+        }
+        let known = false
+        for part in field(rx, head, "Cookie").split(";") {
+            if halves(part, "=") is .Some((k, v)) && k == d.cookie && same(v, pressed(d.token)) { known = true }
+        }
+        if !known { return refused(401, "Open the address that agentblood-tui serve has written, with the token in it") }
+    }
+    match http.path(rx, head) {
+        "/" => .Page { code: 200, kind: "text/html", body: PAGE, cookie: "" }
+        "/client.js" => .Page { code: 200, kind: "text/javascript", body: CLIENT, cookie: "" }
+        "/style.css" => .Page { code: 200, kind: "text/css", body: STYLE, cookie: "" }
+        "/ws" => {
+            let from = std.text.ascii_lower_str(field(rx, head, "Origin"))
+            let own = from == "http://$host" || from == "https://$host" || d.public.len() > 0 && from == origin_of(d.public)
+            if from.len() == 0 || !own { return refused(403, "Not from there. If something stands in front of this, name it with --public-url") }
+            let up = if head.upgrade_protocol(rx) is .Some(p) { std.text.ascii_lower_str(p) } else { "" }
+            let key = http.websocket_accept_key(field(rx, head, "Sec-WebSocket-Key"))
+            if up != "websocket" || key.len() == 0 || field(rx, head, "Sec-WebSocket-Version") != "13" { return refused(400, "Only for WebSockets") }
+            .Live { key }
+        }
+        _ => refused(404, "There is nothing here")
+    }
+}
+
+/// The bytes of an answer.
+priv fn Answer.wire(a: Answer) -> str {
+    match a {
+        .Live { key } => "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $key\r\n\r\n"
+        .Page { code, kind, body, cookie } => {
+            let said = match code { 200 => "OK", 400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed", _ => "Error" }
+            let extra = if cookie.len() > 0 { "Set-Cookie: $cookie\r\n" } else { "" }
+            "HTTP/1.1 $code $said\r\nContent-Type: $kind; charset=utf-8\r\nContent-Length: ${body.len()}\r\n${extra}Cache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\nConnection: close\r\n\r\n$body"
+        }
+    }
+}
+
+priv fn hex(c: vt.Rgb) -> str { "#${std.enc.hex_str_in([c.r, c.g, c.b], .Lower)}" }
+
+priv fn css(t: vt.Terminal, c: vt.PackedColor) -> str {
+    match c.to_color() {
+        .Default => ""
+        .Indexed(i) => hex(t.palette_color(.Palette(i)))
+        .Rgb { r, g, b } => hex(vt.Rgb { r, g, b })
+    }
+}
+
+/// A row as the browser draws it.
+fn runs_of(t: vt.Terminal, y: u64) -> Vec<Run> {
+    let out: Vec<Run> = Vec.new()
+    let x: u64 = 0
+    while x < t.cols() {
+        let cell = t.cell(y, x)
+        let s = t.style_at(y, x)
+        let wide = cell.width() is .Wide && x + 1 < t.cols()
+        let r = Run { t: "", n: if wide { 2 } else { 1 }, f: css(t, s.fg), b: css(t, s.bg), c: "", link: "" }
+        match cell.content() {
+            .Empty => r.t = " "
+            .BgPalette(i) => { r.t = " "; r.b = hex(t.palette_color(.Palette(i))) }
+            .BgRgb { r: a, g, b } => { r.t = " "; r.b = hex(vt.Rgb { r: a, g, b }) }
+            .Scalar(c) => r.t = std.text.from_scalar(c)
+            .Grapheme(_) => r.t = t.grapheme_at(y, x)
+        }
+        if r.t.len() == 0 { r.t = " " }
+        if s.attrs & vt.ATTR_REVERSE != 0 {
+            let f = if r.f.len() > 0 { r.f.clone() } else { "var(--fg)" }
+            r.f = if r.b.len() > 0 { r.b.clone() } else { "var(--bg)" }
+            r.b = f
+        }
+        if s.attrs & vt.ATTR_DIM != 0 { r.f = "color-mix(in srgb, ${if r.f.len() > 0 { r.f.clone() } else { "var(--fg)" }} 60%, ${if r.b.len() > 0 { r.b.clone() } else { "var(--bg)" }})" }
+        if s.attrs & vt.ATTR_HIDDEN != 0 { r.t = " " }
+        for (bit, name) in [(vt.ATTR_BOLD, "b"), (vt.ATTR_ITALIC, "i"), (vt.ATTR_STRIKE, "s")] { if s.attrs & bit != 0 { r.c = "${r.c}$name " } }
+        if !(s.underline is .None) { r.c = "${r.c}u " }
+        if cell.has_hyperlink() && t.hyperlink_at(y, x) is .Some(l) { r.link = l.uri.clone() }
+        x += r.n
+        let k = out.len()
+        // What may be wider in the browser than here stands alone, so that nothing behind it moves.
+        let plain = r.t.len() == 1 || is_line(r.t)
+        if k > 0 && plain && (out[k - 1].t.len() == out[k - 1].n || is_line(out[k - 1].t)) && out[k - 1].f == r.f && out[k - 1].b == r.b && out[k - 1].c == r.c && out[k - 1].link == r.link && is_line(out[k - 1].t) == is_line(r.t) {
+            out[k - 1].t.push(r.t)
+            out[k - 1].n += 1
+        } else { out.push(r) }
+    }
+    out
+}
+
+/// Whether it begins with a line or a block, which are as wide as a cell in every font.
+priv fn is_line(t: str) -> bool { t.starts_with("─") || t.starts_with("▀") || t.starts_with("▄") || t.starts_with("█") }
+
+/// The first character of a text, or 0.
+priv fn letter_of(text: str) -> u32 {
+    let b = std.bytes.of_str(text)
+    if b.len() == 0 { return 0 }
+    let first = b[0].to_u32()
+    if first < 0x80 { return first }
+    let (c, n): (u32, u64) = if first < 0xe0 { (first & 0x1f, 2) } else if first < 0xf0 { (first & 0xf, 3) } else { (first & 7, 4) }
+    if b.len() < n { return 0 }
+    for i in 1..n { c = c << 6 | b[i].to_u32() & 0x3f }
+    c
+}
+
+/// The key of a browser's name for it.
+fn key_of(name: str) -> Option<vt.Key> {
+    match name {
+        "Enter" => .Some(.Enter)
+        "Tab" => .Some(.Tab)
+        "Backspace" => .Some(.Backspace)
+        "Escape" => .Some(.Escape)
+        "Insert" => .Some(.Insert)
+        "Delete" => .Some(.Delete)
+        "ArrowLeft" => .Some(.Left)
+        "ArrowRight" => .Some(.Right)
+        "ArrowUp" => .Some(.Up)
+        "ArrowDown" => .Some(.Down)
+        "Home" => .Some(.Home)
+        "End" => .Some(.End)
+        "PageUp" => .Some(.PageUp)
+        "PageDown" => .Some(.PageDown)
+        _ => {
+            if name.starts_with("F") && name.len() > 1 {
+                let n = std.num.parse_u64(name[1..name.len()]) ?? return .None
+                return if n >= 1 && n <= 24 { .Some(.F(n.to_u8())) } else { .None }
+            }
+            let c = letter_of(name)
+            if c == 0 { .None } else { .Some(.Char(c)) }
+        }
+    }
+}
+
+/// The colours of a browser that likes it light or dark.
+fn colours(light: bool) -> vt.Palette {
+    let p = vt.Palette.default_dark()
+    p.set(.Background, if light { vt.Rgb { r: 255, g: 255, b: 255 } } else { vt.Rgb { r: 13, g: 17, b: 23 } })
+    p.set(.Foreground, if light { vt.Rgb { r: 31, g: 35, b: 40 } } else { vt.Rgb { r: 230, g: 237, b: 243 } })
+    p
+}
+
+priv fn mods_of(bits: i64) -> vt.KeyMods { vt.KeyMods { shift: bits & 1 != 0, alt: bits & 2 != 0, ctrl: bits & 4 != 0 } }
+
+/// What the program reads when a browser says `m`.
+fn typed_for(mut t: vt.Terminal, m: Said) -> std.bytes.Bytes {
+    match m.kind {
+        "key" => {
+            let mods = mods_of(m.a)
+            let .Some(key) = key_of(m.text) else { return std.bytes.Bytes.new() }
+            // The code of a letter is that of the small one, with Shift beside it.
+            if key is .Char(c) && mods.shift && c >= 0x41 && c <= 0x5a { key = .Char(c + 32) }
+            t.encode_key(vt.KeyEvent { key, mods }, .Both)
+        }
+        // Several characters at once are no more than typed, but a line end among them would send them.
+        "text" => if m.text.contains("\n") { t.encode_paste(m.text) } else { kept(std.bytes.of_str(m.text)) }
+        "paste" => t.encode_paste(m.text)
+        "focus" => t.encode_focus(m.on)
+        "mouse" => {
+            let held: vt.MouseButton = match m.a { 0 => .Left, 1 => .Middle, 2 => .Right, _ => .None }
+            let (button, action): (vt.MouseButton, vt.MouseAction) = match m.text { "press" => (held, .Press), "release" => (held, .Release), "up" => (.WheelUp, .Press), "down" => (.WheelDown, .Press), _ => (held, .Move) }
+            if m.b < 0 || m.c < 0 || m.b.to_u64() >= t.cols() || m.c.to_u64() >= t.rows() { return std.bytes.Bytes.new() }
+            t.encode_mouse(vt.MouseEvent { button, action, mods: mods_of(m.d), col: m.b.to_u64(), row: m.c.to_u64() })
+        }
+        _ => std.bytes.Bytes.new()
+    }
+}
+
+priv fn Guest.tell(mut g: Guest, text: str) { http.ws_encode_frame_into(mut g.said, true, http.WS_OPCODE_TEXT, std.bytes.of_str(text), .None) }
+
+/// Sends what the socket takes. `false` when the other end has gone.
+priv fn Guest.push(mut g: Guest) -> bool needs { std.sys.Net } {
+    while g.gone < g.said.len() {
+        match try std.sys.Net.send_from(g.fd, g.said, g.gone) {
+            .Ok(n) => { if n == 0 { return true }; g.gone += n }
+            .Err(e) => return e.kind is .WouldBlock
+        }
+    }
+    g.said = std.bytes.Bytes.new()
+    g.gone = 0
+    true
+}
+
+/// The size that a browser may ask for.
+priv fn sized(m: Said) -> (u16, u16) { (std.num.clamp(m.a, 20, 500).to_u16(), std.num.clamp(m.b, 8, 300).to_u16()) }
+
+/// Says what is new on the screen, and what the program wants of the terminal.
+priv fn Seat.show(mut s: Seat, mut g: Guest) {
+    let events: Vec<vt.Event> = Vec.new()
+    s.term.drain_events(mut events)
+    for e in events {
+        match e {
+            .Reply(b) => s.typed.push_bytes(b.view_of())
+            .Title(t) => g.tell(std.json.encode(Tell { kind: "title", title: "", text: t.clone() }))
+            .Bell => g.tell(std.json.encode(Tell { kind: "bell", title: "", text: "" }))
+            .OscExt(x) => match x {
+                .Clipboard { selection, data: .Some(b), .. } => {
+                    let raw: Vec<u8> = (try std.enc.base64_decode_vec(b.view_of(), .Standard)).ok() ?? Vec.new()
+                    s.copied.push(std.text.from_utf8_lossy(raw.view_of()))
+                    if selection != "s" { g.tell(std.json.encode(Tell { kind: "copy", title: "", text: std.mem.take(mut s.copied) })) }
+                }
+                .Notification { title, body } => g.tell(std.json.encode(if title == OPENS { Tell { kind: "open", title: "", text: body.clone() } } else { Tell { kind: "alert", title: title.clone(), text: body.clone() } }))
+                _ => {}
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The name of a message to the server that a page is to be opened.
+pub const OPENS: str = "agentblood:open"
+
+/// Whether it is time for a picture, and draws it.
+priv fn Seat.draw(mut s: Seat, mut g: Guest, now: u64) {
+    // Those who are slow miss pictures, not what is on them.
+    if !(s.fresh || s.term.has_dirty()) || g.said.len() > 0 || now - s.drawn < FRAME_NS { return }
+    if s.term.modes().sync_output && now - s.drawn < FRAME_NS * 10 { return }
+    let c = s.term.cursor()
+    let m = Rows { kind: "rows", rows: Vec.new(), lines: s.term.rows(), x: c.col, y: c.row, shape: if !s.term.modes().cursor_visible { "" } else if c.shape is .Bar { "bar" } else { "block" } }
+    for y in 0..s.term.rows() { if s.fresh || s.term.is_dirty(y) { m.rows.push(Drawn { y, runs: runs_of(s.term, y) }) } }
+    s.term.clear_dirty()
+    s.fresh = false
+    s.drawn = now
+    g.tell(std.json.encode(m))
+}
+
+priv fn Seat.push(mut s: Seat) needs { pty.PtySys, std.os.Libc } {
+    if s.typed.len() == 0 { return }
+    let n = std.num.min<u64>(s.typed.len(), 512)
+    let took = match try s.pty.write_some(s.typed.view_of()[0..n]) { .Ok(n) => n, .Err(_) => 0 }
+    if took > 0 { s.typed = kept(s.typed.view_of()[took..s.typed.len()]) }
+}
+
+/// The variables of the programs: those of this one, without what tells of the terminal it runs in.
+fn served_env(env: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.new()
+    for (k, v) in env {
+        let own = ["TERM", "COLORTERM", "COLORFGBG", "TERM_PROGRAM", "TERM_PROGRAM_VERSION", "TERMINFO", "TMUX", "TMUX_PANE", "STY", "WT_SESSION", "VTE_VERSION", "LINES", "COLUMNS", "NO_COLOR", "AGENTBLOOD_SERVE_TOKEN"].any(|n| n == k)
+        if !own && !["KITTY_", "GHOSTTY_", "WEZTERM_", "ITERM_", "ZELLIJ", "ALACRITTY_", "KONSOLE_"].any(|n| k.starts_with(n)) { out.push((k.clone(), v.clone())) }
+    }
+    for (k, v) in [("TERM", "xterm-256color"), ("COLORTERM", "truecolor"), ("AGENTBLOOD_SERVED", "1")] { out.push((k.clone(), v.clone())) }
+    out
+}
+
+/// Everything there is while this runs.
+priv linear struct House {
+    door: Door
+    poll: std.sys.Poller
+    guests: Vec<Guest>
+    seats: Vec<Seat>
+    next: u64
+    program: str
+    args: Vec<str>
+    env: Vec<(str, str)>
+    cwd: str
+}
+
+priv fn guest_token(id: u64) -> std.sys.Token { std.sys.Token { raw: id * 2 } }
+priv fn seat_token(id: u64) -> std.sys.Token { std.sys.Token { raw: id * 2 + 1 } }
+priv fn wants(more: bool) -> std.sys.Interest { if more { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) } }
+
+/// Takes in whoever is at the door.
+priv fn House.greet(mut h: House, listener: std.os.Fd, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    let got = try std.sys.Net.accept_nonblocking(listener)
+    match move got {
+        .Ok(fd) => {
+            let raw = fd.borrow().raw_fd()
+            let id = h.next
+            if h.guests.len_linear() >= GUESTS || (try std.sys.Poll.register(mut h.poll, raw, guest_token(id), wants(false))).is_err() { std.sys.Net.close_quiet(move fd); return }
+            h.next += 1
+            h.guests.push_linear(Guest { id, fd: move fd, since: now })
+        }
+        .Err(_) => {}
+    }
+}
+
+/// Starts the program for a browser that has said how large it is.
+priv fn House.seat(mut h: House, id: u64, m: Said) -> Option<str> needs { std.sys.Poll, pty.PtySys, std.os.Libc } {
+    let (cols, lines) = sized(m)
+    let started = try pty.Pty.spawn(h.program, h.args.view_of(), pty.SpawnOptions { cwd: h.cwd.clone(), env: .Clear(h.env.clone()), size: pty.WinSize.new(lines, cols) })
+    match move started {
+        .Err(e) => .Some("${h.program}: ${e.kind}")
+        .Ok(p) => {
+            let t = vt.Terminal.new(lines.to_u64(), cols.to_u64())
+            t.set_palette(colours(m.on))
+            t.set_color_scheme(if m.on { .Light } else { .Dark })
+            if p.wait_handle().as_raw_fd() is .Some(raw) { let _ = (try std.sys.Poll.register(mut h.poll, raw, seat_token(id), wants(false))).ok() }
+            h.seats.push_linear(Seat { id, pty: move p, term: move t })
+            .None
+        }
+    }
+}
+
+/// Does what a browser says.
+priv fn House.hear(mut h: House, i: u64, m: Said) needs { std.sys.Poll, pty.PtySys, std.os.Libc } {
+    let id = h.guests[i].id
+    let at: Option<u64> = .None
+    for k in 0..h.seats.len_linear() { if h.seats[k].id == id { at = .Some(k) } }
+    let .Some(k) = at else {
+        if m.kind == "size" && h.seat(id, m) is .Some(why) {
+            h.guests[i].tell(std.json.encode(Tell { kind: "alert", title: "", text: why.clone() }))
+            h.guests[i].last = true
+        }
+        return
+    }
+    if m.kind == "size" {
+        let (cols, lines) = sized(m)
+        h.seats[k].term.resize(lines.to_u64(), cols.to_u64())
+        let _ = (try h.seats[k].pty.resize(pty.WinSize.new(lines, cols))).ok()
+        h.seats[k].fresh = true
+        return
+    }
+    if m.kind == "light" {
+        h.seats[k].term.set_palette(colours(m.on))
+        h.seats[k].term.set_color_scheme(if m.on { .Light } else { .Dark })
+        h.seats[k].fresh = true
+        return
+    }
+    let bytes = typed_for(mut h.seats[k].term, m)
+    h.seats[k].typed.push_bytes(bytes.view_of())
+}
+
+/// Reads what a guest has sent. `false` when it is to go.
+priv fn House.listen(mut h: House, i: u64, now: u64) -> bool needs { std.sys.Net, std.sys.Poll, pty.PtySys, std.os.Libc } {
+    let into = std.bytes.Bytes.new()
+    match try std.sys.Net.recv(h.guests[i].fd, mut into) {
+        .Ok(n) => if n == 0 { return false }
+        .Err(e) => return e.kind is .WouldBlock
+    }
+    h.guests[i].heard.push_bytes(into.view_of())
+    if h.guests[i].last { h.guests[i].heard = std.bytes.Bytes.new(); return true }
+    if !h.guests[i].live {
+        let text = h.guests[i].heard.view_of()
+        let .Some(end) = head_end(text) else { return text.len() < 16384 }
+        let a = h.door.answer(text[0..end])
+        h.guests[i].heard = kept(text[end..text.len()])
+        h.guests[i].said.push_bytes(std.bytes.of_str(a.wire()))
+        if a is .Page { .. } { h.guests[i].last = true; return true }
+        h.guests[i].live = true
+        h.guests[i].pinged = now
+    }
+    loop {
+        let (all, used): (Option<http.WsFrame>, u64) = match http.ws_decode_frame(h.guests[i].heard.view_of(), SAID) {
+            .Incomplete => return true
+            .Frame { frame, consumed } => (.Some(frame.clone()), consumed)
+            _ => return false
+        }
+        let .Some(f) = all else { return false }
+        h.guests[i].heard = kept(h.guests[i].heard.view_of()[used..h.guests[i].heard.len()])
+        // Browsers mask all they say.
+        if !f.masked { return false }
+        match f.opcode {
+            http.WS_OPCODE_CLOSE => return false
+            http.WS_OPCODE_PING => http.ws_encode_frame_into(mut h.guests[i].said, true, http.WS_OPCODE_PONG, f.payload.view_of(), .None)
+            http.WS_OPCODE_PONG => {}
+            _ => {
+                h.guests[i].parts.append_cloned(f.payload)
+                if h.guests[i].parts.len() > SAID { return false }
+                if f.fin {
+                    let said = std.mem.take(mut h.guests[i].parts)
+                    let m: Option<Said> = try std.json.decode<Said>(std.text.from_utf8_lossy(said.view_of()))
+                    if m is .Some(m) { h.hear(i, m) }
+                }
+            }
+        }
+    }
+}
+
+/// Where the head of a request ends.
+fn head_end(b: [u8]) -> Option<u64> {
+    for i in 3..b.len() { if b[i] == 10 && b[i - 1] == 13 && b[i - 2] == 10 && b[i - 3] == 13 { return .Some(i + 1) } }
+    .None
+}
+
+priv fn House.part(mut h: House, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    match try h.guests.swap_remove(i) {
+        .Ok(g) => {
+            let Guest { fd, .. } = move g
+            let _ = (try std.sys.Poll.deregister(mut h.poll, fd.borrow().raw_fd())).ok()
+            std.sys.Net.close_quiet(move fd)
+        }
+        .Err(_) => {}
+    }
+}
+
+priv fn House.clear(mut h: House, k: u64) needs { std.sys.Poll, pty.PtySys, std.os.Libc } {
+    match try h.seats.swap_remove(k) {
+        .Ok(s) => {
+            let Seat { pty: p, .. } = move s
+            if p.wait_handle().as_raw_fd() is .Some(raw) { let _ = (try std.sys.Poll.deregister(mut h.poll, raw)).ok() }
+            let _ = p.kill_and_close()
+        }
+        .Err(_) => {}
+    }
+}
+
+/// Where a guest is by now, since others may have gone.
+priv fn House.guest(h: House, id: u64) -> Option<u64> {
+    for i in 0..h.guests.len_linear() { if h.guests[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// What is to be done each time around. Gives how long nothing else will be.
+priv fn House.tidy(mut h: House, now: u64) -> u64 needs { std.sys.Net, std.sys.Poll, pty.PtySys, std.os.Libc } {
+    let wait: u64 = 1_000_000_000
+    let k: u64 = 0
+    while k < h.seats.len_linear() {
+        let id = h.seats[k].id
+        match h.guest(id) {
+            .Some(i) => {
+                h.seats[k].show(mut h.guests[i])
+                h.seats[k].draw(mut h.guests[i], now)
+                if h.seats[k].pty.is_eof() {
+                    // The last thing it drew is of no use to anyone.
+                    http.ws_encode_frame_into(mut h.guests[i].said, true, http.WS_OPCODE_CLOSE, [3, 232], .None)
+                    h.guests[i].last = true
+                    h.clear(k)
+                    continue
+                }
+                if h.seats[k].term.has_dirty() && h.guests[i].said.len() == 0 { wait = std.num.min<u64>(wait, FRAME_NS) }
+            }
+            .None => {
+                // It puts things in order when it is told to go, but not forever.
+                if h.seats[k].left == 0 { h.seats[k].left = now; let _ = (try h.seats[k].pty.signal(.Terminate)).ok() }
+                if h.seats[k].pty.is_eof() || h.seats[k].pty.try_wait().is_some() || now - h.seats[k].left > PATIENCE_NS { h.clear(k); continue }
+                wait = std.num.min<u64>(wait, 100_000_000)
+            }
+        }
+        let more = h.seats[k].typed.len() > 0
+        if more != h.seats[k].waits && h.seats[k].pty.wait_handle().as_raw_fd() is .Some(raw) {
+            h.seats[k].waits = more
+            let _ = (try std.sys.Poll.modify(mut h.poll, raw, seat_token(id), wants(more))).ok()
+        }
+        k += 1
+    }
+    let i: u64 = 0
+    while i < h.guests.len_linear() {
+        if h.guests[i].live && !h.guests[i].last && now - h.guests[i].pinged > PING_NS {
+            h.guests[i].pinged = now
+            http.ws_encode_frame_into(mut h.guests[i].said, true, http.WS_OPCODE_PING, [], .None)
+        }
+        let ok = h.guests[i].push()
+        let more = h.guests[i].said.len() > 0
+        if !ok || h.guests[i].last && !more || (h.guests[i].last || !h.guests[i].live) && now - h.guests[i].since > PATIENCE_NS && !h.guests[i].live { h.part(i); continue }
+        if more != h.guests[i].waits {
+            h.guests[i].waits = more
+            let id = h.guests[i].id
+            let raw = h.guests[i].fd.borrow().raw_fd()
+            let _ = (try std.sys.Poll.modify(mut h.poll, raw, guest_token(id), wants(more))).ok()
+        }
+        i += 1
+    }
+    wait
+}
+
+/// This program, to start it again.
+priv fn own_program(env: Vec<(str, str)>) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let me: Option<str> = try std.sys.Fs.resolve("/proc/self/exe")
+    if me.is_some() { return me }
+    let named = if std.os.argv0_bytes() is .Some(b) { std.text.from_utf8_lossy(b.view_of()) } else { "agentblood-tui" }
+    if named.contains("/") { let at: Option<str> = try std.sys.Fs.resolve(named); at } else { agents.program(named, env) }
+}
+
+/// Serves until it is stopped.
+fn serve(o: Options, env: Vec<(str, str)>) -> u8
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.os.Libc, pty.PtySys } fails { std.sys.IoError }
+{
+    let ip = if o.host == "localhost" { "127.0.0.1" } else { without(if o.host.starts_with("[") { o.host[1..o.host.len()].clone() } else { o.host.clone() }, "]") }
+    if o.no_token && !is_loopback(ip) { std.sys.Stdio.eprintln("agentblood-tui: --no-token is only for this computer, not for ${o.host}"); return 2 }
+    let .Ok(addr) = try std.sys.SocketAddr.parse_ip(ip, o.port) else { std.sys.Stdio.eprintln("agentblood-tui: ${o.host} is no address"); return 2 }
+    let .Some(program) = own_program(env) else { std.sys.Stdio.eprintln("agentblood-tui: cannot find itself"); return 1 }
+    let token: str = ""
+    if !o.no_token {
+        token = if o.token.len() > 0 { o.token.clone() } else { variable(env, "AGENTBLOOD_SERVE_TOKEN") }
+        if token.len() == 0 {
+            let made: Option<Vec<u8>> = try std.sys.Random.bytes(24)
+            let .Some(b) = made else { std.sys.Stdio.eprintln("agentblood-tui: there is nothing random here to make a token of"); return 1 }
+            token = std.enc.hex_str_in(b.view_of(), .Lower)
+        }
+    }
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let shown = if o.public.len() > 0 { o.public.clone() } else { "http://${if is_loopback(ip) { "localhost" } else if ip.contains(":") { "[$ip]" } else { ip.clone() }}:${o.port}" }
+    std.sys.Stdio.write_out("$shown/${if token.len() > 0 && o.token.len() == 0 && variable(env, "AGENTBLOOD_SERVE_TOKEN").len() == 0 { "?token=$token" } else { "" }}\n")?
+    if !is_loopback(ip) && !o.public.starts_with("https:") { std.sys.Stdio.eprintln("Whoever listens on the way can read the token. Put something with HTTPS in front of this, and name it with --public-url.") }
+    let poll = std.sys.Poll.open()?
+    std.sys.Poll.register(mut poll, listener.borrow().raw_fd(), std.sys.Token { raw: 0 }, wants(false))?
+    let h = House { door: Door { token, cookie: "agentblood_${o.port}", public: o.public.clone(), host: std.text.ascii_lower_str(o.host) }, poll: move poll, guests: Vec.new_linear(), seats: Vec.new_linear(), next: 1, program, args: o.rest.clone(), env: served_env(env), cwd: o.cwd.clone() }
+    let ready: Vec<std.sys.PollEvent> = Vec.new()
+    loop {
+        let wait = h.tidy(std.sys.Clock.now())
+        ready.clear()
+        let got = try std.sys.Poll.wait(mut h.poll, mut ready, .Some(wait))
+        if got is .Err(_) { break }
+        let now = std.sys.Clock.now()
+        for e in ready {
+            if e.token.raw == 0 { h.greet(listener, now); continue }
+            let id = e.token.raw / 2
+            if e.token.raw % 2 == 0 {
+                if h.guest(id) is .Some(i) && (e.readable || e.hangup) && !h.listen(i, now) { h.part(i) }
+                continue
+            }
+            for k in 0..h.seats.len_linear() {
+                if h.seats[k].id != id { continue }
+                if e.readable || e.hangup {
+                    let into = std.bytes.Bytes.new()
+                    // What went wrong with reading is an end as well.
+                    let _ = (try h.seats[k].pty.read_within(mut into, std.time.Duration { ns: 0 })).ok()
+                    h.seats[k].term.feed(into.view_of())
+                }
+                if e.writable { h.seats[k].push() }
+            }
+        }
+    }
+    let House { poll: p, guests, seats, .. } = move h
+    (move guests).drain_with { move g => let Guest { fd, .. } = move g; std.sys.Net.close_quiet(move fd) }
+    (move seats).drain_with { move s => let Seat { pty: x, .. } = move s; let _ = x.kill_and_close() }
+    std.sys.Poll.close(mut p)?
     1
 }

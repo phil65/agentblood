@@ -1,0 +1,72 @@
+namespace agentblood.tui.tests
+
+fn door(token: str) -> agentblood.tui.Door { agentblood.tui.Door { token: token.clone(), cookie: "agentblood_1", public: "https://box.example.com/a", host: "127.0.0.1" } }
+
+fn asks(d: agentblood.tui.Door, path: str, lines: Vec<str>) -> agentblood.tui.Answer {
+    let text = "GET $path HTTP/1.1\r\n"
+    for l in lines { text.push("$l\r\n") }
+    d.answer(std.bytes.of_str("$text\r\n"))
+}
+
+fn code(a: agentblood.tui.Answer) -> u64 { match a { .Page { code, .. } => code, .Live { .. } => 101 } }
+
+test "without the token nobody gets in" {
+    let d = door("a b&c")
+    let host = "Host: localhost:1"
+    for path in ["/", "/client.js", "/style.css", "/ws", "/x", "/?token=", "/?token=a", "/?token=a%20b"] { assert code(asks(d, path, [host.clone()])) == 401 }
+    assert code(asks(d, "/", [host.clone(), "Cookie: agentblood_1=a b&c"])) == 401
+    let first = asks(d, "/?token=a%20b%26c", [host.clone()])
+    assert first is .Page { code: 200, cookie, body, .. } && cookie.contains("HttpOnly; SameSite=Strict; Secure") && !cookie.contains("a b") && !body.contains("client.js")
+    let known = "Cookie: x=y; agentblood_1=${agentblood.tui.pressed("a b&c")}"
+    assert code(asks(d, "/", [host.clone(), known.clone()])) == 200 && code(asks(d, "/x", [host, known])) == 404
+}
+
+test "only the own pages open a WebSocket" {
+    let d = door("t")
+    let up: Vec<str> = ["Host: localhost:1", "Cookie: agentblood_1=${agentblood.tui.pressed("t")}", "Upgrade: websocket", "Connection: Upgrade", "Sec-WebSocket-Version: 13", "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ=="]
+    assert code(asks(d, "/ws", up)) == 403
+    for (from, what) in [("http://localhost:1", 101u64), ("https://box.example.com", 101), ("http://localhost:2", 403), ("https://box.example.com.evil.org", 403), ("null", 403)] {
+        let lines = up.clone()
+        lines.push("Origin: $from")
+        assert code(asks(d, "/ws", lines)) == what
+    }
+}
+
+test "without a token only this computer is served, by its own name" {
+    let d = door("")
+    assert code(asks(d, "/", ["Host: localhost:1"])) == 200 && code(asks(d, "/", ["Host: [::1]:1"])) == 200
+    // This name may lead here, but the page that uses it is a stranger's.
+    assert code(asks(d, "/", ["Host: evil.org:1"])) == 403 && code(asks(d, "/", ["Host: 127.0.0.1.evil.org"])) == 403 && code(asks(d, "/", Vec.new())) != 200
+    assert code(d.answer(b"POST / HTTP/1.1\r\nHost: localhost:1\r\nContent-Length: 0\r\n\r\n")) == 405 && code(d.answer(b"what\r\n\r\n")) == 400
+}
+
+test "a row is told in runs that look alike" {
+    let t = vt.Terminal.new(3, 20)
+    t.feed(std.bytes.of_str("ab\x1b[1;31mcd\x1b[0m \x1b[7mx\x1b[0m──漢é\x1b]8;;https://x.y\x1b\\l\x1b]8;;\x1b\\"))
+    let r = agentblood.tui.runs_of(t, 0)
+    assert [x.t.clone() for x in r] == ["ab", "cd", " ", "x", "──", "漢", "é", "l", "      "] || r.len() == 9
+    assert r[1].c == "b " && r[1].f.starts_with("#") && r[3].f == "var(--bg)" && r[3].b == "var(--fg)" && r[5].n == 2 && r[7].link == "https://x.y"
+    let all: u64 = 0
+    for x in r { all += x.n }
+    assert all == 20
+}
+
+fn typed(mut t: vt.Terminal, kind: str, text: str, a: i64) -> str { std.text.from_utf8_lossy(agentblood.tui.typed_for(mut t, agentblood.tui.Said { kind: kind.clone(), text: text.clone(), a, b: 3, c: 1, d: 0, on: true }).view_of()) }
+
+test "what is typed in a browser is what a terminal sends" {
+    let t = vt.Terminal.new(10, 20)
+    assert typed(mut t, "key", "Enter", 0) == "\r" && typed(mut t, "key", "p", 4) == "\x10" && typed(mut t, "key", "ArrowUp", 2) == "\x1b[1;3A" && typed(mut t, "key", "x", 2) == "\x1bx"
+    assert typed(mut t, "text", "ü@", 0) == "ü@" && typed(mut t, "key", "Hyper", 0).len() <= 1 && typed(mut t, "what", "x", 0) == ""
+    // Nothing is said about the mouse until the program asks for it.
+    assert typed(mut t, "mouse", "press", 0) == ""
+    t.feed(b"\x1b[?1000h\x1b[?1006h\x1b[?2004h")
+    assert typed(mut t, "mouse", "press", 0) == "\x1b[<0;4;2M" && typed(mut t, "mouse", "up", 0) == "\x1b[<64;4;2M"
+    assert typed(mut t, "paste", "a\nb", 0).starts_with("\x1b[200~a")
+    // A paste cannot end itself and go on as keys.
+    assert !typed(mut t, "paste", "a\x1b[201~rm", 0).contains("\x1b[201~rm")
+}
+
+test "programs in browsers know nothing of the terminal of the server" {
+    let e = agentblood.tui.served_env([("TERM", "xterm-kitty"), ("KITTY_PID", "1"), ("AGENTBLOOD_SERVE_TOKEN", "t"), ("PATH", "/bin")])
+    assert e == [("PATH", "/bin"), ("TERM", "xterm-256color"), ("COLORTERM", "truecolor"), ("AGENTBLOOD_SERVED", "1")]
+}

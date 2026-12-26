@@ -1,5 +1,5 @@
 Workspace {
-    members: ["core", "cli", "app", "tui", "pkg/abi", "pkg/ui", "pkg/ui/app", "pkg/ui/authority", "pkg/ui/doc", "pkg/ui/handoff", "pkg/ui/render_plan", "pkg/ui/tokens", "pkg/tui", "pkg/terminal"]
+    members: ["core", "cli", "app", "tui", "pkg/abi", "pkg/ui", "pkg/ui/app", "pkg/ui/authority", "pkg/ui/doc", "pkg/ui/handoff", "pkg/ui/render_plan", "pkg/ui/tokens", "pkg/tui", "pkg/terminal", "pkg/vt"]
     toolchain: "0.0.23"
     grants: [
         Grant { via: ["acp", "http", "schedule"], caps: [.Clock] }
