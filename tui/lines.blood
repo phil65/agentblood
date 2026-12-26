@@ -4,7 +4,12 @@ namespace agentblood.tui
 
 /// A piece of a line in one style.
 @derive(std.Eq)
-pub struct Bit { pub text: str, pub style: tui.Style = tui.Style {} }
+pub struct Bit {
+    pub text: str
+    pub style: tui.Style = tui.Style {}
+    /// Where a click on it leads.
+    pub to: Option<str> = .None
+}
 
 @derive(std.Eq)
 pub struct Line {
@@ -86,8 +91,55 @@ fn styled(look: agents.Look, base: tui.Style, th: tui.Theme) -> tui.Style {
     s
 }
 
+/// A Mermaid diagram drawn with characters, cut at `width`; `.None` when it cannot be read.
+pub fn diagram(source: str, width: u64, th: tui.Theme) -> Option<Vec<Line>> {
+    let text: Option<str> = try mermaid.render_text(source, mermaid.TextOptions { max_cols: 1000, max_rows: 300 })
+    let .Some(t) = text else { return .None }
+    let out: Vec<Line> = Vec.new()
+    for l in t.trim_end().split("\n") {
+        let bits: Vec<Bit> = Vec.new()
+        // Lines in one colour, words in another.
+        let shown = clip(l, width)
+        let at: u64 = 0
+        while at < shown.len() {
+            let end = std.text.next_grapheme(shown, at)
+            let c = shown[at..end].clone()
+            at = end
+            let s = pen(if c.len() == 3 && c.byte(0) == 0xE2 && c.byte(1) >= 0x94 && c.byte(1) <= 0x97 { th.link } else { th.text })
+            let n = bits.len()
+            if n > 0 && bits[n - 1].style == s { bits[n - 1].text.push(c) } else { bits.push(bit(c, s)) }
+        }
+        out.push(Line { bits: move bits })
+    }
+    .Some(out)
+}
+
+/// `text` cut at `width`, blanks and all.
+fn clip(text: str, width: u64) -> str {
+    if wide(text) <= width { return text.clone() }
+    let n: u64 = 1
+    let i: u64 = 0
+    while i < text.len() {
+        let end = std.text.next_grapheme(text, i)
+        n += wide(text[i..end])
+        if n > width { break }
+        i = end
+    }
+    "${text[0..i]}…"
+}
+
+/// What becomes of Mermaid diagrams.
+@derive(std.Copy, std.Eq)
+pub enum Diagrams {
+    /// They stay as they were written.
+    Source
+    Drawn
+    /// They are drawn, except the last one, which may still be growing.
+    Growing
+}
+
 /// `text` as Markdown.
-pub fn prose(text: str, width: u64, base: tui.Style, th: tui.Theme) -> Vec<Line> {
+pub fn prose(text: str, width: u64, base: tui.Style, th: tui.Theme, diagrams: Diagrams = .Source) -> Vec<Line> {
     let out: Vec<Line> = Vec.new()
     let ps = agents.paragraphs(clean(text))
     for i in 0..ps.len() {
@@ -97,7 +149,15 @@ pub fn prose(text: str, width: u64, base: tui.Style, th: tui.Theme) -> Vec<Line>
         let w = less(width, left)
         let lines: Vec<Line> = match p.kind {
             .Rule => [one(std.text.repeat("─", w), pen(th.faint))]
-            .Code => code(p.code, p.lang, w, false, th)
+            .Code => {
+                let draw = p.lang == "mermaid" && (diagrams is .Drawn || diagrams is .Growing && i + 1 < ps.len())
+                let drawn: Option<Vec<Line>> = if draw { diagram(p.code, w, th) } else { .None }
+                if move drawn is .Some(d) { d } else {
+                    let c = code(p.code, p.lang, w, false, th)
+                    if draw { c.push(one("This diagram cannot be drawn", pen(th.faint))) }
+                    c
+                }
+            }
             .Text | .Heading { .. } => {
                 let s = base
                 if p.kind is .Heading { level } {
@@ -135,7 +195,7 @@ fn unmarked(text: str) -> str {
 priv fn words(all: Vec<agents.Words>, width: u64, base: tui.Style, th: tui.Theme) -> Vec<Line> {
     let out: Vec<Line> = Vec.new()
     for l in agents.broken(targets(all), width.to_f32(), |s, _look| wide(s).to_f32()) {
-        out.push(Line { bits: [Bit { text: p.text.clone(), style: styled(p.look, base, th) } for p in l] })
+        out.push(Line { bits: [Bit { text: p.text.clone(), style: styled(p.look, base, th), to: p.link.clone() } for p in l] })
     }
     out
 }
@@ -231,22 +291,117 @@ priv fn padded(n: u64, width: u64) -> str {
     "${std.text.repeat(" ", width - std.num.min(width, s.len()))}$s"
 }
 
+/// How wide the numbers of a diff are.
+priv fn digits_of(all: Vec<str>) -> u64 {
+    let n: u64 = 1
+    for l in all {
+        if l.starts_with("@@") {
+            let (a, b) = hunk_start(l)
+            n = std.num.max(n, "${std.num.max(a, b) + 200}".len())
+        }
+    }
+    n
+}
+
+/// How changes are shown.
+@derive(std.Copy, std.Eq)
+pub struct Sides { pub split: bool = false, pub wrap: bool = false }
+
+/// The first of what a line of code becomes, with a mark when there is more.
+priv fn cut(move lines: Vec<Line>, wrap: bool, th: tui.Theme) -> Vec<Line> {
+    if wrap || lines.len() < 2 { return lines }
+    lines.truncate(1)
+    lines[0].bits.push(bit("›", pen(th.faint)))
+    lines
+}
+
+/// A line of one side: its number, or `.None` for a gap.
+priv struct Half { number: Option<u64>, lines: Vec<Line> }
+
+/// The old text at the left and the new one at the right.
+priv fn beside(path: str, all: Vec<str>, width: u64, wrap: bool, th: tui.Theme) -> Vec<Line> {
+    let out: Vec<Line> = Vec.new()
+    let digits = digits_of(all)
+    let half = (width - 1) / 2
+    let room = less(half, digits + 2)
+    let before = syntax.start(lang_of(path))
+    let after = syntax.start(lang_of(path))
+    let old: u64 = 1
+    let new: u64 = 1
+    let gone: Vec<Half> = Vec.new()
+    let come: Vec<Half> = Vec.new()
+    let n = std.num.min(all.len(), MOST_LINES)
+    for i in 0..n + 1 {
+        let l: str = if i < n { all[i].clone() } else { "" }
+        let sign: str = if l.len() > 0 { l[0..1].clone() } else { " " }
+        if i < n && sign == "-" {
+            gone.push(Half { number: .Some(old), lines: cut(colored(mut before, l[1..l.len()].clone(), room - 1, th), wrap, th) })
+            old += 1
+            continue
+        }
+        if i < n && sign == "+" {
+            come.push(Half { number: .Some(new), lines: cut(colored(mut after, l[1..l.len()].clone(), room - 1, th), wrap, th) })
+            new += 1
+            continue
+        }
+        for k in 0..std.num.max(gone.len(), come.len()) {
+            let a: Half = if k < gone.len() { Half { number: gone[k].number, lines: gone[k].lines.clone() } } else { Half { number: .None, lines: Vec.new() } }
+            let b: Half = if k < come.len() { Half { number: come[k].number, lines: come[k].lines.clone() } } else { Half { number: .None, lines: Vec.new() } }
+            both(mut out, a, b, half, digits, tui.Color.tint(th.base, th.danger.foreground, 36), tui.Color.tint(th.base, th.ok.foreground, 36), th)
+        }
+        gone.clear()
+        come.clear()
+        if i == n { break }
+        if l.starts_with("@@") {
+            let (a, b) = hunk_start(l)
+            old = a
+            new = b
+            before.reset()
+            after.reset()
+            out.push(one(fit(l, width), pen(th.faint)))
+            continue
+        }
+        let rest = if sign == " " && l.len() > 0 { l[1..l.len()].clone() } else { l.clone() }
+        let _ = colored(mut before, rest, room - 1, th)
+        let same = cut(colored(mut after, rest, room - 1, th), wrap, th)
+        both(mut out, Half { number: .Some(old), lines: same.clone() }, Half { number: .Some(new), lines: same.clone() }, half, digits, tui.Color {}, tui.Color {}, th)
+        old += 1
+        new += 1
+    }
+    if all.len() > MOST_LINES { out.push(one("… ${all.len() - MOST_LINES} more lines", pen(th.faint))) }
+    out
+}
+
+/// Puts two halves on lines, as many as the longer one needs.
+priv fn both(mut out: Vec<Line>, a: Half, b: Half, half: u64, digits: u64, left: tui.Color, right: tui.Color, th: tui.Theme) {
+    for k in 0..std.num.max(std.num.max(a.lines.len(), b.lines.len()), 1) {
+        let bits: Vec<Bit> = Vec.new()
+        for side in 0..2 {
+            let h = if side == 0 { a } else { b }
+            let back = if side == 0 { left } else { right }
+            let ground = if h.number.is_some() { back } else { th.sunken }
+            let start = if k == 0 && h.number is .Some(n) { "${padded(n, digits)} " } else { std.text.repeat(" ", digits + 1) }
+            let used = wide(start)
+            bits.push(bit(start, tui.Style { background: ground, ..pen(th.faint) }))
+            if k < h.lines.len() { for x in h.lines[k].bits { used += wide(x.text); bits.push(Bit { style: tui.Style { background: ground, ..x.style }, ..x.clone() }) } }
+            bits.push(bit(std.text.repeat(" ", half - std.num.min(half, used)), tui.Style { background: ground }))
+            if side == 0 { bits.push(bit("│", pen(th.faint))) }
+        }
+        out.push(Line { bits: move bits })
+    }
+}
+
 /// A unified diff with line numbers.
-pub fn changes(path: str, patch: str, width: u64, th: tui.Theme) -> Vec<Line> {
+pub fn changes(path: str, patch: str, width: u64, th: tui.Theme, sides: Sides = Sides { wrap: true }) -> Vec<Line> {
     let out: Vec<Line> = Vec.new()
     // Agents may say only which files changed.
     if patch.trim_view().len() == 0 { return out }
     let all = clean(patch).trim_end().split("\n")
+    if sides.split { return beside(path, all, width, sides.wrap, th) }
     let lexer = syntax.start(lang_of(path))
     let old: u64 = 1
     let new: u64 = 1
-    let digits: u64 = 1
-    for l in all {
-        if l.starts_with("@@") {
-            let (a, b) = hunk_start(l)
-            digits = std.num.max(digits, "${std.num.max(a, b) + 200}".len())
-        }
-    }
+    let digits = digits_of(all)
     let room = less(width, digits * 2 + 4)
     for i in 0..std.num.min(all.len(), MOST_LINES) {
         let l = all[i]
@@ -268,7 +423,7 @@ pub fn changes(path: str, patch: str, width: u64, th: tui.Theme) -> Vec<Line> {
         }
         if sign != "+" { old += 1 }
         if sign != "-" { new += 1 }
-        let lines = colored(mut lexer, rest, room, th)
+        let lines = cut(colored(mut lexer, rest, room - 1, th), sides.wrap, th)
         for k in 0..lines.len() {
             let start: Vec<Bit> = [bit(if k == 0 { numbers } else { "$blank $blank" }, pen(th.faint)), bit(if k == 0 { " $sign " } else { "   " }, pen(ink))]
             start.append_cloned(lines[k].bits)

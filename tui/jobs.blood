@@ -1,0 +1,59 @@
+/// What [[State]] wants done outside of itself. `State` only says so; `world.blood` does it.
+namespace agentblood.tui
+
+@derive(std.Eq)
+pub enum Job {
+    /// Changes a setting in `config.toml`.
+    Save { key: str, value: str }
+    Pins(Vec<str>)
+    /// Puts text on the clipboard.
+    Copy(str)
+    /// Shows a page in the browser.
+    Browse(str)
+    /// Reads the files that `text` names and sends it all. `tree` holds what was picked from the tree.
+    Send { agent: u64, session: str, text: str, how: agents.Delivery, notes: Vec<agents.Part> }
+    /// Keeps a prompt for the next time.
+    Remember { text: str, shell: bool, cwd: str }
+    /// Keeps a session for the next time.
+    Keep(Recent)
+    Alert { title: str, text: str, asks: bool }
+    /// Lists the files under `root`.
+    Survey { root: str }
+    /// Reads what is in a file, for the tree.
+    Outline { path: str }
+    /// Makes `path` the folder for new sessions, if it is one.
+    Enter { path: str }
+    /// Runs a line in the shell of a session.
+    Run { agent: u64, session: str, id: str, line: str, cwd: str }
+    /// Types a line into what runs there.
+    Type { agent: u64, session: str, line: str }
+    Interrupt { agent: u64, session: str }
+    /// Ends the shell of a session.
+    Hang { agent: u64, session: str }
+    /// Leaves the screen to a command, such as one that signs in.
+    Aside { words: Vec<str>, env: Vec<(str, str)>, cwd: str, then: Option<Msg> }
+    /// Starts an agent once, to see what it says about itself.
+    Try { profile: str }
+    /// Saves what is on the screen.
+    Screen
+    /// Writes a file into the folder for downloads.
+    Export { name: str, bytes: Vec<u8> }
+    /// Hands a picture to the terminal, which draws it where its cells are.
+    Picture { id: u32, png: Vec<u8>, cols: u64, rows: u64 }
+}
+
+/// A session of an earlier time, of any agent.
+@derive(std.Eq, std.Json)
+pub struct Recent {
+    pub agent: str
+    pub name: str
+    pub session: str
+    pub cwd: str
+    pub title: str = ""
+    /// Seconds since 1970.
+    pub time: u64 = 0
+}
+
+/// A line of the history of prompts.
+@derive(std.Eq, std.Json)
+pub struct Past { pub text: str, pub shell: bool = false, pub cwd: str = "", pub time: u64 = 0 }

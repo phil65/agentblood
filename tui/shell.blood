@@ -1,0 +1,217 @@
+/// A shell for each session, in a terminal of its own, so that the folder and the variables of one command
+/// are there for the next. One task runs them all.
+///
+/// The shell has no prompt and no echo. Before it would show its prompt it writes a mark with the exit code
+/// and the folder, so where the output of a command ends is not guessed.
+namespace agentblood.tui
+
+@derive(std.Eq)
+pub enum Errand {
+    Run { agent: u64, session: str, id: str, line: str, cwd: str }
+    Type { agent: u64, session: str, line: str }
+    Interrupt { agent: u64, session: str }
+    Hang { agent: u64, session: str }
+}
+
+const MARK: str = "\x1b]7734;"
+
+/// Longer lines, and more than one, go through a file: a terminal takes in only so much at a time.
+const LONG: u64 = 900
+
+/// How long a shell may take to be ready; some have much to read first.
+const READY_NS: u64 = 15_000_000_000
+
+priv linear struct Shed {
+    agent: u64
+    session: str
+    pty: pty.Pty
+    /// The command that runs.
+    run: Option<str>
+    /// What was read but may be the start of a mark.
+    rest: Vec<u8>
+    ready: bool
+    /// The line to write once the shell is ready, and since when it waits.
+    first: Option<str>
+    since: u64
+    stopped: bool
+}
+
+/// Something read from a shell.
+@derive(std.Eq)
+pub enum Read {
+    Bytes(Vec<u8>)
+    /// A command has ended.
+    Mark { code: u64, cwd: str }
+}
+
+/// Splits what was read at the marks. What may be the start of one stays in `rest`.
+pub fn marks(mut rest: Vec<u8>, more: [u8]) -> Vec<Read> {
+    for b in more { rest.push(b) }
+    let out: Vec<Read> = Vec.new()
+    let mark: [u8] = std.bytes.of_str(MARK)
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < rest.len() {
+        if rest[i] != 27 { i += 1; continue }
+        let n = std.num.min(mark.len(), rest.len() - i)
+        let same = true
+        for k in 0..n { if rest[i + k] != mark[k] { same = false } }
+        if !same { i += 1; continue }
+        // Up to the bell that ends it.
+        let end = i + n
+        while end < rest.len() && rest[end] != 7 { end += 1 }
+        if end >= rest.len() {
+            if end - i > 8192 { i += 1; continue }
+            break
+        }
+        if i > from { out.push(.Bytes(rest.slice(from, i))) }
+        let body = std.text.from_utf8_lossy(rest.slice(i + mark.len(), end).view_of())
+        let cut = body.find(";") ?? body.len()
+        out.push(.Mark { code: std.num.parse_u64(body[0..cut].clone()) ?? 0, cwd: if cut < body.len() { body[cut + 1..body.len()].clone() } else { "" } })
+        i = end + 1
+        from = i
+    }
+    if i > from { out.push(.Bytes(rest.slice(from, i))) }
+    rest = rest.slice(i, rest.len())
+    out
+}
+
+/// `text` as one word of a shell.
+pub fn quoted(text: str) -> str { "'${text.replace("'", "'\\''")}'" }
+
+/// The program and its arguments, and what makes it quiet.
+priv fn chosen(env: Vec<(str, str)>) -> Option<(str, Vec<str>, str)> needs { std.sys.Fs } {
+    let own: str = if env.find(|e| e.0 == "SHELL") is .Some(e) { e.1.clone() } else { "" }
+    let program: Option<str> = if own.ends_with("/bash") || own.ends_with("/zsh") { agents.program(own, env) } else { .None }
+    if program.is_none() { program = agents.program("bash", env) }
+    if program.is_none() { program = agents.program("zsh", env) }
+    let .Some(p) = program else { return .None }
+    let say = "printf '\\033]7734;%s;%s\\007' \"$$?\" \"$$PWD\""
+    if p.ends_with("zsh") {
+        return .Some((p, ["-i"], " unsetopt zle prompt_sp prompt_cr; PROMPT=; PS2=; RPROMPT=; stty -echo; __ab_mark() { $say }; precmd_functions=(__ab_mark); preexec_functions=()\n"))
+    }
+    .Some((p, ["--noediting", "-i"], " PS1=; PS2=; stty -echo; __ab_mark() { $say; }; PROMPT_COMMAND=__ab_mark\n"))
+}
+
+priv fn close_shed(move s: Shed) needs { pty.PtySys, std.os.Libc } {
+    let Shed { pty: p, .. } = move s
+    let _ = p.kill_and_close()
+}
+
+priv fn drop_at(mut all: Vec<Shed>, i: u64) needs { pty.PtySys, std.os.Libc } {
+    match try all.swap_remove(i) { .Ok(s) => close_shed(move s), .Err(_) => {} }
+}
+
+/// Does what `errands` say until it is closed. `folder` is where commands go that are too long to type.
+pub fn shells(errands: std.sync.Channel<Errand>, out: std.sync.Sink<Msg>, waker: terminal.Waker, env: Vec<(str, str)>, folder: str)
+    needs { std.sys.Clock, std.sys.Fs, std.os.Libc, pty.PtySys, terminal.TermWakeSys }
+{
+    let all: Vec<Shed> = Vec.new_linear()
+    loop {
+        let next: Option<Errand> = .None
+        if all.len_linear() == 0 {
+            // Nothing can happen until someone wants something.
+            match move (try errands.recv()) { .Ok(e) => next = .Some(move e), .Err(_) => break }
+        } else {
+            let got = errands.try_recv()
+            match move got { .Ok(e) => next = .Some(move e), .Err(_) => if errands.is_closed() { break } }
+        }
+        if move next is .Some(e) { attend(mut all, e, out, waker, env, folder) }
+        let i: u64 = 0
+        while i < all.len_linear() {
+            if listen(mut all[i], out, waker, folder) { i += 1 } else { drop_at(mut all, i) }
+        }
+    }
+    (move all).drain_with { move s => close_shed(move s) }
+}
+
+priv fn tell(out: std.sync.Sink<Msg>, waker: terminal.Waker, move m: Msg) needs { terminal.TermWakeSys } {
+    let _ = out.send(move m)
+    let _ = waker.wake()
+}
+
+/// Writes to a shell. One that is gone is found out by [[listen]].
+priv fn typed_in(mut p: pty.Pty, bytes: [u8]) needs { pty.PtySys, std.os.Libc } { let _ = (try p.write_all(bytes)).ok() }
+
+priv fn attend(mut all: Vec<Shed>, e: Errand, out: std.sync.Sink<Msg>, waker: terminal.Waker, env: Vec<(str, str)>, folder: str)
+    needs { std.sys.Clock, std.sys.Fs, std.os.Libc, pty.PtySys, terminal.TermWakeSys }
+{
+    let (agent, session) = match e { .Run { agent, session, .. } | .Type { agent, session, .. } | .Interrupt { agent, session } | .Hang { agent, session } => (agent, session.clone()) }
+    let at: Option<u64> = .None
+    for i in 0..all.len_linear() { if all[i].agent == agent && all[i].session == session { at = .Some(i) } }
+    match e {
+        .Run { id, line, cwd, .. } => {
+            let text = line.trim_end()
+            let typed = "$text\n"
+            if text.contains("\n") || text.len() > LONG {
+                let path = "$folder/run$agent"
+                // A file is one command to the shell, whatever is in it.
+                if (try std.sys.Fs.write(path, std.bytes.of_str("$text\n").view_of().to_vec())).is_err() {
+                    tell(out, waker, .Ran { agent, session, id: id.clone(), bytes: Vec.new(), ended: .Some("no place for the command"), cwd: "" })
+                    return
+                }
+                typed = " . ${quoted(path)}\n"
+            }
+            if at is .Some(i) {
+                all[i].run = .Some(id.clone())
+                all[i].stopped = false
+                if all[i].ready { typed_in(mut all[i].pty, std.bytes.of_str(typed)) } else { all[i].first = .Some(typed) }
+                return
+            }
+            let .Some((program, args, quiet)) = chosen(env) else {
+                tell(out, waker, .Ran { agent, session, id: id.clone(), bytes: Vec.new(), ended: .Some("there is no bash and no zsh"), cwd: "" })
+                return
+            }
+            let vars: Vec<(str, str)> = [(x.0.clone(), x.1.clone()) for x in env if !["TERM", "PAGER", "GIT_PAGER", "MANPAGER", "PROMPT_COMMAND"].any(|k| k == x.0)]
+            for (k, v) in [("TERM", "xterm-256color"), ("PAGER", "cat"), ("GIT_PAGER", "cat"), ("MANPAGER", "cat")] { vars.push((k.clone(), v.clone())) }
+            let started = try pty.Pty.spawn(program, args.view_of(), pty.SpawnOptions { cwd: cwd.clone(), env: .Clear(vars), size: pty.WinSize.new(40, 120) })
+            match move started {
+                .Ok(p) => {
+                    typed_in(mut p, std.bytes.of_str(quiet))
+                    all.push_linear(Shed { agent, session, pty: move p, run: .Some(id.clone()), rest: Vec.new(), ready: false, first: .Some(typed), since: std.sys.Clock.now(), stopped: false })
+                }
+                .Err(x) => tell(out, waker, .Ran { agent, session, id: id.clone(), bytes: Vec.new(), ended: .Some("$program: ${x.kind}"), cwd: "" })
+            }
+        }
+        .Type { line, .. } => if at is .Some(i) { typed_in(mut all[i].pty, std.bytes.of_str("$line\n")) }
+        .Interrupt { .. } => if at is .Some(i) {
+            // Whatever does not stop the first time goes with its shell.
+            if all[i].stopped { let _ = (try all[i].pty.signal(.Kill)).ok() } else { typed_in(mut all[i].pty, [3]) }
+            all[i].stopped = true
+        }
+        .Hang { .. } => if at is .Some(i) { drop_at(mut all, i) }
+    }
+}
+
+/// Takes what the shell has written. `false` when it is gone.
+priv fn listen(mut s: Shed, out: std.sync.Sink<Msg>, waker: terminal.Waker, folder: str) -> bool needs { std.sys.Clock, std.sys.Fs, std.os.Libc, pty.PtySys, terminal.TermWakeSys } {
+    let into = std.bytes.Bytes.new()
+    let got = try s.pty.read_within(mut into, std.time.Duration { ns: 25_000_000 })
+    let gone = match got { .Ok(n) => n == 0, .Err(x) => !(x.kind is .TimedOut) }
+    let bytes: Vec<u8> = Vec.new()
+    let end: Option<(str, str)> = .None
+    for r in marks(mut s.rest, into.view_of()) {
+        match r {
+            .Bytes(b) => if s.ready { bytes.append_cloned(b) }
+            .Mark { code, cwd } => {
+                if s.ready { end = .Some(("exit $code", cwd.clone())) } else {
+                    // What it said until here was about itself.
+                    s.ready = true
+                    if std.mem.take(mut s.first) is .Some(line) { typed_in(mut s.pty, std.bytes.of_str(line)) }
+                }
+            }
+        }
+    }
+    if !s.ready && std.sys.Clock.now() - s.since > READY_NS { end = .Some(("the shell did not get ready", "")); gone = true }
+    if gone && end.is_none() { end = .Some(("the shell has ended", "")) }
+    let .Some(id) = s.run.clone() else { return !gone }
+    if bytes.len() > 0 || end.is_some() {
+        let (how, cwd): (Option<str>, str) = if end is .Some((h, c)) { (.Some(h.clone()), c.clone()) } else { (.None, "") }
+        if how.is_some() {
+            s.run = .None
+            let _ = (try std.sys.Fs.remove("$folder/run${s.agent}")).ok()
+        }
+        tell(out, waker, .Ran { agent: s.agent, session: s.session.clone(), id, bytes: move bytes, ended: how, cwd })
+    }
+    !gone
+}

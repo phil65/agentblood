@@ -1,0 +1,300 @@
+/// The block cursor, and the text that is picked with the mouse.
+namespace agentblood.tui
+
+/// The blocks of the transcript in order, with the line at which each starts: rows, and what folds in them.
+priv fn State.blocks(s: State) -> Vec<(str, i64)> {
+    let out: Vec<(str, i64)> = Vec.new()
+    let y: i64 = 0
+    for m in s.made {
+        // The empty line between rows belongs to none.
+        let lead: i64 = if m.first > 0 { 1 } else { 0 }
+        let any = false
+        for i in 0..m.lines.len() {
+            if m.lines[i].on is .Some(.Fold { key, .. }) {
+                out.push((key.clone(), y + i.to_i64()))
+                any = true
+            }
+        }
+        if !any && m.lines.len() > 0 { out.push((m.key.clone(), y + lead)) }
+        y += m.lines.len().to_i64()
+    }
+    out
+}
+
+/// Moves to the next block up or down, and brings it on the screen.
+pub fn State.mark(mut s: State, down: bool) {
+    let all = s.blocks()
+    if all.len() == 0 { return }
+    let at = all.len() - 1
+    if s.marked is .Some(key) && all.find_index(|b| b.0 == key) is .Some(i) { at = if down { std.num.min(i + 1, all.len() - 1) } else { i.saturating_sub(1) } }
+    s.marked = .Some(all[at].0.clone())
+    let top = all[at].1
+    let h = s.height.to_i64()
+    let from = s.list.visible_range(h, 0).offset_y
+    if top < from || top >= from + h { s.list.scroll_to(top - h / 3, h) }
+}
+
+/// The row that the block is, or is in.
+pub fn State.row_of(s: State, key: str) -> Option<u64> { s.made.find_index(|m| m.key == key || m.lines.any(|l| l.on is .Some(.Fold { key: k, .. }) && k == key)) }
+
+/// The tool call that the block is.
+pub fn State.tool_of(s: State, key: str) -> Option<agents.Tool> {
+    let .Some(i) = s.pool.current else { return .None }
+    if key.starts_with("t:") { return s.pool.open[i].thread.tool(key[2..key.len()]) }
+    // The only tool call of its row has a row of its own, which folds under the call's key.
+    .None
+}
+
+/// What the block says, as it was written rather than as it is drawn.
+pub fn State.words_of(s: State, key: str) -> str {
+    let .Some(i) = s.pool.current else { return "" }
+    let t = s.pool.open[i].thread
+    if s.tool_of(key) is .Some(x) { return tool_words(t, x) }
+    let .Some(k) = s.row_of(key) else { return "" }
+    let r = s.pool.open[i].rows.rows[k]
+    let all: Vec<str> = Vec.new()
+    for n in r.first..r.last + 1 {
+        let e = t.entries[n]
+        all.push(match e.kind {
+            .Tool => tool_words(t, t.tools[e.tool])
+            .Command => "$$ ${t.shells[e.tool].command}\n${t.shells[e.tool].text()}"
+            .Child => t.children[e.tool].title.clone()
+            _ => e.words()
+        })
+    }
+    std.text.join(all, "\n\n")
+}
+
+priv fn tool_words(t: agents.Thread, x: agents.Tool) -> str {
+    let all: Vec<str> = [x.title.clone()]
+    for b in x.blocks {
+        match b {
+            .Text(s) => all.push(s.clone())
+            .Diff { path, patch, .. } => all.push("--- $path\n+++ $path\n$patch")
+            .Terminal { id } => if t.shell(id) is .Some(c) { all.push("$$ ${c.command}\n${c.text()}") }
+            .Part(p) => all.push(p.label())
+            .Session { .. } | .Other { .. } => {}
+        }
+    }
+    if x.blocks.len() == 0 && x.output is .Some(o) { all.push(o.clone()) }
+    std.text.join(all, "\n")
+}
+
+/// The image in the block, if there is one.
+priv fn State.image_of(s: State, key: str) -> Option<(str, Vec<u8>)> {
+    let .Some(i) = s.pool.current else { return .None }
+    let parts: Vec<agents.Part> = Vec.new()
+    if s.tool_of(key) is .Some(x) { for b in x.blocks { if b is .Part(p) { parts.push(p.clone()) } } } else if s.row_of(key) is .Some(k) {
+        for p in s.pool.open[i].thread.entries[s.pool.open[i].rows.rows[k].first].parts { parts.push(p.part.clone()) }
+    }
+    for p in parts { if p is .Image { mime, data, .. } { return .Some((mime.clone(), data.clone())) } }
+    .None
+}
+
+/// Whether the key did something with the block that is marked. Only with nothing written.
+pub fn State.in_blocks(mut s: State, code: u32, mods: u8) -> bool {
+    let .Some(key) = s.marked.clone() else { return false }
+    if s.draft.text.len() > 0 || s.shell || mods != 0 { return false }
+    if code == terminal.KEY_UP { s.mark(false); return true }
+    if code == terminal.KEY_DOWN { s.mark(true); return true }
+    if code == terminal.KEY_ENTER {
+        for m in s.made {
+            for l in m.lines {
+                if l.on is .Some(.Fold { key: k, open }) && k == key { let _ = s.on(.Fold { key: k.clone(), open }); return true }
+                if m.key == key && l.on is .Some(.Child { session: id }) { let _ = s.on(.Child { session: id.clone() }); return true }
+            }
+        }
+        return true
+    }
+    match code {
+        'c' => {
+            s.jobs.push(.Copy(s.words_of(key)))
+            s.pool.news.push("Copied")
+        }
+        'p' => {
+            let quoted = std.text.join(["> $l" for l in s.words_of(key).trim_end().split("\n")], "\n")
+            s.marked = .None
+            s.draft.insert("$quoted\n\n")
+        }
+        'v' => if s.image_of(key) is .Some((mime, data)) {
+            s.jobs.push(.Export { name: "agentblood-picture.${if mime.ends_with("jpeg") { "jpg" } else { lang_of(mime.replace("/", ".").replace("+xml", "")) }}", bytes: data })
+        } else { s.jobs.push(.Export { name: "agentblood-block.svg", bytes: s.block_svg(key) }) }
+        'm' => { let _ = s.on(.Show { page: .Block { key: key.clone() } }) }
+        'd' => if s.row_of(key) is .Some(k) { let _ = s.on(.Turn { key: s.made[k].key.clone() }) }
+        'r' => if s.tool_of(key).is_some() { let _ = s.on(.Raw { key: key.clone() }) }
+        'x' => s.stop_block(key)
+        _ => return false
+    }
+    true
+}
+
+/// Stops the tool call, command or subagent that the block is, if the agent allows that.
+priv fn State.stop_block(mut s: State, key: str) {
+    let .Some(i) = s.pool.current else { return }
+    if s.tool_of(key) is .Some(x) {
+        if x.status.is_over() { return }
+        for b in x.blocks {
+            if b is .Terminal { id } && s.pool.open[i].thread.shell(id) is .Some(c) && c.can_stop && c.ended.is_none() { s.pool.stop_shell(i, id); return }
+            if b is .Session { id } && s.pool.open[i].thread.children.any(|c| c.session == id && c.can_stop) { s.pool.stop_child(i, id); return }
+        }
+        if x.can_stop { s.pool.stop_tool(i, x.id) } else { s.complain("The agent does not let this be stopped alone. Esc stops the turn") }
+        return
+    }
+    let .Some(k) = s.row_of(key) else { return }
+    let e = s.pool.open[i].thread.entries[s.pool.open[i].rows.rows[k].first]
+    if e.kind is .Command { s.interrupt() }
+    if e.kind is .Child {
+        let c = s.pool.open[i].thread.children[e.tool]
+        if c.can_stop { s.pool.stop_child(i, c.session) } else { s.complain("The agent does not let this subagent be stopped alone. Esc stops the turn") }
+    }
+}
+
+/// The lines of a block as they are on the screen.
+fn State.lines_of_block(s: State, key: str) -> Vec<Line> {
+    let .Some(k) = s.row_of(key) else { return Vec.new() }
+    let m = s.made[k]
+    let from: u64 = if m.first > 0 { 1 } else { 0 }
+    let to = m.lines.len()
+    if m.key != key {
+        // From its own head to the next one.
+        for i in 0..m.lines.len() { if m.lines[i].on is .Some(.Fold { key: x, .. }) { if x == key { from = i } else if i > from && to == m.lines.len() && m.lines[from].on is .Some(.Fold { key: y, .. }) && y == key { to = i } } }
+    }
+    m.lines.slice(from, to)
+}
+
+priv fn State.block_svg(s: State, key: str) -> Vec<u8> {
+    let th: tui.Theme = if s.theme is .Some(t) { t.clone() } else { tui.Theme.dark(.Truecolor) }
+    svg_of(s.lines_of_block(key), th)
+}
+
+/// A colour for the web.
+priv fn web(c: tui.Color, other: tui.Color) -> str {
+    let x = if c.is_default() { other } else { c }
+    let digits = "0123456789abcdef"
+    let out = "#"
+    let n = if x.to_term() is .Rgb { r, g, b } { r.to_u32() * 65536 + g.to_u32() * 256 + b.to_u32() } else { 0x808080 }
+    for i in 0..6 {
+        let d = (n >> ((5 - i) * 4).to_u32() & 15).to_u64()
+        out.push(digits[d..d + 1])
+    }
+    out
+}
+
+/// Lines as a picture that can be scaled.
+pub fn svg_of(lines: Vec<Line>, th: tui.Theme) -> Vec<u8> {
+    let cols: u64 = 1
+    for l in lines { cols = std.num.max(cols, l.width()) }
+    let w = cols * 8 + 32
+    let h = lines.len() * 18 + 32
+    let out = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 $w $h\" width=\"$w\" height=\"$h\" font-family=\"ui-monospace, Menlo, Consolas, monospace\" font-size=\"13\">\n<rect width=\"100%\" height=\"100%\" rx=\"8\" fill=\"${web(th.base, th.base)}\"/>\n"
+    for i in 0..lines.len() {
+        let y = i * 18 + 16
+        if !lines[i].background.is_default() { out.push("<rect x=\"16\" y=\"$y\" width=\"${cols * 8}\" height=\"18\" fill=\"${web(lines[i].background, th.base)}\"/>\n") }
+        let x: u64 = 0
+        for b in lines[i].bits {
+            let n = wide(b.text)
+            if !b.style.background.is_default() { out.push("<rect x=\"${x * 8 + 16}\" y=\"$y\" width=\"${n * 8}\" height=\"18\" fill=\"${web(b.style.background, th.base)}\"/>\n") }
+            if b.text.trim_view().len() > 0 {
+                let look = b.style.resolved_attributes()
+                let more = "${if look & ui.tokens.ATTR_BOLD != 0 { " font-weight=\"bold\"" } else { "" }}${if look & ui.tokens.ATTR_ITALIC != 0 { " font-style=\"italic\"" } else { "" }}${if look & ui.tokens.ATTR_STRIKE != 0 { " text-decoration=\"line-through\"" } else if look & ui.tokens.ATTR_UNDERLINE != 0 { " text-decoration=\"underline\"" } else { "" }}"
+                out.push("<text x=\"${x * 8 + 16}\" y=\"${y + 13}\" textLength=\"${n * 8}\" xml:space=\"preserve\" fill=\"${web(b.style.foreground, th.text.foreground)}\"$more>${b.text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")}</text>\n")
+            }
+            x += n
+        }
+    }
+    out.push("</svg>\n")
+    std.bytes.of_str(out).view_of().to_vec()
+}
+
+/// Where in the transcript a cell of the screen is; `.None` outside of it.
+priv fn State.spot(s: State, col: u32, row: u32) -> Option<Spot> {
+    let left = s.origin.x
+    let top = s.origin.y.to_u64()
+    let x = col.to_u64()
+    let y = row.to_u64()
+    if y < top || y >= top + s.height { return .None }
+    let r = s.list.visible_range(s.height.to_i64(), 0)
+    .Some(Spot { y: r.offset_y + (y - top).to_i64(), x: x.saturating_sub(left) })
+}
+
+/// Starts, moves or ends picking text.
+pub fn State.pick(mut s: State, kind: u8, col: u32, row: u32) -> bool {
+    let at = s.spot(col, row)
+    if kind == terminal.MOUSE_PRESS {
+        let had = s.picked.is_some()
+        s.picked = .None
+        if at is .Some(p) { s.picked = .Some((p, p)) }
+        return had
+    }
+    if kind == terminal.MOUSE_DRAG {
+        let .Some(p) = at else { return false }
+        let from = if s.picked is .Some(x) { x.0 } else { p }
+        s.picked = .Some((from, p))
+        return true
+    }
+    if kind == terminal.MOUSE_RELEASE {
+        if s.picked is .Some(x) && x.0 == x.1 { s.picked = .None } else if s.settings.auto_copy && s.picked.is_some() { s.copy_picked() }
+        return true
+    }
+    false
+}
+
+/// The columns of line `y` that are picked.
+pub fn State.picked_in(s: State, y: i64, width: u64) -> Option<(u64, u64)> {
+    let .Some((a, b)) = s.picked else { return .None }
+    if a == b { return .None }
+    if b.y < a.y || b.y == a.y && b.x < a.x {
+        let c = a
+        a = b
+        b = c
+    }
+    if y < a.y || y > b.y { return .None }
+    .Some((if y == a.y { a.x } else { 0 }, if y == b.y { b.x + 1 } else { width }))
+}
+
+/// Copies what is picked, line by line, without the blanks at the ends. `false` when nothing is.
+pub fn State.copy_picked(mut s: State) -> bool {
+    let out: Vec<str> = Vec.new()
+    let y: i64 = 0
+    for m in s.made {
+        for l in m.lines {
+            if s.picked_in(y, 100_000) is .Some((a, b)) {
+                let text = ""
+                for x in l.bits { text.push(x.text) }
+                out.push(columns(text, a, b).trim_end())
+            }
+            y += 1
+        }
+    }
+    if out.len() == 0 { return false }
+    s.jobs.push(.Copy(std.text.join(out, "\n")))
+    s.pool.news.push("Copied")
+    true
+}
+
+/// The part of `text` between two columns.
+fn columns(text: str, from: u64, to: u64) -> str {
+    let out = ""
+    let x: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let end = std.text.next_grapheme(text, i)
+        if x >= from && x < to { out.push(text[i..end]) }
+        x += wide(text[i..end])
+        i = end
+    }
+    out
+}
+
+/// A line with the columns from `from` to `to` on another ground.
+pub fn picked_line(l: Line, from: u64, to: u64, ground: tui.Color) -> Line {
+    let bits: Vec<Bit> = Vec.new()
+    let x: u64 = 0
+    for b in l.bits {
+        let n = wide(b.text)
+        let parts = [(columns(b.text, 0, from.saturating_sub(x)), false), (columns(b.text, from.saturating_sub(x), to.saturating_sub(x)), true), (columns(b.text, to.saturating_sub(x), n), false)]
+        for (text, on) in parts { if text.len() > 0 { bits.push(Bit { text: text.clone(), style: if on { tui.Style { background: ground, ..b.style } } else { b.style }, to: b.to.clone() }) } }
+        x += n
+    }
+    Line { bits, background: l.background, on: l.on.clone() }
+}

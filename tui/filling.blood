@@ -1,0 +1,220 @@
+/// A form that an agent asks for, or a page it wants opened.
+namespace agentblood.tui
+
+pub struct Filling {
+    pub agent: u64
+    pub form: agents.Form
+    pub sheet: agents.Sheet
+    /// The spot the keyboard is on.
+    pub at: u64 = 0
+    /// The text field that is being written.
+    pub draft: agents.Draft = agents.Draft.new()
+    /// Whether problems are shown; not before someone wants to send it.
+    pub strict: bool = false
+}
+
+/// Something in a form that the keyboard can be on.
+@derive(std.Eq)
+pub enum Hold {
+    /// A field that is written, or a switch.
+    Field { field: u64 }
+    Choice { field: u64, id: str }
+    Send
+    Decline
+    Browse
+}
+
+pub fn Filling.holds(w: Filling) -> Vec<Hold> {
+    let out: Vec<Hold> = Vec.new()
+    if w.form.kind is .Page { .. } { return [.Browse, .Send, .Decline] }
+    for i in 0..w.sheet.fields.len() {
+        match w.sheet.fields[i].kind {
+            .One { choices } | .Many { choices, .. } => for c in choices { out.push(.Choice { field: i, id: c.id.clone() }) }
+            _ => out.push(.Field { field: i })
+        }
+    }
+    out.push(.Send)
+    out.push(.Decline)
+    out
+}
+
+pub fn State.open_form(mut s: State) {
+    let .Some((agent, f)) = s.form() else { return }
+    let sheet = if f.kind is .Fields { fields, .. } { agents.Sheet.new(fields, f.start) } else { agents.Sheet.new(Vec.new(), Vec.new()) }
+    let w = Filling { agent, form: f, sheet }
+    w.take_up()
+    s.menu = .None
+    s.page = .None
+    s.filling = .Some(w)
+}
+
+/// The field that is written at this spot.
+priv fn Filling.written(w: Filling) -> Option<u64> {
+    let all = w.holds()
+    if w.at < all.len() && all[w.at] is .Field { field } && !(w.sheet.fields[field].kind is .Switch) { .Some(field) } else { .None }
+}
+
+priv fn Filling.take_up(mut w: Filling) {
+    if w.written() is .Some(i) {
+        w.draft.set(w.sheet.text[i])
+        w.draft.go(.End, false)
+    }
+}
+
+priv fn Filling.move_to(mut w: Filling, at: u64) {
+    w.at = std.num.min(at, w.holds().len() - 1)
+    w.take_up()
+}
+
+/// Presses the spot `at`.
+pub fn State.press_spot(mut s: State, at: u64) {
+    if s.filling is .Some(w) {
+        let x = Filling { agent: w.agent, form: w.form.clone(), sheet: w.sheet.clone(), at: w.at, draft: w.draft.clone(), strict: w.strict }
+        x.move_to(at)
+        s.filling = .Some(x)
+    }
+    s.press_hold()
+}
+
+priv fn State.press_hold(mut s: State) {
+    let .Some(w) = std.mem.take(mut s.filling) else { return }
+    let all = w.holds()
+    match all[w.at] {
+        .Field { field } => if w.sheet.fields[field].kind is .Switch { w.sheet.toggle(field, "") } else { w.move_to(w.at + 1) }
+        .Choice { field, id } => w.sheet.toggle(field, id)
+        .Browse => if w.form.kind is .Page { url, .. } { let _ = s.on(.Follow { url: url.clone() }) }
+        .Decline => {
+            s.pool.fill(w.agent, w.form.request, .Decline)
+            return
+        }
+        .Send => {
+            if w.form.kind is .Page { .. } {
+                s.pool.fill(w.agent, w.form.request, .Accept(Vec.new()))
+                return
+            }
+            w.strict = true
+            if w.sheet.first_problem() is .Some(i) {
+                let first = all.find_index(|h| match h { .Field { field } | .Choice { field, .. } => field == i, _ => false }) ?? 0
+                w.move_to(first)
+            } else {
+                s.pool.fill(w.agent, w.form.request, w.sheet.answer())
+                return
+            }
+        }
+    }
+    s.filling = .Some(w)
+}
+
+/// A key while the form is open.
+pub fn State.in_form(mut s: State, e: terminal.Event, code: u32, mods: u8) {
+    if is(e, 's', CTRL) {
+        if s.filling is .Some(w) { let n = w.holds().len(); s.press_spot(n - 2) }
+        return
+    }
+    if code == terminal.KEY_ENTER { s.press_hold(); return }
+    let .Some(w) = std.mem.take(mut s.filling) else { return }
+    if code == terminal.KEY_ESCAPE {
+        s.pool.fill(w.agent, w.form.request, .Cancel)
+        return
+    }
+    let n = w.holds().len()
+    if code == terminal.KEY_UP || code == terminal.KEY_TAB && mods & SHIFT != 0 { w.move_to(if w.at == 0 { n - 1 } else { w.at - 1 }) } else if code == terminal.KEY_DOWN || code == terminal.KEY_TAB { w.move_to(if w.at + 1 >= n { 0 } else { w.at + 1 }) } else if w.written() is .Some(i) {
+        edit(mut w.draft, e, code, mods)
+        w.sheet.text[i] = w.draft.text.replace("\n", " ")
+    } else if code == ' ' {
+        s.filling = .Some(w)
+        s.press_hold()
+        return
+    }
+    s.filling = .Some(w)
+}
+
+/// Text that was pasted goes to the field that is written.
+pub fn State.paste_form(mut s: State, text: str) {
+    let .Some(w) = std.mem.take(mut s.filling) else { return }
+    if w.written() is .Some(i) {
+        w.draft.insert(agents.first_line(text, 10_000))
+        w.sheet.text[i] = w.draft.text.clone()
+    }
+    s.filling = .Some(w)
+}
+
+priv fn Filling.spot(w: Filling, th: tui.Theme, move bits: Vec<Bit>, k: u64) -> Line { Line { bits, background: if k == w.at { th.selected } else { tui.Color {} }, on: .Some(.Spot { at: k }) } }
+
+/// The form as lines, and the one the keyboard is on.
+pub fn Filling.lines(w: Filling, width: u64, th: tui.Theme) -> (Vec<Line>, u64) {
+    let out: Vec<Line> = prose(w.form.message, width, pen(th.text), th)
+    let on: u64 = 0
+    let n: u64 = 0
+    // Each spot has one line, in the order of [[Filling.holds]].
+    out.push(Line {})
+    if w.form.kind is .Page { url, .. } {
+        for l in move code_line(clean(url), width, tui.Style { underline: true, ..pen(th.link) }) { out.push(l) }
+        out.push(Line {})
+        for label in ["Open it in the browser", "Done", "Decline"] {
+            if n == w.at { on = out.len() }
+            out.push(w.spot(th, [bit(" $label ", pen(th.text))], n))
+            n += 1
+        }
+        return (out, on)
+    }
+    if w.form.kind is .Fields { title, about, .. } {
+        if title is .Some(x) { out.insert(0, one(fit(x, width), tui.Style { bold: true, ..pen(th.title) })) ?? () }
+        if about is .Some(x) { for l in move prose(x, width, pen(th.quiet), th) { out.push(l) }; out.push(Line {}) }
+    }
+    for i in 0..w.sheet.fields.len() {
+        let f = w.sheet.fields[i]
+        out.push(Line { bits: [bit(fit(f.title, less(width, 4)), tui.Style { bold: true, ..pen(th.title) }), bit(if f.required { " *" } else { "" }, pen(th.warn))] })
+        if f.about is .Some(x) { for l in move prose(x, width, pen(th.faint), th) { out.push(l) } }
+        match f.kind {
+            .One { choices } | .Many { choices, .. } => {
+                let many = f.kind is .Many { .. }
+                for c in choices {
+                    let chosen = w.sheet.on[i].contains(c.id)
+                    let mark = if many { if chosen { "[x] " } else { "[ ] " } } else if chosen { "(•) " } else { "( ) " }
+                    if n == w.at { on = out.len() }
+                    let name = fit(c.name, less(width, 6))
+                    out.push(w.spot(th, [bit(" $mark", pen(if chosen { th.ok } else { th.faint })), bit(name, pen(th.text)), bit(if c.about is .Some(x) { "  ${fit(unmarked(x), less(width, wide(name) + 8))}" } else { "" }, pen(th.faint))], n))
+                    n += 1
+                }
+            }
+            .Switch => {
+                if n == w.at { on = out.len() }
+                let yes = w.sheet.text[i] == "true"
+                out.push(w.spot(th, [bit(if yes { " [x] " } else { " [ ] " }, pen(if yes { th.ok } else { th.faint })), bit(if yes { "yes" } else { "no" }, pen(th.text))], n))
+                n += 1
+            }
+            .Text { .. } | .Number { .. } => {
+                if n == w.at { on = out.len() }
+                let here = n == w.at
+                out.push(w.spot(th, if here { written_line(w.draft, less(width, 3), pen(th.text), th) } else { [bit(" ${fit(w.sheet.text[i], less(width, 3))} ", pen(if w.sheet.text[i].len() > 0 { th.text } else { th.faint }))] }, n))
+                if !here { out[out.len() - 1].background = th.raised }
+                n += 1
+            }
+        }
+        if w.strict && w.sheet.problem(i) is .Some(why) { out.push(one("  $why", pen(th.danger))) }
+        out.push(Line {})
+    }
+    for label in ["Send", "Decline"] {
+        if n == w.at { on = out.len() }
+        out.push(w.spot(th, [bit(" $label ", pen(if label == "Send" { th.ok } else { th.danger }))], n))
+        n += 1
+    }
+    (out, on)
+}
+
+/// A line that is being written, with its cursor, cut so that the cursor is on it.
+pub fn written_line(d: agents.Draft, width: u64, style: tui.Style, th: tui.Theme) -> Vec<Bit> {
+    let t = clean(d.text).replace("\n", " ")
+    let before = clean(d.text[0..d.caret]).replace("\n", " ")
+    let from: u64 = 0
+    while wide(before[from..before.len()]) + 2 > width { from = std.text.next_grapheme(before, from) }
+    let at = before.len()
+    let end = if at < t.len() { std.text.next_grapheme(t, at) } else { at }
+    let under = if at < t.len() { t[at..end].clone() } else { " " }
+    let rest = if end < t.len() { fit(t[end..t.len()], less(width, wide(before[from..at]) + 2)) } else { "" }
+    // All of it is picked when it was there before; the next letter takes its place.
+    let (a, b) = d.selection()
+    let old = if a < b { tui.Style { background: th.selected, ..style } } else { style }
+    [bit(" ", style), bit(before[from..at].clone(), old), bit(under, tui.Style { foreground: th.base, background: th.accent.foreground }), bit(rest, style)]
+}

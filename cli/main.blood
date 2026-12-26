@@ -41,6 +41,7 @@ fn show(p: agents.Pool) -> str {
         match e.kind {
             .User => out.push("> ${e.text}\n")
             .Agent | .Letter => out.push("${e.words()}\n")
+            .Command => {}
             .Child => out.push("* subagent: ${t.children[e.tool].title}\n")
             .Thought => out.push("~ ${agents.first_line(e.text, 100)}\n")
             .Tool => out.push("* ${t.tools[e.tool].title} (${t.tools[e.tool].status})\n")
@@ -108,7 +109,7 @@ fn run(o: Options) -> u8
     defer std.sync.Sink.release(move out)
     let env = agents.environment()
     scope {
-        let task = fork { agents.hub(orders, out, env) }
+        let task = fork { agents.hub(orders, out, env, "") }
         let code = try turn(mut p, o, orders, heard)
         orders.close()
         std.tasks.Task.join_ok(move task)

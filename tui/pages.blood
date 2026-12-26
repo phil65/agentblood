@@ -1,0 +1,225 @@
+/// Things to read that lie over the session: the keys, the log, the quota, a block in full size.
+namespace agentblood.tui
+
+@derive(std.Eq)
+pub enum Page {
+    Help
+    Log
+    Quota
+    Tokens
+    /// An agent that is known.
+    About { profile: str }
+    /// A block of the transcript.
+    Block { key: str }
+}
+
+pub fn State.page_title(s: State, p: Page) -> str {
+    match p {
+        .Help => "Keys"
+        .Log => if s.traffic { "Log, with all that was said" } else { "Log" }
+        .Quota => "Quota"
+        .Tokens => "Tokens and cost"
+        .About { profile } => if s.pool.profiles.find(profile) is .Some(x) { x.name.clone() } else { profile.clone() }
+        .Block { .. } => "Block"
+    }
+}
+
+/// What letters do here.
+pub fn State.page_letters(s: State, p: Page) -> Vec<(u32, str)> {
+    match p {
+        .Log => [('t', if s.traffic { "stderr only" } else { "all that was said" }), ('c', "copy")]
+        .Quota => [('r', "ask again"), ('o', "open the page")]
+        .About { profile } => {
+            let out: Vec<(u32, str)> = [('t', "try"), ('p', "pin")]
+            if s.pool.profiles.find(profile) is .Some(x) {
+                if x.install.len() > 0 { out.push(('n', "install")) }
+                if x.login.len() > 0 { out.push(('l', "log in")) }
+                if x.home.len() > 0 { out.push(('o', "open its page")) }
+            }
+            out
+        }
+        .Block { .. } => [('c', "copy")]
+        .Help | .Tokens => Vec.new()
+    }
+}
+
+/// Does what a letter stands for. `true` to quit.
+pub fn State.act_page(mut s: State, p: Page, letter: u32) -> bool {
+    match p {
+        .Log => {
+            if letter == 't' { s.traffic = !s.traffic; s.down = std.u64.MAX }
+            if letter == 'c' { s.jobs.push(.Copy(std.text.join([l.text.clone() for l in s.log()], "\n"))); s.pool.news.push("Copied") }
+        }
+        .Quota => {
+            let .Some(key) = s.agent() else { return false }
+            if letter == 'r' { s.pool.ask_quota(key) }
+            if letter == 'o' && s.pool.agent(key) is .Some(a) && s.pool.agents[a].quota.find(|q| q.url.is_some()) is .Some(q) && q.url is .Some(u) { s.jobs.push(.Browse(u.clone())) }
+        }
+        .About { profile } => s.with_agent(profile, letter)
+        .Block { key } => if letter == 'c' { s.jobs.push(.Copy(s.words_of(key))); s.pool.news.push("Copied") }
+        .Help | .Tokens => {}
+    }
+    false
+}
+
+/// The log of the agent looked at.
+priv fn State.log(s: State) -> Vec<agents.LogLine> {
+    let k: Option<u64> = if s.pool.current is .Some(i) { s.pool.agent(s.pool.open[i].agent) } else if s.pool.agents.len() > 0 { .Some(s.pool.agents.len() - 1) } else { .None }
+    let .Some(a) = k else { return Vec.new() }
+    [l.clone() for l in s.pool.agents[a].log if s.traffic || l.kind is .Stderr]
+}
+
+const KEYS: [(str, str); 45] = [
+    ("", "Writing"), ("Enter", "Send; while the agent works, tell it at the next moment that suits it")
+    ("Tab", "Take a completion or a proposed prompt; while the agent works, send after this turn"), ("Shift+Enter, Ctrl+J", "New line")
+    ("/", "Commands and skills of the agent"), ("@", "Name a file, which goes along"), ("! or $$", "Run commands in a shell; Esc goes back")
+    ("↑ ↓", "Earlier prompts, from the first and the last line"), ("Ctrl+A E, Ctrl+U K W", "Go to and delete to the start, the end, a word"), ("Ctrl+Z", "Undo")
+    ("Ctrl+G", "Leave out what the shell gave"), ("Alt+Z", "Take back the prompt that waits last"), ("Alt+S", "Send the prompt that waits first at once")
+    ("", "The agent"), ("Esc", "Stop the turn"), ("Y N 1–9, Alt+Y N", "Answer a question"), ("Shift+Tab", "Next mode"), ("Alt+F", "Next speed"), ("Ctrl+O", "Options")
+    ("Ctrl+L", "Log"), ("F4", "Quota"), ("F5", "Restart the agent")
+    ("", "Sessions"), ("Ctrl+N", "New session"), ("Ctrl+T", "Start another agent"), ("Ctrl+R", "Earlier sessions"), ("Ctrl+S, Alt+← →", "Open sessions"), ("Ctrl+F", "Fork"), ("F8", "Rewind")
+    ("F2", "Rename"), ("Alt+W", "Close"), ("Esc in a subagent", "Back to the session it works for")
+    ("", "Reading"), ("PgUp PgDn, Ctrl+Home End", "Scroll"), ("Alt+↑ ↓", "Pick a block. Then Enter opens it, C copies, P quotes, M shows it in full size,")
+    ("", "    V saves it, D turns diagrams over, R shows what a tool was called with, X stops it"), ("Mouse", "Pick text, Ctrl+C copies it"), ("Ctrl+D", "Changes side by side or in one column")
+    ("Ctrl+B", "Plan and files at the side"), ("Alt+E", "Go to the files. Then Enter opens, A names the file in the prompt")
+    ("", "The program"), ("Ctrl+P", "Everything that can be done"), ("F3", "Settings"), ("F12", "Save the screen"), ("Ctrl+Q", "Quit")
+]
+
+priv fn bar(percent: f64, width: u64, ink: tui.Style, th: tui.Theme) -> Vec<Bit> {
+    let n = (std.num.min(std.num.max(percent, 0.0), 100.0) * width.to_f64() / 100.0 + 0.5).to_u64()
+    [bit(std.text.repeat("█", n), ink), bit(std.text.repeat("░", width - std.num.min(n, width)), pen(th.faint))]
+}
+
+fn ink_of(l: agents.Level, th: tui.Theme) -> tui.Style { pen(match l { .Fine => th.ok, .Warning => th.warn, .Over => th.danger }) }
+
+/// `name` and what it is, in two columns.
+priv fn pair(name: str, what: str, width: u64, th: tui.Theme) -> Vec<Line> {
+    let label = fit(name, 28)
+    hang(prose(what, less(width, 30), pen(th.text), th), bit("$label${std.text.repeat(" ", 30 - std.num.min(30, wide(label)))}", pen(th.accent)))
+}
+
+priv fn grouped(n: u64) -> str {
+    let s = "$n"
+    let out = ""
+    for i in 0..s.len() {
+        if i > 0 && (s.len() - i) % 3 == 0 { out.push("\u{2009}") }
+        out.push(s[i..i + 1])
+    }
+    out
+}
+
+priv fn token_lines(t: agents.Tokens, th: tui.Theme) -> Vec<Line> {
+    let out: Vec<Line> = Vec.new()
+    for (name, n) in [("in all", t.total), ("in", t.input), ("out", t.output), ("thinking", t.thought), ("read from the cache", t.read), ("written to the cache", t.written)] {
+        if n == 0 { continue }
+        let count = grouped(n)
+        out.push(Line { bits: [bit("  $name${std.text.repeat(" ", 24 - std.num.min(24, wide(name)))}", pen(th.quiet)), bit("${std.text.repeat(" ", 12 - std.num.min(12, wide(count)))}$count", pen(th.text))] })
+    }
+    out
+}
+
+/// The page as lines.
+pub fn State.page_lines(s: State, p: Page, width: u64, th: tui.Theme) -> Vec<Line> {
+    let out: Vec<Line> = Vec.new()
+    let title = tui.Style { bold: true, ..pen(th.title) }
+    match p {
+        .Help => for (key, what) in KEYS {
+            if key.len() == 0 && !what.starts_with(" ") {
+                if out.len() > 0 { out.push(Line {}) }
+                out.push(one(what, title))
+            } else { for l in move pair(key, what.trim(), width, th) { out.push(l) } }
+        }
+        .Log => {
+            for l in s.log() {
+                let (mark, ink) = match l.kind { .Sent => ("→ ", th.link), .Got => ("← ", th.ok), .Stderr => ("  ", th.quiet) }
+                for x in move hang(code_line(clean(l.text), less(width, 2), pen(if l.kind is .Stderr { th.quiet } else { th.faint })), bit(mark, pen(ink))) { out.push(x) }
+            }
+            if out.len() == 0 { out.push(one(if s.traffic { "Nothing was said yet" } else { "The agent has written nothing to stderr. T shows all that was said" }, pen(th.faint))) }
+        }
+        .Quota => {
+            let pools: Vec<agents.QuotaPool> = if s.agent() is .Some(key) && s.pool.agent(key) is .Some(a) { s.pool.agents[a].quota.clone() } else { Vec.new() }
+            if pools.len() == 0 { out.push(one("The agent says nothing about a quota", pen(th.faint))) }
+            for q in pools {
+                if out.len() > 0 { out.push(Line {}) }
+                let state = match q.state { .Open => bit("", tui.Style {}), .Exhausted => bit("  used up", pen(th.danger)), .Unavailable => bit("  not available", pen(th.warn)) }
+                out.push(Line { bits: [bit(fit(q.label, less(width, 20)), title), state] })
+                if q.about is .Some(x) { for l in move prose(x, width, pen(th.quiet), th) { out.push(l) } }
+                for m in q.meters {
+                    let percent = m.percent ?? 0.0
+                    let label = fit(m.label, 22)
+                    let bits: Vec<Bit> = [bit("  $label${std.text.repeat(" ", 24 - std.num.min(24, wide(label)))}", pen(th.text))]
+                    if m.percent.is_some() {
+                        bits.append_cloned(bar(percent, 20, ink_of(m.level(), th), th))
+                        bits.push(bit(" ${(percent + 0.5).to_u64()}%", ink_of(m.level(), th)))
+                    }
+                    let more = "${if m.amount is .Some(x) { "$x  " } else { "" }}${if m.window is .Some(x) { "per ${agents.short_window(x)}  " } else { "" }}${if m.resets is .Some(x) { "resets ${x.replace("T", " ")}" } else { "" }}"
+                    let l = Line { bits: move bits }
+                    let used = l.width()
+                    l.bits.push(bit("  ${fit(more, less(width, used + 2))}", pen(th.faint)))
+                    out.push(l)
+                }
+                if q.url is .Some(u) { out.push(Line { bits: [bit("  ", tui.Style {}), Bit { text: fit(u, less(width, 4)), style: tui.Style { underline: true, ..pen(th.link) }, to: .Some(u.clone()) }] }) }
+            }
+        }
+        .Tokens => if s.pool.current is .Some(i) {
+            let t = s.pool.open[i].thread
+            if t.size is .Some(size) && t.used is .Some(used) && size > 0 {
+                out.push(one("Context", title))
+                let bits = bar(used.to_f64() * 100.0 / size.to_f64(), 30, pen(th.link), th)
+                bits.insert(0, bit("  ", tui.Style {})) ?? ()
+                bits.push(bit("  ${agents.short_count(used)} of ${agents.short_count(size)}", pen(th.quiet)))
+                out.push(Line { bits })
+            }
+            if t.cost is .Some(c) { out.push(Line { bits: [bit("Cost  ", title), bit("${cents(c.amount)} ${fit(c.currency, 10)}", pen(th.text))] }) }
+            if t.turn_tokens is .Some(x) { out.push(one("Last turn", title)); for l in move token_lines(x, th) { out.push(l) } }
+            if t.all_tokens is .Some((x, models)) {
+                out.push(one("Session", title))
+                for l in move token_lines(x, th) { out.push(l) }
+                for (name, n) in models { out.push(one("  ${fit(name, less(width, 4))}", pen(th.link))); for l in move token_lines(n, th) { out.push(l) } }
+            }
+            if out.len() == 0 { out.push(one("The agent says nothing about this", pen(th.faint))) }
+        }
+        .About { profile } => if s.pool.profiles.find(profile) is .Some(x) {
+            if x.about.len() > 0 { out.push(one(fit(x.about, width), pen(th.text))); out.push(Line {}) }
+            let tried: str = if s.tried.find(|t| t.0 == profile) is .Some(t) { t.1.clone() } else { "not tried yet" }
+            let there = if x.found == .Some(false) { "not found on this computer" } else if x.url.len() > 0 { "a server" } else { "installed" }
+            for (name, what) in [("Starts with", if x.url.len() > 0 { x.url.clone() } else { "${x.command} ${std.text.join(x.args, " ")}".trim() }), ("Is", there), ("Says", tried), ("Installs with", x.install.clone()), ("Logs in with", x.login.clone()), ("Lives at", x.home.clone())] {
+                // Not Markdown: a command may hold anything.
+                if what.len() > 0 { for l in move hang(code_line(clean(what), less(width, 16), pen(th.text)), bit("$name${std.text.repeat(" ", 15 - std.num.min(15, wide(name)))}", pen(th.accent))) { out.push(l) } }
+            }
+        }
+        .Block { key } => {
+            // As wide as it wants to be; the arrow keys go to the side.
+            if s.row_at(key) is .Some((i, r)) {
+                let set = s.settings.clone()
+                if set.diff_view == "auto" && width >= 100 { set.diff_view = "split" }
+                let b = Brush { th: th.clone(), settings: set, width: if s.is_drawing(key) { 1000 } else { width } }
+                let f = Folds { unfolded: [key.clone(), r.key.clone()], raw: s.folds.raw.clone(), turned: s.folds.turned.clone() }
+                let shots = Album { way: if s.album.way is .Off { .Off } else { .Blocks } }
+                out = lines_of(s.pool.open[i].thread, r, f, b, mut shots)
+                if r.first > 0 && out.len() > 0 { let _ = (try out.remove(0)).ok() }
+            }
+        }
+    }
+    out
+}
+
+/// Text of one kind, broken where `width` ends.
+fn code_line(text: str, width: u64, style: tui.Style) -> Vec<Line> { [one(text[x.0..x.1].clone(), style) for x in agents.visual(text, width.to_f32(), |s| wide(s).to_f32())] }
+
+/// The row of the block, and the session it is in.
+priv fn State.row_at(s: State, key: str) -> Option<(u64, agents.Row)> {
+    let .Some(i) = s.pool.current else { return .None }
+    let .Some(k) = s.row_of(key) else { return .None }
+    .Some((i, s.pool.open[i].rows.rows[k].clone()))
+}
+
+/// Whether there is a diagram in the block.
+priv fn State.is_drawing(s: State, key: str) -> bool { s.words_of(key).contains("```mermaid") }
+
+/// `x` with two places.
+fn cents(x: f64) -> str {
+    if !(x >= 0.0 && x < 1_000_000_000.0) { return "?" }
+    let n = (x * 100.0 + 0.5).to_u64()
+    "${n / 100}.${if n % 100 < 10 { "0" } else { "" }}${n % 100}"
+}

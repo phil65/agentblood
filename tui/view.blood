@@ -2,77 +2,118 @@
 /// composer and the session's options.
 namespace agentblood.tui
 
-const SIDEBAR: u64 = 34
-
 /// The most lines of the prompt on the screen.
 const MOST_WRITTEN: u64 = 10
 
-/// The most commands and menu lines shown at once.
+/// The most completions shown at once.
 const MOST_ITEMS: u64 = 8
 
 const SPINNER: [str; 8] = ["⣷", "⣯", "⣟", "⡿", "⢿", "⣻", "⣽", "⣾"]
 
+/// How wide the sidebar is when the terminal is `width` wide.
+fn side_width(width: u64) -> u64 { std.num.min(40, width * 45 / 100) }
+
 pub fn draw(mut s: State, mut v: tui.View<Msg>) {
-    let th = v.theme()
+    let th = themed(s.settings.theme, v.theme())
+    s.theme = .Some(th.clone())
+    s.size = PageSize { lines: v.height().to_u64(), room: v.width().to_u64() }
     let w = v.width().to_u64()
     let h = v.height().to_u64()
+    s.look_up()
     let side = s.has_sidebar(w)
-    let main = if side { w - SIDEBAR } else { w }
+    if side { s.want_files(s.home()) }
+    let main = if side { w - side_width(w) } else { w }
     let inner = less(main, 3)
-    s.room = less(main, 5)
+    if s.settings.column_width > 0 { inner = std.num.min(inner, s.settings.column_width) }
+    let margin = (less(main, 3) - inner) / 2
+    let top = has_tabs(s)
+    let border: u64 = if s.settings.compact_input { 0 } else { 2 }
+    let below: u64 = (if s.settings.status_line { 1 } else { 0 }) + (if s.settings.footer { 1 } else { 0 })
+    s.room = less(inner, 2)
     s.now = v.now()
+    // A form comes up by itself, but never under the fingers of someone who types.
+    if s.filling.is_none() && s.menu.is_none() && s.page.is_none() && s.question().is_none() && s.form().is_some() && s.is_calm() { s.open_form() }
     let foot = foot(s, inner, v.now(), side, th)
     let lines = s.written()
     let shown = std.num.min(lines.len(), MOST_WRITTEN)
-    // Tabs, the composer with its border, the options and the keys.
     // In a very low window the end of what stands above the composer matters most: a question's options.
-    let most = h - std.num.min(h, shown + 6)
+    let fixed = shown + border + below + (if top { 1 } else { 0 })
+    let most = h.saturating_sub(fixed + 1)
     if foot.len() > most { foot = foot.slice(foot.len() - most, foot.len()) }
-    let taken = foot.len() + shown + 5
-    let height = if h > taken { h - taken } else { 1 }
+    let height = std.num.max(h.saturating_sub(foot.len() + fixed), 1)
+    s.origin = Spot { x: (if side { side_width(w) } else { 0 }) + margin + 1, y: if top { 1 } else { 0 } }
     // One column each for the edge, a gap and the scroll bar.
     s.arrange(inner, height, th)
     v.col(tui.Box { width: .Fill, height: .Fill, background: th.base }) { mut v =>
-        tabs(mut v, s, w, th)
+        if top { tabs(mut v, s, w, th) }
         v.row(tui.Box { width: .Fill, height: .Fill }) { mut v =>
-            if side { sidebar(mut v, s, h, th) }
+            if side { sidebar(mut v, s, side_width(w), h, th) }
             v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
-                if s.pool.current.is_some() { transcript(mut v, s, height, th) } else { welcome(mut v, s, height, th) }
-                for l in foot { put(mut v, l, 1) }
-                composer(mut v, s, lines, shown, th)
-                status(mut v, s, less(main, 2), th)
+                if s.pool.current.is_some() { transcript(mut v, s, height, margin, th) } else { welcome(mut v, s, height, th) }
+                for l in foot { put(mut v, l, (margin + 1).to_u8()) }
+                v.row(tui.Box { width: .Fill, height: .Fixed((shown + border).to_u16()), padding: tui.Insets { left: margin.to_u8(), right: margin.to_u8() } }) { mut v => composer(mut v, s, lines, shown, th) }
+                if s.settings.status_line { status(mut v, s, less(main, 2), th) }
             }
         }
-        put(mut v, keys(s, th), 1)
+        if s.settings.footer { put(mut v, keys(s, w, th), 1) }
     }
     if s.menu is .Some(m) { menu(mut v, s, m, w, h, th) }
+    if s.page is .Some(p) { page(mut v, mut s, p.clone(), w, h, th) }
+    if s.filling is .Some(f) { filling(mut v, f, w, h, th) }
 }
 
 /// One line, `left` columns in.
 priv fn put(mut v: tui.View<Msg>, l: Line, left: u8) {
-    v.row(tui.Box { width: .Fill, height: .Fixed(1), padding: tui.Insets { left } }) { mut v =>
-        v.rich(tui.TextOptions { width: .Fill, height: .Fixed(1), background: l.background }) { mut v =>
-            for b in l.bits { v.span(b.text, b.style) }
-        }
+    v.row(tui.Box { width: .Fill, height: .Fixed(1), padding: tui.Insets { left } }) { mut v => bits(mut v, l) }
+}
+
+/// The pieces of a line. One with links is made of parts that can be clicked by themselves.
+priv fn bits(mut v: tui.View<Msg>, l: Line) {
+    if !l.bits.any(|b| b.to.is_some()) {
+        v.rich(tui.TextOptions { width: .Fill, height: .Fixed(1), background: l.background }) { mut v => for b in l.bits { v.span(b.text, b.style) } }
         if l.on is .Some(m) { v.on_click(m.clone()) }
+        return
     }
+    let i: u64 = 0
+    while i < l.bits.len() {
+        let end = i + 1
+        while end < l.bits.len() && l.bits[end].to == l.bits[i].to { end += 1 }
+        let n: u64 = 0
+        for k in i..end { n += wide(l.bits[k].text) }
+        v.rich(tui.TextOptions { width: .Fixed(n.to_u16()), height: .Fixed(1), background: l.background }) { mut v => for k in i..end { v.span(l.bits[k].text, l.bits[k].style) } }
+        if l.bits[i].to is .Some(url) { v.on_click(.Follow { url: url.clone() }) } else if l.on is .Some(m) { v.on_click(m.clone()) }
+        i = end
+    }
+    if !l.background.is_default() { v.rich(tui.TextOptions { width: .Fill, height: .Fixed(1), background: l.background }) { mut v => v.span("", tui.Style {}) } }
 }
 
 /// How a session stands: it asks, works, or has something new.
 priv fn state_of(c: agents.Conversation, th: tui.Theme) -> Bit {
-    if c.thread.questions.len() > 0 { bit("? ", pen(th.warn)) } else if c.thread.is_running() { bit("● ", pen(th.link)) } else if c.unread { bit("• ", pen(th.ok)) } else { bit("", tui.Style {}) }
+    if c.thread.questions.len() + c.thread.forms.len() > 0 { bit("? ", pen(th.warn)) } else if c.thread.is_running() { bit("● ", pen(th.link)) } else if c.unread { bit("• ", pen(th.ok)) } else { bit("", tui.Style {}) }
+}
+
+priv fn has_tabs(s: State) -> bool {
+    let child = s.pool.current is .Some(i) && s.pool.open[i].parent.is_some()
+    match s.settings.tabs { "always" => true, "never" => child, _ => child || s.tabs().len() > 1 }
 }
 
 priv fn tabs(mut v: tui.View<Msg>, s: State, width: u64, th: tui.Theme) {
     let labels: Vec<Line> = Vec.new()
-    for i in 0..s.pool.open.len() {
-        let on = s.pool.current == .Some(i)
+    let to: u64 = 0
+    let all = s.tabs()
+    for n in 0..all.len() {
+        let i = all[n]
+        let on = s.pool.current is .Some(k) && s.root(k) == i
+        if on { to = labels.len() }
         let ink = if on { tui.Style { bold: true, ..pen(th.title) } } else { pen(th.quiet) }
-        labels.push(Line { bits: [bit(" ${i + 1} ", pen(th.faint)), state_of(s.pool.open[i], th), bit("${fit(s.pool.open[i].thread.shown(), 26)} ", ink)], background: if on { th.selected } else { th.raised }, on: .Some(.Look { at: i }) })
+        labels.push(Line { bits: [bit(" ${n + 1} ", pen(th.faint)), state_of(s.pool.open[i], th), bit("${fit(s.pool.open[i].thread.shown(), 26)} ", ink)], background: if on { th.selected } else { th.raised }, on: .Some(.Look { at: i }) })
+        if on && s.pool.current is .Some(k) && k != i {
+            to = labels.len()
+            labels.push(Line { bits: [bit(" › ", pen(th.faint)), state_of(s.pool.open[k], th), bit("${fit(s.pool.open[k].thread.shown(), 26)}  Esc goes back ", ink)], background: th.selected, on: .Some(.Up) })
+        }
     }
     // The one looked at is always there.
     let first: u64 = 0
-    let to = s.pool.current ?? 0
     while first < to {
         let used: u64 = 0
         for i in first..to + 1 { used += labels[i].width() }
@@ -83,18 +124,22 @@ priv fn tabs(mut v: tui.View<Msg>, s: State, width: u64, th: tui.Theme) {
         if labels.len() == 0 { v.text(" agentblood", tui.TextOptions { foreground: th.title.foreground, bold: true }) }
         for i in first..labels.len() {
             v.rich(tui.TextOptions { height: .Fixed(1), width: .Fixed(labels[i].width().to_u16()), background: labels[i].background }) { mut v => for b in labels[i].bits { v.span(b.text, b.style) } }
-            v.on_click(.Look { at: i })
+            if labels[i].on is .Some(m) { v.on_click(m.clone()) }
         }
     }
 }
 
-priv fn transcript(mut v: tui.View<Msg>, s: State, height: u64, th: tui.Theme) {
+priv fn transcript(mut v: tui.View<Msg>, s: State, height: u64, margin: u64, th: tui.Theme) {
     let r = s.list.visible_range(height.to_i64(), 0)
     v.row(tui.Box { width: .Fill, height: .Fixed(height.to_u16()) }) { mut v =>
         v.col(tui.Box { width: .Fill, height: .Fill, clip: true }) { mut v =>
-            for l in s.visible() {
-                let marked = l.on is .Some(.Fold { key }) && s.marked == .Some(key.clone())
-                put(mut v, if marked { Line { background: th.selected, ..l } } else { l }, 1)
+            for x in s.visible() {
+                let l: Line = if s.picked_in(x.y, 100_000) is .Some((a, b)) { picked_line(x.line, a, b, th.selected) } else { x.line.clone() }
+                let marked = s.marked == .Some(x.block.clone()) && (l.bits.len() > 0 || !l.background.is_default())
+                v.row(tui.Box { width: .Fill, height: .Fixed(1), padding: tui.Insets { left: margin.to_u8() } }) { mut v =>
+                    v.text(if marked { "▎" } else { " " }, tui.TextOptions { width: .Fixed(1), foreground: th.accent.foreground })
+                    bits(mut v, if marked && l.on.is_some() { Line { background: th.selected, ..l.clone() } } else { l.clone() })
+                }
             }
         }
         v.col(tui.Box { width: .Fixed(2), height: .Fill }) { mut v =>
@@ -120,38 +165,69 @@ priv fn step_line(x: agents.Step, th: tui.Theme) -> (str, tui.Style) {
     match x.status {
         .Done => ("✔ ", tui.Style { strike: true, ..pen(th.faint) })
         .Running => ("● ", tui.Style { bold: true, ..pen(th.text) })
-        .Pending | .Paused => ("○ ", pen(th.quiet))
+        .Pending | .Paused => (if x.priority is .High { "◆ " } else { "○ " }, pen(if x.priority is .Low { th.faint } else { th.quiet }))
         .Failed => ("✘ ", pen(th.danger))
         .Cancelled => ("⊘ ", tui.Style { strike: true, ..pen(th.faint) })
     }
 }
 
-priv fn sidebar(mut v: tui.View<Msg>, s: State, height: u64, th: tui.Theme) {
+/// The head of a part of the sidebar, which folds it.
+priv fn section(s: State, mut lines: Vec<Line>, name: str, th: tui.Theme) -> bool {
+    let key = "side:$name"
+    let open = !s.folds.folded.contains(key)
+    lines.push(Line { bits: [bit(if open { "▾ " } else { "▸ " }, tui.Style { dim: true }), bit(name, tui.Style { bold: true, ..pen(th.quiet) })], on: .Some(.Fold { key, open }) })
+    open
+}
+
+priv fn sidebar(mut v: tui.View<Msg>, s: State, width: u64, height: u64, th: tui.Theme) {
     let lines: Vec<Line> = Vec.new()
-    let w = SIDEBAR - 3
-    let title = tui.Style { bold: true, ..pen(th.quiet) }
-    if s.pool.current is .Some(i) {
-        for p in s.pool.open[i].thread.plans {
-            lines.push(one("Plan", title))
-            for x in p.steps {
-                let (mark, style) = step_line(x, th)
-                for l in move hang(prose(x.text, w - 2, style, th), bit(mark, style)) { lines.push(l) }
+    let w = less(width, 3)
+    if s.pool.current is .Some(i) && s.pool.open[i].thread.plans.len() > 0 {
+        if section(s, mut lines, "Plan", th) {
+            for p in s.pool.open[i].thread.plans {
+                for x in p.steps {
+                    let (mark, style) = step_line(x, th)
+                    for l in move hang(prose(x.text, less(w, 2), style, th), bit(mark, style)) { lines.push(l) }
+                }
+                if p.path is .Some(at) { lines.push(one("↳ ${fit(at, less(w, 2))}", pen(th.faint))) }
+                if p.text is .Some(t) { for l in move prose(t, w, pen(th.quiet), th) { lines.push(l) } }
             }
-            if p.text is .Some(t) { for l in move prose(t, w, pen(th.quiet), th) { lines.push(l) } }
-            lines.push(Line {})
-        }
-    }
-    for a in s.pool.agents {
-        let how = match a.state { .Starting => " starts", .Ready(_) => "", .Gone { .. } => " has ended" }
-        lines.push(Line { bits: [bit(fit(a.profile.name, w - 10), title), bit(how, pen(th.faint))] })
-        for i in 0..s.pool.open.len() {
-            if s.pool.open[i].agent != a.key { continue }
-            let on = s.pool.current == .Some(i)
-            lines.push(Line { bits: [state_of(s.pool.open[i], th), bit(fit(s.pool.open[i].thread.shown(), w - 2), pen(if on { th.text } else { th.quiet }))], background: if on { th.selected } else { tui.Color {} }, on: .Some(.Look { at: i }) })
         }
         lines.push(Line {})
     }
-    v.col(tui.Box { width: .Fixed(SIDEBAR.to_u16()), height: .Fill, background: th.sunken, clip: true, padding: tui.Insets { right: 1 } }) { mut v =>
+    if s.pool.agents.len() > 0 && section(s, mut lines, "Sessions", th) {
+        for a in s.pool.agents {
+            let mine = [i for i in s.tabs() if s.pool.open[i].agent == a.key]
+            if mine.len() == 0 && a.state is .Gone { .. } { continue }
+            let how = match a.state { .Starting => " starts", .Ready(_) => "", .Gone { .. } => " has ended" }
+            lines.push(Line { bits: [bit(fit(a.profile.name, less(w, 10)), pen(th.faint)), bit(how, pen(th.warn))] })
+            for i in mine {
+                let on = s.pool.current is .Some(k) && s.root(k) == i
+                lines.push(Line { bits: [bit(" ", tui.Style {}), state_of(s.pool.open[i], th), bit(fit(s.pool.open[i].thread.shown(), less(w, 3)), pen(if on { th.text } else { th.quiet }))], background: if on { th.selected } else { tui.Color {} }, on: .Some(.Look { at: i }) })
+            }
+        }
+        lines.push(Line {})
+    }
+    // What is above gives way when the files have the keyboard.
+    let keep: u64 = if s.tree.focused { height / 3 } else { height * 2 / 3 }
+    if lines.len() > keep { lines.truncate(keep) }
+    if section(s, mut lines, "Files", th) || s.tree.focused {
+        let touched = s.touched()
+        let all = s.nodes()
+        let at = all.find_index(|n| n.id == s.tree.at) ?? 0
+        let room = height.saturating_sub(lines.len() + 2)
+        let (from, to) = window(all.len(), if s.tree.focused { at } else { 0 }, std.num.max(room, 1))
+        for i in from..to {
+            let n = all[i]
+            let more = !(n.kind is .Mark) && (!(n.kind is .File) || has_marks(n.path))
+            let sign = if !more { "  " } else if n.open { "▾ " } else { "▸ " }
+            let ink = match n.kind { .Root => th.title, .Folder => th.link, .File => th.text, .Mark => th.quiet }
+            let seen = if n.kind is .File && touched.any(|t| t == n.path || n.path.ends_with("/$t")) { "● " } else { "" }
+            let left = std.num.min(n.depth, 12) * 2
+            lines.push(Line { bits: [bit("${std.text.repeat(" ", left)}$sign", pen(th.faint)), bit(seen, pen(th.ok)), bit(fit(n.label, less(w, left + 4)), pen(ink))], background: if s.tree.focused && i == at { th.selected } else { tui.Color {} }, on: .Some(.Node { id: n.id.clone() }) })
+        }
+    }
+    v.col(tui.Box { width: .Fixed(width.to_u16()), height: .Fill, background: th.sunken, clip: true, padding: tui.Insets { right: 1 } }) { mut v =>
         for i in 0..std.num.min(lines.len(), height) { put(mut v, lines[i], 1) }
     }
 }
@@ -160,15 +236,33 @@ priv fn sidebar(mut v: tui.View<Msg>, s: State, height: u64, th: tui.Theme) {
 priv fn foot(s: State, width: u64, now: u64, side: bool, th: tui.Theme) -> Vec<Line> {
     let out: Vec<Line> = Vec.new()
     if s.pool.problems.len() > 0 {
-        out.push(Line { bits: [bit("✘ ${fit(s.pool.problems[s.pool.problems.len() - 1], less(width, 2))}", pen(th.danger))], on: .Some(.Dismiss) })
+        // Why something failed can be long, and is worth its lines.
+        let all = code_line(clean(s.pool.problems[s.pool.problems.len() - 1]), less(width, 2), pen(th.danger))
+        if all.len() > 4 { all.truncate(4) }
+        for l in move hang(move all, bit("✘ ", pen(th.danger))) { out.push(Line { on: .Some(.Dismiss), ..l }) }
+    }
+    if s.pool.news.len() > 0 { out.push(Line { bits: [bit("ⓘ ${fit(s.pool.news[s.pool.news.len() - 1], less(width, 2))}", pen(th.link))], on: .Some(.Dismiss) }) }
+    if s.form() is .Some((_, f)) && s.filling.is_none() {
+        out.push(Line { bits: [bit("▌ ", pen(th.warn)), bit(fit(unmarked(clean(f.message)), less(width, 24)), tui.Style { bold: true, ..pen(th.title) }), bit(if f.kind is .Page { .. } { "  Enter shows the page" } else { "  Enter fills it in" }, pen(th.faint))], on: .Some(.Fill) })
     }
     let .Some(i) = s.pool.current else { return out }
     let t = s.pool.open[i].thread
-    if t.replaying { out.push(one("${spin(now)} Loading the history…", pen(th.faint))) } else if t.is_running() && t.questions.len() == 0 { out.push(Line { bits: [bit("${spin(now)} ", pen(th.link)), bit("Working  ", pen(th.quiet)), bit("Esc stops", pen(th.faint))] }) }
+    if t.replaying { out.push(one("${spin(now)} Loading the history…", pen(th.faint))) } else if t.is_running() && t.questions.len() + t.forms.len() == 0 {
+        let tokens = if t.turn_tokens is .Some(x) { "  ${agents.short_count(x.total)} tokens" } else { "" }
+        out.push(Line { bits: [bit("${spin(now)} ", pen(th.link)), bit("Working  ", pen(th.quiet)), bit("Esc stops$tokens", pen(th.faint))] })
+    }
+    if t.background.len() > 0 && !t.is_running() { out.push(one("${spin(now)} In the background: ${fit(std.text.join(t.background, ", "), less(width, 22))}", pen(th.faint))) }
     if !side { for p in t.plans { if p.steps.len() > 0 { plan(mut out, p, width, th) } } }
+    for p in t.pending {
+        let how = if p.how is .Steer { "Steers  " } else { "Next  " }
+        out.push(Line { bits: [bit(how, pen(th.accent)), bit(fit(p.prompt.text, less(width, 24)), pen(th.quiet)), bit("  Alt+Z takes it back", pen(th.faint))], on: .Some(.Unqueue) })
+    }
     let q = s.pool.open[i].queue
     if q.urgent is .Some(u) { out.push(Line { bits: [bit("Sending  ", pen(th.accent)), bit(fit(u.prompt.text, less(width, 9)), pen(th.quiet))] }) }
     for w in q.waiting { out.push(Line { bits: [bit(if q.paused { "Held  " } else { "Next  " }, pen(th.faint)), bit(fit(w.prompt.text, less(width, 6)), pen(th.quiet))] }) }
+    let ran: Vec<str> = Vec.new()
+    for (agent, id, run) in s.aside { if agent == s.pool.open[i].agent && id == t.session && t.shell(run) is .Some(c) { ran.push(agents.first_line(c.command, 40)) } }
+    if ran.len() > 0 { out.push(Line { bits: [bit("$$ ", pen(th.warn)), bit(fit(std.text.join(ran, ", "), less(width, 44)), pen(th.quiet)), bit("  goes with the next prompt, Ctrl+G not", pen(th.faint))], on: .Some(.Drop) }) }
     if s.question() is .Some(x) { question(mut out, s, x, t.questions.len(), width, th) } else { completions(mut out, s, width, th) }
     out
 }
@@ -180,7 +274,7 @@ priv fn plan(mut out: Vec<Line>, p: agents.Plan, width: u64, th: tui.Theme) {
     let now = ""
     for x in p.steps { if x.status is .Done { done += 1 } else if x.status is .Running && now.len() == 0 { now = x.text.clone() } }
     if done == p.steps.len() { return }
-    out.push(Line { bits: [bit("Step ${done + 1} of ${p.steps.len()}  ", pen(th.quiet)), bit(fit(now, less(width, 16)), pen(th.faint))], on: .Some(.Sidebar) })
+    out.push(Line { bits: [bit("Step ${done + 1} of ${p.steps.len()}  ", pen(th.quiet)), bit(fit(unmarked(clean(now)), less(width, 16)), pen(th.faint))], on: .Some(.Sidebar) })
 }
 
 priv fn question(mut out: Vec<Line>, s: State, q: agents.Permission, n: u64, width: u64, th: tui.Theme) {
@@ -204,21 +298,26 @@ priv fn question(mut out: Vec<Line>, s: State, q: agents.Permission, n: u64, wid
 }
 
 /// The part of `n` lines that is shown, so that `at` is in it.
-priv fn window(n: u64, at: u64, most: u64) -> (u64, u64) {
+fn window(n: u64, at: u64, most: u64) -> (u64, u64) {
     let from = if at >= most { at + 1 - most } else { 0 }
     (from, std.num.min(n, from + most))
 }
 
 priv fn completions(mut out: Vec<Line>, s: State, width: u64, th: tui.Theme) {
+    if s.back > 0 { return }
     let all = s.completions()
     let at = std.num.min(s.at, all.len().saturating_sub(1))
     let (from, to) = window(all.len(), at, MOST_ITEMS)
     for i in from..to {
         let c = all[i]
-        let name = fit("/${c.name}", 30)
-        let hint = if c.hint is .Some(h) { " ${fit(h, 30)}" } else { "" }
+        // The end of a path says more than its start.
+        let most = if c.note.len() > 0 { 30 } else { less(width, 2) }
+        let label = clean(c.label)
+        while wide(label) > most && place_of(label, "/") is .Some(k) && k + 1 < label.len() && c.note.len() == 0 { label = "…${label[k + 1..label.len()]}" }
+        let name = fit(label, most)
+        let hint = if c.hint.len() > 0 { " ${fit(c.hint, 30)}" } else { "" }
         let used = wide(name) + wide(hint) + 2
-        out.push(Line { bits: [bit(name, pen(th.accent)), bit(hint, pen(th.faint)), bit("  ${fit(unmarked(c.about), less(width, used))}", pen(th.quiet))], background: if i == at { th.selected } else { tui.Color {} } })
+        out.push(Line { bits: [bit(name, pen(th.accent)), bit(hint, pen(th.faint)), bit(if c.note.len() > 0 { "  ${fit(unmarked(c.note), less(width, used))}" } else { "" }, pen(th.quiet))], background: if i == at { th.selected } else { tui.Color {} } })
     }
 }
 
@@ -235,10 +334,15 @@ priv fn composer(mut v: tui.View<Msg>, s: State, lines: Vec<(u64, u64)>, shown: 
         text.push(clean(d.text[lines[i].0..lines[i].1]).replace("\n", " "))
     }
     let empty = d.text.len() == 0
-    let hint = if s.running() { "Add to the queue…" } else { "Message the agent, / for its commands" }
-    v.input_box("composer", if empty { hint } else { text }, tui.InputOptions {
-        height: .Fixed(shown.to_u16() + 2), border: .Rounded, border_color: if s.running() { th.border } else { th.border_focus }
-        background: th.base, foreground: th.text.foreground, placeholder_color: th.faint.foreground, padding: tui.Insets.x(1)
+    let child = s.pool.current is .Some(i) && s.pool.open[i].parent.is_some()
+    let hint: str = if s.shell { if s.in_shell() { "Type into the command, Ctrl+C stops it" } else { "Run a command in ${agents.first_line(s.shell_cwd(), 60)}, Esc goes back" } } else if child { "A subagent works here. Esc goes back" } else if s.running() {
+        if s.pool.current is .Some(i) && s.pool.can(i).steer { "Tell the agent now, or with Tab after this turn" } else { "Add to the queue…" }
+    } else if s.proposed() is .Some(p) { "${agents.first_line(p, 200)}  (Tab)" } else { "Message the agent, / for its commands, @ for files, ! for a shell" }
+    let line = if s.shell { th.warn.foreground } else if s.running() || s.tree.focused { th.border } else { th.border_focus }
+    let compact = s.settings.compact_input
+    v.input_box("composer", if empty { fit(hint, s.room) } else { text }, tui.InputOptions {
+        height: .Fixed(shown.to_u16() + (if compact { 0 } else { 2 })), border: if compact { .None } else { .Rounded }, border_color: line
+        background: if compact { th.raised } else { th.base }, foreground: th.text.foreground, placeholder_color: th.faint.foreground, padding: tui.Insets.x(1)
         multiline: true, is_placeholder: empty, cursor_row: (on - from).to_u32(), cursor_col: wide_written(d.text[lines[on].0..d.caret]).to_u32()
     })
     let (a, b) = d.selection()
@@ -251,17 +355,31 @@ priv fn composer(mut v: tui.View<Msg>, s: State, lines: Vec<(u64, u64)>, shown: 
 
 priv fn status(mut v: tui.View<Msg>, s: State, width: u64, th: tui.Theme) {
     let left: Vec<(str, Msg)> = Vec.new()
-    let right = ""
+    let right: Vec<(str, tui.Style, Msg)> = Vec.new()
     if s.pool.current is .Some(i) {
         let c = s.pool.open[i]
-        if s.pool.agent(c.agent) is .Some(a) { left.push((s.pool.agents[a].profile.name.clone(), .Open { menu: .Agents })) }
-        for o in c.thread.options { left.push((if o.choices.len() > 0 { o.shown() } else { "${o.name} ${shown(o)}" }, change(o))) }
-        if c.thread.cost is .Some(x) { right = "${cents(x.amount)} ${x.currency}  " }
-        if c.thread.context_percent() is .Some(n) { right.push("context $n%") }
+        if s.pool.agent(c.agent) is .Some(a) {
+            left.push((s.pool.agents[a].profile.name.clone(), .Open { menu: .Agents }))
+            if agents.quota_line(s.pool.agents[a].quota) is .Some((text, level)) { right.push((text, if level is .Fine { pen(th.faint) } else { ink_of(level, th) }, .Show { page: .Quota })) }
+            if s.pool.agents[a].account is .Some(x) && x.names.len() > 0 { right.push((x.names[0].clone(), pen(th.faint), .Open { menu: .Commands })) }
+        }
+        for o in c.thread.options {
+            // A speed that is not the usual one costs more, and so is seen at once.
+            let fast = (o.category == .Some("speed") || o.id == "fast") && (o.value == "true" || o.choices.len() > 0 && o.value != o.choices[0].id)
+            left.push(("${if fast { "⚡" } else { "" }}${if o.choices.len() > 0 { o.shown() } else { "${o.name} ${shown(o)}" }}", change(o)))
+        }
+        if c.thread.turn_tokens is .Some(x) && !c.thread.is_running() { right.push(("turn ${agents.short_count(x.total)}", pen(th.faint), .Show { page: .Tokens })) }
+        if c.thread.cost is .Some(x) { right.push(("${cents(x.amount)} ${x.currency}", pen(th.faint), .Show { page: .Tokens })) }
+        if c.thread.context_percent() is .Some(n) { right.push(("context $n%", pen(if n >= 90 { th.danger } else if n >= 75 { th.warn } else { th.faint }), .Show { page: .Tokens })) }
     }
-    right = fit(right, 40)
     v.row(tui.Box { width: .Fill, height: .Fixed(1), gap: 2, padding: tui.Insets.x(2), clip: true }) { mut v =>
-        let used = wide(right) + 2
+        // The last of the right side matter most.
+        let used: u64 = 0
+        let from = right.len()
+        while from > 0 && used + wide(fit(right[from - 1].0, 32)) + 2 <= width / 2 {
+            from -= 1
+            used += wide(fit(right[from].0, 32)) + 2
+        }
         for (name, m) in left {
             let label = fit(name, 24)
             used += wide(label) + 2
@@ -270,49 +388,68 @@ priv fn status(mut v: tui.View<Msg>, s: State, width: u64, th: tui.Theme) {
             v.on_click(m.clone())
         }
         v.spacer(.Fill, .Fixed(1))
-        v.text(right, tui.TextOptions { foreground: th.faint.foreground })
+        for k in from..right.len() {
+            v.text(fit(right[k].0, 32), tui.TextOptions { foreground: right[k].1.foreground })
+            v.on_click(right[k].2.clone())
+        }
     }
 }
 
-/// `x` with two places.
-fn cents(x: f64) -> str {
-    if !(x >= 0.0 && x < 1_000_000_000.0) { return "?" }
-    let n = (x * 100.0 + 0.5).to_u64()
-    "${n / 100}.${if n % 100 < 10 { "0" } else { "" }}${n % 100}"
-}
-
-priv fn keys(s: State, th: tui.Theme) -> Line {
+priv fn keys(s: State, width: u64, th: tui.Theme) -> Line {
     if s.leaving { return one("Ctrl+C again quits", pen(th.warn)) }
     let bits: Vec<Bit> = Vec.new()
-    let all: [(str, str); 7] = [("^p", "commands"), ("^n", "new"), ("^r", "earlier"), ("^t", "agents"), ("^o", "options"), ("^b", "side"), ("^q", "quit")]
+    let all: Vec<(str, str)> = if s.marked.is_some() && s.draft.text.len() == 0 { [("↑↓", "move"), ("enter", "open"), ("c", "copy"), ("p", "quote"), ("m", "full size"), ("v", "save"), ("d", "diagram"), ("r", "raw"), ("x", "stop"), ("esc", "back")] } else if s.tree.focused {
+        [("↑↓", "move"), ("enter", "open"), ("a", "name in the prompt"), ("r", "look again"), ("esc", "back")]
+    } else if s.shell { [("enter", "run"), ("^c", "stop"), ("↑↓", "earlier"), ("esc", "back to the agent")] } else {
+        [("^p", "commands"), ("^n", "new"), ("^r", "earlier"), ("^t", "agents"), ("^o", "options"), ("^b", "side"), ("f1", "keys"), ("^q", "quit")]
+    }
+    let used: u64 = 2
     for (k, what) in all {
+        used += wide(k) + wide(what) + 3
+        if used > width { break }
         bits.push(bit(k, pen(th.accent)))
         bits.push(bit(" $what  ", pen(th.faint)))
     }
     Line { bits }
 }
 
-priv fn menu(mut v: tui.View<Msg>, s: State, m: Menu, w: u64, h: u64, th: tui.Theme) {
-    let title = match m {
-        .Commands => "Commands"
-        .Agents => "Start an agent"
-        .Sessions => "Earlier sessions"
-        .Options => "Options"
-        .Values { .. } => "Choose"
+/// What letters do in the menu or page, as buttons.
+priv fn letters(mut v: tui.View<Msg>, all: Vec<(u32, str)>, before: str, width: u64, th: tui.Theme) {
+    v.row(tui.Box { width: .Fill, height: .Fixed(1), gap: 2, clip: true }) { mut v =>
+        let used: u64 = 0
+        for (c, what) in all {
+            let l = Line { bits: [bit("$before${std.text.from_scalar(c)}", pen(th.accent)), bit(" $what", pen(th.faint))] }
+            used += l.width() + 2
+            if used > width { break }
+            v.rich(tui.TextOptions { height: .Fixed(1), width: .Fixed(l.width().to_u16()) }) { mut v => for b in l.bits { v.span(b.text, b.style) } }
+            v.on_click(.Act { letter: c })
+        }
     }
-    let width = std.num.min(less(w, 4), 84)
+}
+
+priv fn window_box(width: u64, th: tui.Theme) -> tui.Overlay { tui.Overlay { width: .Fixed(width.to_u16()), anchor: .Center, background: th.overlay, border: .Rounded, border_color: th.border_focus, padding: tui.Insets.x(1), backdrop: true } }
+
+priv fn menu(mut v: tui.View<Msg>, s: State, m: Menu, w: u64, h: u64, th: tui.Theme) {
+    let width = std.num.min(less(w, 4), 90)
     let inner = less(width, 4)
     let items = s.items()
     let at = std.num.min(s.at, items.len().saturating_sub(1))
-    let (from, to) = window(items.len(), at, std.num.max(std.num.min(less(h, 10), 16), 1))
-    v.overlay("menu", tui.Overlay { width: .Fixed(width.to_u16()), anchor: .Center, background: th.overlay, border: .Rounded, border_color: th.border_focus, padding: tui.Insets.x(1), backdrop: true }) { mut v =>
-        put(mut v, Line { bits: [bit(title, tui.Style { bold: true, ..pen(th.title) }), bit(if s.query.len() == 0 { "  type to search" } else { "  ${fit(s.query, less(inner, 24))}▏" }, pen(if s.query.len() == 0 { th.faint } else { th.accent }))] }, 0)
+    let more = m.letters()
+    let (from, to) = window(items.len(), at, std.num.max(std.num.min(less(h, 11), 18), 1))
+    v.overlay("menu", window_box(width, th)) { mut v =>
+        for l in code_line(clean(m.title()), inner, tui.Style { bold: true, ..pen(th.title) }) { put(mut v, l, 0) }
+        if m.is_written() {
+            put(mut v, Line { bits: written_line(s.field, inner, pen(th.text), th), background: th.raised }, 0)
+            put(mut v, one("Enter takes it, Esc goes back", pen(th.faint)), 0)
+            return
+        }
+        if !(m is .Sure { .. }) { put(mut v, if s.field.text.len() == 0 { one("Type to search", pen(th.faint)) } else { Line { bits: written_line(s.field, inner, pen(th.accent), th) } }, 0) }
         put(mut v, Line {}, 0)
-        if items.len() == 0 { put(mut v, one(if s.query.len() > 0 { "Nothing matches" } else { "Nothing here" }, pen(th.faint)), 0) }
+        if items.len() == 0 { put(mut v, one(if s.field.text.len() > 0 { "Nothing matches" } else { "Nothing here" }, pen(th.faint)), 0) }
         for i in from..to {
             let x = items[i]
             let label = fit(x.label, if x.note.len() > 0 { inner * 3 / 5 } else { less(inner, 2) })
-            let note = fit(unmarked(x.note), less(inner, wide(label) + 4))
+            let note = fit(unmarked(clean(x.note)), less(inner, wide(label) + 4))
             let gap = inner - std.num.min(inner, wide(label) + wide(note) + 2)
             put(mut v, Line {
                 bits: [bit(if x.on { "✔ " } else { "  " }, pen(th.ok)), bit(label, pen(th.text)), bit(std.text.repeat(" ", gap), tui.Style {}), bit(note, pen(th.faint))]
@@ -320,6 +457,57 @@ priv fn menu(mut v: tui.View<Msg>, s: State, m: Menu, w: u64, h: u64, th: tui.Th
             }, 0)
         }
         if to < items.len() { put(mut v, one("  ${items.len() - to} more", pen(th.faint)), 0) }
+        if more.len() > 0 { letters(mut v, more, "alt+", inner, th) }
         v.on_backdrop_click(.Shut)
+    }
+}
+
+priv fn page(mut v: tui.View<Msg>, mut s: State, p: Page, w: u64, h: u64, th: tui.Theme) {
+    let full = p is .Block { .. } | .Log
+    let width = if full { less(w, 2) } else { std.num.min(less(w, 4), 100) }
+    let inner = less(width, 4)
+    let lines = s.page_lines(p, inner, th)
+    let room = std.num.max(std.num.min(lines.len(), less(h, 5)), 1)
+    s.page_size = PageSize { lines: lines.len(), room }
+    let from = std.num.min(s.down, lines.len().saturating_sub(room))
+    let widest: u64 = 0
+    for l in lines { widest = std.num.max(widest, l.width()) }
+    s.right = std.num.min(s.right, widest.saturating_sub(inner))
+    let right = s.right
+    let more = s.page_letters(p)
+    let title = s.page_title(p)
+    v.overlay("page", window_box(width, th)) { mut v =>
+        put(mut v, Line { bits: [bit(title, tui.Style { bold: true, ..pen(th.title) }), bit(if lines.len() > room { "  ${from + 1}–${from + room} of ${lines.len()}" } else { "" }, pen(th.faint)), bit(if widest > inner { "  ←→" } else { "" }, pen(th.faint))] }, 0)
+        for i in from..std.num.min(from + room, lines.len()) {
+            let l = lines[i]
+            put(mut v, if right > 0 || l.width() > inner { shifted(l, right, inner) } else { l }, 0)
+        }
+        letters(mut v, more, "", inner, th)
+        v.on_backdrop_click(.Shut)
+    }
+}
+
+/// The part of a line that is seen when it is moved to the left.
+priv fn shifted(l: Line, by: u64, width: u64) -> Line {
+    let bits: Vec<Bit> = Vec.new()
+    let x: u64 = 0
+    for b in l.bits {
+        let text = columns(b.text, by.saturating_sub(x), (by + width).saturating_sub(x))
+        if text.len() > 0 { bits.push(Bit { text, style: b.style, to: b.to.clone() }) }
+        x += wide(b.text)
+    }
+    Line { bits, background: l.background, on: l.on.clone() }
+}
+
+priv fn filling(mut v: tui.View<Msg>, f: Filling, w: u64, h: u64, th: tui.Theme) {
+    let width = std.num.min(less(w, 4), 84)
+    let inner = less(width, 4)
+    let (lines, on) = f.lines(inner, th)
+    let room = std.num.max(std.num.min(lines.len(), less(h, 5)), 1)
+    let from = if on + 2 > room { std.num.min(on + 2 - room, lines.len() - room) } else { 0 }
+    v.overlay("form", window_box(width, th)) { mut v =>
+        put(mut v, one("The agent asks", pen(th.warn)), 0)
+        for i in from..std.num.min(from + room, lines.len()) { put(mut v, lines[i], 0) }
+        put(mut v, one("↑↓ move, space chooses, Ctrl+S sends, Esc cancels", pen(th.faint)), 0)
     }
 }

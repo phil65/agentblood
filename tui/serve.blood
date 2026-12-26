@@ -1,0 +1,7 @@
+/// The program in browsers.
+namespace agentblood.tui
+
+fn serve(o: Options, env: Vec<(str, str)>) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("not yet ${o.port} ${env.len()}\n")?
+    1
+}

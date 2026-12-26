@@ -59,7 +59,7 @@ test "no line is wider than the screen, and every height fits" {
             for scene in ["welcome", "chat", "question"] {
                 let x = screen(scene, w, h)
                 let _ = x.key(terminal.KEY_HOME, terminal.MOD_CTRL)
-                for l in x.s.visible() { assert l.width() <= w.to_u64() }
+                for l in x.s.visible() { assert l.line.width() <= w.to_u64() }
                 assert tui.lint_layout(x.app.rt.view.decl, x.app.rt.laid).len() == 0
             }
         }
@@ -69,12 +69,11 @@ test "no line is wider than the screen, and every height fits" {
 test "folding hides what is inside, by click and by key" {
     let x = screen("chat", 100, 60)
     assert x.app.contains("r.bytes.append")
-    let _ = x.s.on(.Fold { key: "t:c4" })
+    let _ = x.s.on(.Fold { key: "t:c4", open: true })
     x.frame()
     assert !x.app.contains("r.bytes.append")
-    // The last fold is the command, the one before it the edit.
-    let _ = x.key(terminal.KEY_UP, terminal.MOD_ALT)
-    let _ = x.key(terminal.KEY_UP, terminal.MOD_ALT)
+    // From the end: what was said last, the command, what was said before it, the edit.
+    for _n in 0..4 { let _ = x.key(terminal.KEY_UP, terminal.MOD_ALT) }
     let _ = x.key(terminal.KEY_ENTER, 0)
     assert x.app.contains("r.bytes.append")
 }
@@ -110,7 +109,7 @@ test "a question is answered by letter, number and Enter, and Escape refuses" {
 
 test "a question shows the change it is about" {
     let x = screen("chat", 100, 40)
-    let _ = x.s.on(.Fold { key: "t:c4" })
+    let _ = x.s.on(.Fold { key: "t:c4", open: true })
     x.says(.Permission(agents.Permission { request: 9, title: "Edit?", tool: .Some("c4"), options: [agents.PermissionOption { id: "y", name: "Yes", kind: .AllowOnce }] }))
     let _ = x.key(terminal.KEY_PAGE_UP, 0)
     assert x.app.contains("r.bytes.append")
@@ -127,10 +126,14 @@ test "prompts are sent, queued, taken back and recalled" {
     let _ = x.key('z', terminal.MOD_ALT)
     assert x.s.draft.text == "second" && !x.app.contains("Next  second")
     let _ = x.key('c', terminal.MOD_CTRL)
+    x.write("half")
+    let _ = x.key(terminal.KEY_UP, 0)
+    assert x.s.draft.text == "second"
     let _ = x.key(terminal.KEY_UP, 0)
     assert x.s.draft.text == "first"
     let _ = x.key(terminal.KEY_DOWN, 0)
-    assert x.s.draft.text == ""
+    let _ = x.key(terminal.KEY_DOWN, 0)
+    assert x.s.draft.text == "half"
 }
 
 test "up and down go by the lines on the screen" {

@@ -1,0 +1,161 @@
+/// The command line.
+namespace agentblood.tui
+
+@derive(std.Copy, std.Eq)
+pub enum Do {
+    /// Shows the program, with an agent or the list of them.
+    Show
+    /// Lists the agents that are known.
+    Agents
+    /// Says what an agent offers for a new session.
+    Options
+    /// Says where the settings are.
+    Config
+    /// Shows the program in browsers.
+    Serve
+}
+
+@derive(std.Eq)
+pub struct Options {
+    pub what: Do = .Show
+    pub cwd: str = ""
+    pub config: str = ""
+    /// The ID of an agent, a URL, or a program with its arguments in one word.
+    pub agent: Option<str> = .None
+    /// The words of a program after `--`.
+    pub words: Vec<str> = Vec.new()
+    pub headers: Vec<(str, str)> = Vec.new()
+    pub resume: str = ""
+    pub setup: agents.Setup = agents.Setup {}
+    pub clean_env: bool = false
+    pub demo: Option<str> = .None
+    pub print: Option<(u16, u16)> = .None
+    // For `serve`:
+    pub host: str = "127.0.0.1"
+    pub port: u16 = 8000
+    pub token: str = ""
+    pub no_token: bool = false
+    pub public: str = ""
+    /// What the program is started with for each browser.
+    pub rest: Vec<str> = Vec.new()
+}
+
+pub const USAGE: str = "usage: agentblood-tui [OPTIONS] [AGENT]
+       agentblood-tui [OPTIONS] run AGENT | run -- PROGRAM ARG…
+       agentblood-tui [OPTIONS] connect URL
+       agentblood-tui agents | config | options AGENT
+       agentblood-tui [OPTIONS] serve [--host HOST] [--port PORT] [--token TOKEN | --no-token]
+                                      [--public-url URL] [AGENT | run … | connect …]
+
+AGENT is the ID of an agent (`agents` lists them), a URL, or a program with its arguments in one word.
+
+  --cwd DIR                    the folder to work in
+  -o, --option ID=VALUE        an option for new sessions, such as model=opus
+  --add-dir DIR                another folder to work in
+  --system-prompt TEXT         more instructions for the agent
+  --system-prompt-mode MODE    append them, or override the agent's own
+  --resume SESSION             go on with an earlier session
+  -H, --header 'NAME: VALUE'   sent to an agent at a URL; $${VAR} is filled in
+  --config FILE                other settings
+  --clean-env                  give agents only the most basic variables
+  --demo SCENE                 a made-up session: welcome, chat, question or long
+  --print WxH                  write the demo as text"
+
+/// Takes the value of an option, which is the next word or stands behind `=`.
+priv fn value(args: Vec<str>, mut i: u64, name: str) -> Option<str> {
+    let a = args[i]
+    if a.starts_with("$name=") && name.starts_with("--") { return .Some(a[name.len() + 1..a.len()].clone()) }
+    if i + 1 >= args.len() { return .None }
+    i += 1
+    .Some(args[i].clone())
+}
+
+/// Where `what` first is in `text`.
+fn place_of(text: str, what: str) -> Option<u64> { try text.find(what) }
+
+/// Where it is last.
+fn last_of(text: str, what: str) -> Option<u64> { try text.rfind(what) }
+
+/// `text` without any `end` at its end.
+fn without(text: str, end: str) -> str {
+    let n = text.len()
+    while n >= end.len() && text[0..n].ends_with(end) { n -= end.len() }
+    text[0..n].clone()
+}
+
+/// Two parts of `text`, before and after the first `by`.
+fn halves(text: str, by: str) -> Option<(str, str)> {
+    let k = text.find(by) ?? return .None
+    .Some((text[0..k].trim(), text[k + by.len()..text.len()].trim()))
+}
+
+/// The options in `args`, or what is wrong with them.
+pub fn Options.read(args: Vec<str>) -> Result<Options, str> {
+    let o = Options {}
+    let i: u64 = 0
+    let first = true
+    while i < args.len() {
+        let a = args[i].clone()
+        let name: str = if a.starts_with("--") && place_of(a, "=") is .Some(k) { a[0..k].clone() } else { a.clone() }
+        if a == "--" {
+            if o.agent.is_some() { return .Err("there is an agent already before --") }
+            o.words = args.slice(i + 1, args.len())
+            if o.words.len() == 0 { return .Err("no program after --") }
+            break
+        }
+        if name == "--clean-env" { o.clean_env = true } else if name == "--no-token" && o.what is .Serve { o.no_token = true } else if ["--cwd", "--config", "--resume", "--add-dir", "--system-prompt", "--system-prompt-mode", "-o", "--option", "-H", "--header", "--demo", "--print", "--host", "--port", "--token", "--public-url"].any(|n| n == name) {
+            let .Some(v) = value(args, mut i, name) else { return .Err("$name needs a value") }
+            match name {
+                "--cwd" => o.cwd = v
+                "--config" => o.config = v
+                "--resume" => o.resume = v
+                "--add-dir" => o.setup.folders.push(v)
+                "--system-prompt" => o.setup.system = v
+                "--system-prompt-mode" => { if v != "append" && v != "override" { return .Err("$name is append or override") }; o.setup.override = v == "override" }
+                "-o" | "--option" => { let .Some(p) = halves(v, "=") else { return .Err("$name needs ID=VALUE") }; o.setup.options.push(p) }
+                "-H" | "--header" => { let .Some(p) = halves(v, ":") else { return .Err("$name needs 'NAME: VALUE'") }; o.headers.push(p) }
+                "--demo" => o.demo = .Some(v)
+                "--print" => { let .Some(p) = size(v) else { return .Err("$name needs WIDTHxHEIGHT") }; o.print = .Some(p) }
+                "--host" => o.host = v
+                "--port" => { let n = std.num.parse_u64(v) ?? 0; if n == 0 || n > 65535 { return .Err("$name needs a port") }; o.port = n.to_u16() }
+                "--token" => o.token = v
+                _ => o.public = without(v, "/")
+            }
+        } else if a.len() == 0 { return .Err("an empty word is no agent") } else if a.starts_with("-") { return .Err("$a is not known") } else if first && ["run", "connect"].any(|w| w == a) {
+            // Only another way to say it.
+            first = false
+            i += 1
+            continue
+        } else if first && o.what is .Show && ["agents", "options", "config", "serve"].any(|w| w == a) {
+            o.what = match a { "agents" => .Agents, "options" => .Options, "config" => .Config, _ => .Serve }
+            // `serve run claude` has a second one.
+            i += 1
+            continue
+        } else if o.agent.is_none() { o.agent = .Some(a) } else { return .Err("only one agent, not also $a") }
+        i += 1
+    }
+    if o.print.is_some() && o.demo.is_none() { return .Err("--print needs --demo") }
+    if o.what is .Options && o.agent.is_none() && o.words.len() == 0 { return .Err("options needs an agent") }
+    if o.resume.len() > 0 && o.agent.is_none() && o.words.len() == 0 { return .Err("--resume needs an agent") }
+    if o.what is .Serve {
+        // The program behind each browser gets everything but what is for the server.
+        let k: u64 = 0
+        while k < args.len() {
+            let a = args[k]
+            if a == "--" { o.rest.append_cloned(args.slice(k, args.len())); break }
+            let own = ["--host", "--port", "--token", "--public-url"].any(|n| n == a || a.starts_with("$n="))
+            if own { k += if a.contains("=") { 1 } else { 2 }; continue }
+            if a != "serve" && a != "--no-token" { o.rest.push(a.clone()) }
+            k += 1
+        }
+    }
+    .Ok(o)
+}
+
+priv fn size(text: str) -> Option<(u16, u16)> {
+    let .Some((a, b)) = halves(text, "x") else { return .None }
+    let w = std.num.parse_u64(a) ?? return .None
+    let h = std.num.parse_u64(b) ?? return .None
+    if w < 20 || h < 8 || w > 1000 || h > 500 { return .None }
+    .Some((w.to_u16(), h.to_u16()))
+}

@@ -8,6 +8,12 @@ Package {
     deps: [
         Dep { name: "agents", source: .Path { path: "../core" }, allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "syntax", source: .Blood }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "pty", source: .Blood, allow_ffi: true }
+        Dep { name: "toml", source: .Blood }
+        Dep { name: "walk", source: .Blood, caps: [.Env, .Fs], allow_ffi: true }
+        // Drawing with characters came after 0.0.23. Once a release has it, this can be `.Blood`.
+        Dep { name: "mermaid", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "2e17b5ec415d6d159adc1df85a5cbd34fe018ba2", path: "pkg/mermaid" } }
         Dep { name: "terminal", source: .Path { path: "../pkg/terminal" }, caps: [.Env], allow_ffi: true }
         Dep { name: "tui", source: .Path { path: "../pkg/tui" }, caps: [.Env], allow_ffi: true }
         Dep { name: "ui.tokens", source: .Path { path: "../pkg/ui/tokens" } }

@@ -32,7 +32,14 @@ priv enum Ask {
 priv struct Waiting { id: jsonrpc.Id, ask: Ask }
 
 /// A question of the agent.
-priv struct Question { request: u64, id: jsonrpc.Id, session: str, form: bool = false }
+priv struct Question {
+    request: u64
+    id: jsonrpc.Id
+    session: str
+    form: bool = false
+    /// The ID of the page it asks to open.
+    page: str = ""
+}
 
 pub struct Link {
     pub info: AgentInfo
@@ -179,12 +186,15 @@ priv fn Link.wait(mut l: Link, move id: jsonrpc.Id, move ask: Ask) { l.waiting.p
 /// Sends a request, and tells the log.
 priv fn Link.send<P: std.Json>(l: Link, mut c: acp.Client, method: str, params: P, mut out: Vec<Event>) -> jsonrpc.Id fails { std.sys.IoError } {
     let id = c.send(method, params)?
-    l.note(.Sent, "$method $id ${std.json.encode(params)}", mut out)
+    l.note(.Sent, "$method ${told(id)} ${std.json.encode(params)}", mut out)
     id
 }
 
 /// The longest line of the log; a picture says nothing there.
 const MOST_LINE: u64 = 4000
+
+/// An ID for the log.
+priv fn told(id: jsonrpc.Id) -> str { match id { .Int { value } => "#$value", .Str { value } => "#$value", _ => "" } }
 
 priv fn Link.note(l: Link, kind: LogKind, text: str, mut out: Vec<Event>) {
     if !l.logs { return }
@@ -265,7 +275,7 @@ pub fn Link.tell(mut l: Link, mut c: acp.Client, r: Request, mut out: Vec<Event>
                 } else {
                     let raw = std.json.encode(p)
                     let id = c.peer.request_raw("session/prompt", .Some("${raw[0..raw.len() - 1]},\"delivery\":\"${if how is .Steer { "steer" } else { "queue" }}\"}"))
-                    l.note(.Sent, "session/prompt $id $how", mut out)
+                    l.note(.Sent, "session/prompt ${told(id)} $how", mut out)
                     l.wait(move id, .Prompt { session: s.clone(), key: .Some(key) })
                 }
             }
@@ -273,7 +283,7 @@ pub fn Link.tell(mut l: Link, mut c: acp.Client, r: Request, mut out: Vec<Event>
         .Withdraw { session: s, key } => for w in l.waiting {
             if w.ask is .Prompt { session: x, key: k } && x == s && k == .Some(key) {
                 c.notify("$$/cancel_request", acp.CancelRequestNotification { request_id: w.id.clone() })?
-                l.note(.Sent, "$$/cancel_request ${w.id}", mut out)
+                l.note(.Sent, "$$/cancel_request ${told(w.id)}", mut out)
             }
         }
         .Fork { session: s, cwd, at } => {
@@ -319,7 +329,7 @@ pub fn Link.tell(mut l: Link, mut c: acp.Client, r: Request, mut out: Vec<Event>
             if at is .Some(i) {
                 let q = l.questions.remove(i) ?? return
                 c.reply(q.id, agents.v2.form_answer(answer))?
-                l.note(.Sent, "answer ${q.id}", mut out)
+                l.note(.Sent, "answer ${told(q.id)}", mut out)
                 if q.session.len() > 0 { out.push(.Update { session: q.session.clone(), update: .PermissionGone { request } }) } else { out.push(.FormGone { request }) }
             }
         }
@@ -348,7 +358,7 @@ pub fn Link.tell(mut l: Link, mut c: acp.Client, r: Request, mut out: Vec<Event>
                     provider_id: acp.ProviderId.new(provider), api_type: agents.v2.protocol_of(kind), base_url: address.clone(), headers: if headers.len() > 0 { .Some(all) } else { .None }
                 })?
             }
-            l.note(.Sent, "providers/set $id $provider", mut out)
+            l.note(.Sent, "providers/set ${told(id)} $provider", mut out)
             l.wait(move id, .SetProvider)
         }
         .Cancel { session: s } => {
@@ -455,6 +465,11 @@ pub fn Link.hear(mut l: Link, mut c: acp.Client, e: acp.ClientEvent, mut out: Ve
         .Note(.Update(n)) => for u in agents.v2.updates_of(n.update) { out.push(.Update { session: n.session_id.value.clone(), update: u.clone() }) }
         .Note(.ElicitationComplete(n)) => {
             let id = n.elicitation_id.value.clone()
+            // The request for it still waits for its answer.
+            if l.questions.find_index(|q| q.page == id) is .Some(i) {
+                let q = l.questions.remove(i) ?? return
+                c.reply(q.id, agents.v2.form_answer(.Accept(Vec.new())))?
+            }
             out.push(.PageDone { id })
         }
         .Note(.AuthStatusUpdate(n)) => out.push(.Account(agents.v2.account_of(n.state, n.accounts)))
@@ -477,7 +492,8 @@ pub fn Link.hear(mut l: Link, mut c: acp.Client, e: acp.ClientEvent, mut out: Ve
                 c.reply(id, agents.v2.form_answer(.Decline))?
                 return
             }
-            l.questions.push(Question { request: l.asked, id: id.clone(), session: s.clone(), form: true })
+            let page: str = if f.kind is .Page { id: x, .. } { x.clone() } else { "" }
+            l.questions.push(Question { request: l.asked, id: id.clone(), session: s.clone(), form: true, page })
             if s.len() > 0 { out.push(.Update { session: s, update: .Form(f) }) } else { out.push(.Form(f)) }
         }
         .V1Note(.Update(n)) => l.old_update(n, mut out)
@@ -509,20 +525,20 @@ pub fn Link.hear(mut l: Link, mut c: acp.Client, e: acp.ClientEvent, mut out: Ve
 priv fn Link.log_heard(l: Link, e: acp.ClientEvent, mut out: Vec<Event>) {
     match e {
         .Reply(r) => match r.outcome {
-            .Result { raw } => l.note(.Got, "answer ${r.id} $raw", mut out)
-            .Error(x) => l.note(.Got, "error ${r.id} ${x.code} ${x.message}", mut out)
+            .Result { raw } => l.note(.Got, "answer ${told(r.id)} $raw", mut out)
+            .Error(x) => l.note(.Got, "error ${told(r.id)} ${x.code} ${x.message}", mut out)
         }
         .Note(.Update(n)) => l.note(.Got, "session/update ${std.json.encode(n)}", mut out)
         .Note(.AuthStatusUpdate(n)) => l.note(.Got, "auth/status_update ${std.json.encode(n)}", mut out)
         .Note(.QuotaStatusUpdate(n)) => l.note(.Got, "quota/status_update ${std.json.encode(n)}", mut out)
         .Note(.ElicitationComplete(n)) => l.note(.Got, "elicitation/complete ${std.json.encode(n)}", mut out)
-        .Note(.CancelRequest(n)) => l.note(.Got, "$$/cancel_request ${n.request_id}", mut out)
+        .Note(.CancelRequest(n)) => l.note(.Got, "$$/cancel_request ${told(n.request_id)}", mut out)
         .Note(.Ext { method, params }) => l.note(.Got, "$method ${std.json.encode(params)}", mut out)
         .V1Note(.Update(n)) => l.note(.Got, "session/update ${std.json.encode(n)}", mut out)
-        .Call { id, call: .RequestPermission(r) } => l.note(.Got, "session/request_permission $id ${std.json.encode(r)}", mut out)
-        .Call { id, call: .ElicitationCreate(r) } => l.note(.Got, "elicitation/create $id ${std.json.encode(r)}", mut out)
-        .V1Call { id, call: .RequestPermission(r) } => l.note(.Got, "session/request_permission $id ${std.json.encode(r)}", mut out)
-        .Call { id, .. } | .V1Call { id, .. } => l.note(.Got, "a request that is not known here, $id", mut out)
+        .Call { id, call: .RequestPermission(r) } => l.note(.Got, "session/request_permission ${told(id)} ${std.json.encode(r)}", mut out)
+        .Call { id, call: .ElicitationCreate(r) } => l.note(.Got, "elicitation/create ${told(id)} ${std.json.encode(r)}", mut out)
+        .V1Call { id, call: .RequestPermission(r) } => l.note(.Got, "session/request_permission ${told(id)} ${std.json.encode(r)}", mut out)
+        .Call { id, .. } | .V1Call { id, .. } => l.note(.Got, "a request that is not known here, ${told(id)}", mut out)
         .Invalid { method, problem } => l.note(.Got, "$method that could not be read: $problem", mut out)
         .Note(_) | .V1Note(_) => {}
     }
