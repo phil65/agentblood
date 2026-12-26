@@ -8,7 +8,7 @@ fn Screen.on(mut x: Screen, move m: agentblood.tui.Msg) {
 fn Screen.can(mut x: Screen, can: agents.Abilities) { x.s.pool.agents[0].state = .Ready(agents.AgentInfo { name: "A", version: "1", protocol: 2, can }) }
 
 /// The jobs without those that only keep things.
-fn Screen.jobs(mut x: Screen) -> Vec<agentblood.tui.Job> { [j.clone() for j in x.s.take_jobs() if !(j is .Survey { .. } | .Remember { .. } | .Keep(_))] }
+fn Screen.jobs(mut x: Screen) -> Vec<agentblood.tui.Job> { [j.clone() for j in x.s.take_jobs() if !(j is .Survey { root } && !root.ends_with("!")) && !(j is .Remember { .. } | .Keep(_))] }
 
 test "every menu, page and form fits every size" {
     for (w, h) in [(20u16, 8u16), (33u16, 14u16), (80u16, 24u16), (200u16, 50u16)] {
@@ -111,6 +111,19 @@ test "agents are pinned, tried and started by number" {
     let _ = x.key('1', 0)
     let started = x.s.pool.take_orders()
     assert started.len() == 1 && started[0] is .Start { profile: p, .. } && p.id == "codex"
+}
+
+test "an agent that wants someone to sign in says so, and Enter shows how" {
+    let x = screen("welcome", 120, 40)
+    let key = x.s.pool.connect("claude", "/w") ?? 0
+    let _ = x.s.pool.take_orders()
+    let info = agents.AgentInfo { name: "A", version: "1", protocol: 2, can: agents.Abilities {}, sign_in: [agents.SignIn { id: "k", name: "With a key", about: .None }] }
+    let _ = x.s.on(.News(agents.Heard { agent: key, events: [.Connected(info), .Failed { doing: .Start, session: .None, error: "Authentication required", sign_in: true }] }))
+    x.frame()
+    assert x.app.contains("needs you to sign in")
+    let _ = x.hit(terminal.KEY_ENTER, 0)
+    let _ = x.hit(terminal.KEY_ENTER, 0)
+    assert x.told().any(|r| r == .SignIn { method: "k" })
 }
 
 test "a session is deleted only after a question" {
@@ -224,6 +237,33 @@ test "files complete by their letters" {
     x.write("@a")
     let _ = x.key(terminal.KEY_TAB, 0)
     assert x.s.draft.text == "@a\\ b.txt " && agentblood.tui.mentions(x.s.draft.text) == ["a b.txt"]
+}
+
+test "files are found with a wrong letter, and by how they start and end" {
+    let files: Vec<str> = ["README.md", "src/app_list.py", "src/connectors.py", "tui/app.py", "web/index.toml"]
+    assert agentblood.tui.found(files, "conectors")[0] == "src/connectors.py" && agentblood.tui.found(files, "connectros")[0] == "src/connectors.py"
+    assert agentblood.tui.found(files, "tuiapp")[0] == "tui/app.py"
+    assert agentblood.tui.found(files, "^src").len() == 2 && agentblood.tui.found(files, ".toml$$") == ["web/index.toml"] && agentblood.tui.found(files, "'app_").len() == 1
+    assert agentblood.tui.found(files, "nothing like it").len() == 0
+}
+
+test "archives open like folders" {
+    let a = zip.Archive.new()
+    a.put("doc/a.md", b"# A", .Deflated)?
+    a.put("b.txt", b"b", .Stored)?
+    let bytes = a.to_bytes()
+    assert agentblood.tui.members(.Zip, bytes.view_of()) == ["b.txt", "doc/a.md"] && agentblood.tui.member(.Zip, bytes.view_of(), "doc/a.md") == .Some(b"# A".to_vec()) && agentblood.tui.member(.Zip, bytes.view_of(), "x").is_none()
+    // A zip is no tar, and what is broken has nothing in it.
+    assert agentblood.tui.members(.TarGz, bytes.view_of()).len() == 0 && agentblood.tui.members(.Zip, b"PK").len() == 0
+    assert agentblood.tui.member_of("/w/x.tar.gz!/a/b") == .Some(("/w/x.tar.gz", "a/b")) && agentblood.tui.member_of("/w/x!/a").is_none()
+
+    let x = screen("chat", 140, 40)
+    let home = x.s.home()
+    x.on(.Files { root: home.clone(), files: ["x.zip"] })
+    let _ = x.key('e', terminal.MOD_ALT)
+    let _ = x.key(terminal.KEY_DOWN, 0)
+    let _ = x.key(terminal.KEY_RIGHT, 0)
+    assert x.jobs() == [.Survey { root: "$home/x.zip!" }]
 }
 
 test "names of files in a prompt" {

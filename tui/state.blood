@@ -463,6 +463,12 @@ pub fn State.look(mut s: State, i: u64) {
 /// How pictures are drawn when `how` is set, on a terminal that can do `best`.
 pub fn way_of(how: str, best: Way) -> Way { match how { "off" => .Off, "blocks" => .Blocks, "kitty" => .Kitty, _ => if best is .Off { .Blocks } else { best } } }
 
+/// The agent that cannot begin until someone signs in.
+pub fn State.barred(s: State) -> Option<str> {
+    if s.pool.current.is_some() { return .None }
+    if s.pool.agents.find(|a| a.sign_in && a.state is .Ready(_)) is .Some(a) { .Some(clean(a.profile.name)) } else { .None }
+}
+
 priv fn State.sign_in(mut s: State, agent: u64, method: str) {
     let .Some(a) = s.pool.agent(agent) else { return }
     if s.pool.agents[a].state is .Ready(info) && info.sign_in.find(|w| w.id == method) is .Some(w) && w.terminal is .Some((args, env)) {

@@ -186,6 +186,14 @@ priv fn kind_of(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
     if st is .Some(x) { .Some(x.kind) } else { .None }
 }
 
+/// An archive, unless it is too large.
+priv fn archive_bytes(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try { std.sys.Fs.stat(std.sys.Fs.resolve(path)?)? }
+    if !(st is .Some(x) && x.kind is .File && x.len <= MOST_ARCHIVE) { return .None }
+    let b: Option<Vec<u8>> = try std.sys.Fs.read(path)
+    b
+}
+
 fn seconds() -> u64 needs { std.sys.Clock } { (std.time.wall_ns() / 1_000_000_000).to_u64() }
 
 /// Writes `config.toml` anew, which is made when it is not there. `.None` is what it cannot be changed to.
@@ -253,11 +261,25 @@ pub fn World.recall(w: World, mut s: State) needs { std.sys.Fs } {
 
 /// The text of a file that is not too large and is text.
 priv fn World.small_text(_w: World, path: str, most: u64) -> Option<str> needs { std.sys.Fs } {
+    if member_of(path) is .Some((archive, inner)) {
+        let how = packing_of(archive) ?? return .None
+        let bytes = archive_bytes(archive) ?? return .None
+        let m = member(how, bytes.view_of(), inner) ?? return .None
+        if m.len() > most || m.contains(0) { return .None }
+        return (try std.text.from_utf8(m)).ok()
+    }
     let st: Option<std.sys.Stat> = try { std.sys.Fs.stat(std.sys.Fs.resolve(path)?)? }
     let .Some(x) = st else { return .None }
     if !(x.kind is .File) || x.len > most { return .None }
     let text: Option<str> = try std.sys.Fs.read_text(path)
     if text is .Some(t) && !t.contains("\0") { .Some(t.clone()) } else { .None }
+}
+
+/// The lines `a` to `b`, counted from 1.
+fn lines_of_text(t: str, a: u64, b: u64) -> str {
+    let all = t.split("\n")
+    let from = std.num.min(std.num.max(a, 1) - 1, all.len())
+    std.text.join(all.slice(from, std.num.max(std.num.min(b, all.len()), from)), "\n")
 }
 
 /// The most of a file that goes along by itself; of a larger one only where it is.
@@ -294,11 +316,26 @@ priv fn World.attached(w: World, home: str, name: str, can: agents.Abilities) ->
     if !path.starts_with("/") { path = "$home/$path" }
     let lines: Option<(u64, u64)> = .None
     // `file:3-9` is a part of it.
-    if kind_of(path).is_none() && last_of(path, ":") is .Some(k) {
+    if member_of(path).is_none() && kind_of(path).is_none() && last_of(path, ":") is .Some(k) {
         let part = path[k + 1..path.len()].clone()
         let dash = part.find("-") ?? return .None
         lines = .Some((std.num.parse_u64(part[0..dash].clone()) ?? return .None, std.num.parse_u64(part[dash + 1..part.len()].clone()) ?? return .None))
         path = path[0..k].clone()
+    }
+    if member_of(path) is .Some((archive, inner)) {
+        if inner.ends_with("/") || !can.files { return .Some(.Link { name: archive.clone(), uri: file_uri(archive), about: .Some("in it: $inner"), mime: mime_of(archive), size: .None }) }
+        let name_of_part = inner.clone()
+        let part: Option<(u64, u64)> = .None
+        if last_of(inner, ":") is .Some(k) && place_of(inner[k + 1..inner.len()], "-") is .Some(d) {
+            let rest = inner[k + 1..inner.len()].clone()
+            let from: Option<u64> = try std.num.parse_u64(rest[0..d].clone())
+            let to: Option<u64> = try std.num.parse_u64(rest[d + 1..rest.len()].clone())
+            if from is .Some(a) && to is .Some(b) { part = .Some((a, b)); name_of_part = inner[0..k].clone() }
+        }
+        let t = w.small_text("$archive!/$name_of_part", MOST_FILE) ?? return .None
+        let there = "${file_uri(archive)}#${name_of_part.replace(" ", "%20")}"
+        if part is .Some((a, b)) { return .Some(.File { uri: "$there:$a-$b", mime: mime_of(name_of_part), text: lines_of_text(t, a, b) }) }
+        return .Some(.File { uri: there, mime: mime_of(name_of_part), text: t })
     }
     let kind = kind_of(path) ?? return .None
     let uri = file_uri(path)
@@ -312,10 +349,7 @@ priv fn World.attached(w: World, home: str, name: str, can: agents.Abilities) ->
     }
     if can.files && w.small_text(path, if lines.is_some() { 4 * 1024 * 1024 } else { MOST_FILE }) is .Some(t) {
         if lines is .Some((a, b)) {
-            let all = t.split("\n")
-            let from = std.num.min(std.num.max(a, 1) - 1, all.len())
-            let to = std.num.max(std.num.min(b, all.len()), from)
-            return .Some(.File { uri: "$uri#L$a-L$b", mime, text: std.text.join(all.slice(from, to), "\n") })
+            return .Some(.File { uri: "$uri#L$a-L$b", mime, text: lines_of_text(t, a, b) })
         }
         return .Some(.File { uri, mime, text: t })
     }
@@ -392,6 +426,8 @@ const MOST_FILES: u64 = 200_000
 
 /// The files under `root` in order, without those that git ignores.
 fn survey(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let archive = without(root, "!")
+    if archive != root && packing_of(archive) is .Some(how) { return if archive_bytes(archive) is .Some(b) { members(how, b.view_of()) } else { Vec.new() } }
     let o = walk.Options.new([root.clone()])
     o.gitignore = .Always
     let w = walk.Walk.new(o)

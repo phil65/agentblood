@@ -79,7 +79,9 @@ priv fn State.folder(s: State, root: str, prefix: str, files: [str], depth: u64,
         let id = "$root/$f"
         let open = s.tree.open.contains(id)
         out.push(Node { id: id.clone(), label: rest.clone(), depth, kind: .File, open, path: id.clone() })
-        if open && s.tree.outlines.find(|x| x.0 == id) is .Some(x) {
+        if open && packing_of(id).is_some() {
+            if s.survey("$id!") is .Some(inner) { s.folder("$id!", "", inner.view_of(), depth + 1, mut out) }
+        } else if open && s.tree.outlines.find(|x| x.0 == id) is .Some(x) {
             for m in x.1 { out.push(Node { id: "$id:${m.first}-${m.last}", label: m.name.clone(), depth: depth + 1 + m.depth, kind: .Mark, path: id.clone(), lines: .Some((m.first, m.last)) }) }
         }
     }
@@ -87,6 +89,8 @@ priv fn State.folder(s: State, root: str, prefix: str, files: [str], depth: u64,
 
 /// Whether the file has something in it that can be shown.
 fn has_marks(path: str) -> bool {
+    // One in another is not looked into.
+    if packing_of(path).is_some() { return member_of(path).is_none() }
     let known: [str; 24] = ["md", "markdown", "rs", "py", "js", "mjs", "jsx", "ts", "tsx", "go", "blood", "c", "h", "cc", "cpp", "hpp", "java", "kt", "swift", "rb", "php", "cs", "zig", "sh"]
     let end = std.text.lower(lang_of(path))
     known.any(|k| k == end)
@@ -102,7 +106,8 @@ pub fn State.toggle_node(mut s: State, id: str) {
         }
         .File => if has_marks(n.path) {
             turn(mut s.tree.open, id)
-            if s.tree.open.contains(id) { s.jobs.push(.Outline { path: n.path.clone() }) }
+            if !s.tree.open.contains(id) { return }
+            if packing_of(n.path).is_some() { s.want_files("${n.path}!") } else { s.jobs.push(.Outline { path: n.path.clone() }) }
         } else { s.name_node(n) }
         .Mark => s.name_node(n)
     }
@@ -197,6 +202,31 @@ pub fn found(files: Vec<str>, word: str) -> Vec<str> {
         if out.len() >= 50 { return out }
     }
     if word.len() == 0 { return out }
+    if "^'!".contains(word[0..std.text.next_grapheme(word, 0)]) || word.ends_with("$$") {
+        // As in fzf: `^start`, `end$`, `'exact` and `!not`.
+        let m = fuzzy.Matcher.new(.Smart)
+        return [files[r.index].clone() for r in m.rank_lines(word, files.view_of(), 50, .Fuzzy)]
+    }
+    let all = scored_by(files, word)
+    if all.len() == 0 && word.len() > 3 && word.len() < 40 {
+        // Without the letter that is wrong it may be right.
+        let at: u64 = 0
+        while at < word.len() {
+            let next = std.text.next_grapheme(word, at)
+            for x in scored_by(files, "${word[0..at]}${word[next..word.len()]}") { all.push((x.0, x.1.clone())) }
+            at = next
+        }
+        all.sort_by(|a, b| if a.0 != b.0 { b.0.cmp(a.0) } else { a.1.cmp(b.1) })
+    }
+    for x in all {
+        if out.len() >= 50 { break }
+        if !out.contains(x.1) { out.push(x.1.clone()) }
+    }
+    out
+}
+
+/// The files that have the letters of `word` in this order, the best ones first.
+priv fn scored_by(files: Vec<str>, word: str) -> Vec<(i64, str)> {
     let scored: Vec<(i64, str)> = Vec.new()
     for f in files {
         let .Some(n) = tui.fuzzy_score(word, f) else { continue }
@@ -206,11 +236,7 @@ pub fn found(files: Vec<str>, word: str) -> Vec<str> {
         scored.push((n + own * 2 - (f.len() / 4).to_i64(), f.clone()))
     }
     scored.sort_by(|a, b| if a.0 != b.0 { b.0.cmp(a.0) } else { a.1.cmp(b.1) })
-    for x in scored {
-        if out.len() >= 50 { break }
-        if !out.contains(x.1) { out.push(x.1.clone()) }
-    }
-    out
+    scored
 }
 
 /// Something that the word being written may become.
