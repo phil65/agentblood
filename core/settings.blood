@@ -260,6 +260,8 @@ pub fn Settings.read(text: str, own: Vec<(str, str)>, base: Vec<Profile>) -> (Se
             "system_prompt" => s.setup.system = r.text(e.key, e.value)
             "system_prompt_mode" => s.setup.override = r.text(e.key, e.value) == "override"
             "additional_directories" => s.setup.folders = [at_home(x, own) for x in r.texts(e.key, e.value)]
+            // The list draws only what is seen, however long it is.
+            "max_blocks" => {}
             "mounts" => s.mounts = [(x.0.clone(), at_home(x.1, own)) for x in r.pairs(e.key, e.value)]
             "mcp_servers" => if e.value is .Array { items } { for x in items { if r.server(x) is .Some(m) { s.setup.servers.push(m) } } } else { r.problems.push("mcp_servers must be a list of tables") }
             "agents" => if e.value is .Table { entries: all } { for a in all { r.agent(a.key, a.value, mut s.agents) } } else { r.problems.push("agents must be a table") }

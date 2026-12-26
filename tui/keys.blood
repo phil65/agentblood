@@ -264,7 +264,10 @@ pub fn edit(mut d: agents.Draft, e: terminal.Event, code: u32, mods: u8) {
 
 priv fn State.in_composer(mut s: State, e: terminal.Event, code: u32, mods: u8) {
     let select = mods & SHIFT != 0
-    if code == terminal.KEY_ENTER && mods & (SHIFT | ALT) != 0 || is(e, 'j', CTRL) || code == 10 { s.typed("\n") } else if code == terminal.KEY_ENTER {
+    if code == terminal.KEY_ENTER && mods & (SHIFT | ALT) != 0 || is(e, 'j', CTRL) || code == 10 { s.typed("\n") } else if code == terminal.KEY_ENTER && s.draft.text.len() == 0 && s.barred().is_some() {
+        s.show(.Commands)
+        s.field.set("Sign in to")
+    } else if code == terminal.KEY_ENTER {
         s.edited()
         s.submit(.Steer)
     } else if code == terminal.KEY_TAB {

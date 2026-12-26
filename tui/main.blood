@@ -258,6 +258,10 @@ pub fn main() -> u8 {
         try {
             if !(o.demo.is_some()) { o.cwd = std.sys.Fs.resolve(o.cwd)? }
             if o.what is .Config { std.sys.Stdio.write_out("${if o.config.len() > 0 { o.config.clone() } else { agents.config_path(env) }}\n")?; return 0 }
+            if o.what is .Show && o.demo.is_none() && !(std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1)) {
+                std.sys.Stdio.eprintln("agentblood-tui: this needs a terminal")
+                return 1
+            }
             let private = private_dir(env)?
             // It was made just now, for this alone.
             defer { let _ = (try std.sys.Fs.remove_tree(private)).ok() }

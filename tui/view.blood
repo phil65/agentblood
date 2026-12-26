@@ -154,9 +154,10 @@ priv fn transcript(mut v: tui.View<Msg>, s: State, height: u64, margin: u64, th:
 }
 
 priv fn welcome(mut v: tui.View<Msg>, s: State, height: u64, th: tui.Theme) {
-    let title = if s.pool.agents.any(|a| a.state is .Starting) { "Waiting for the agent…" } else if s.pool.agents.any(|a| a.state is .Ready(_)) { "Ctrl+N starts a session" } else { "Ctrl+T starts an agent" }
+    let title = if s.barred() is .Some(name) { "$name needs you to sign in" } else if s.pool.agents.any(|a| a.state is .Starting) { "Waiting for the agent…" } else if s.pool.agents.any(|a| a.state is .Ready(_)) { "Ctrl+N starts a session" } else { "Ctrl+T starts an agent" }
     v.col(tui.Box { width: .Fill, height: .Fixed(height.to_u16()), align: .Center, justify: .Center }) { mut v =>
         v.text(title, tui.TextOptions { foreground: th.title.foreground, bold: true })
+        if s.barred().is_some() { v.text("Enter shows how", tui.TextOptions { foreground: th.accent.foreground }) }
         v.text(fit(s.cwd, 60), tui.TextOptions { foreground: th.faint.foreground })
     }
 }

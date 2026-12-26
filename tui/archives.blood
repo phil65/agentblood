@@ -1,0 +1,70 @@
+/// What is in archives. A member is written `a.zip!/folder/file`.
+namespace agentblood.tui
+
+/// The largest archive that is looked into, and the most that is taken out of a packed one.
+const MOST_ARCHIVE: u64 = 64 * 1024 * 1024
+const MOST_UNPACKED: u64 = 256 * 1024 * 1024
+
+@derive(std.Copy, std.Eq)
+enum Packing { Zip, Tar, TarGz }
+
+fn packing_of(path: str) -> Option<Packing> {
+    let p = std.text.lower(path)
+    if [".tar.gz", ".tgz", ".crate"].any(|e| p.ends_with(e)) { return .Some(.TarGz) }
+    if p.ends_with(".tar") { return .Some(.Tar) }
+    if [".zip", ".jar", ".whl", ".vsix", ".apk", ".epub"].any(|e| p.ends_with(e)) { return .Some(.Zip) }
+    .None
+}
+
+/// `a.zip!/b/c` as `a.zip` and `b/c`.
+pub fn member_of(path: str) -> Option<(str, str)> {
+    let k = place_of(path, "!/") ?? return .None
+    if packing_of(path[0..k]).is_none() { return .None }
+    .Some((path[0..k].clone(), path[k + 2..path.len()].clone()))
+}
+
+/// The names of what is in an archive.
+pub fn members(how: Packing, bytes: [u8]) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if how is .Zip {
+        let a: Option<zip.Archive> = try zip.Archive.from_bytes(bytes)
+        if a is .Some(a) { for e in a.entries() { if !e.path.ends_with("/") && out.len() < MOST_FILES { out.push(e.path.clone()) } } }
+    } else { let _ = in_tar(how, bytes, "", mut out) }
+    out.sort()
+    out
+}
+
+/// One of the files in an archive.
+pub fn member(how: Packing, bytes: [u8], name: str) -> Option<Vec<u8>> {
+    if how is .Zip { return try { zip.Archive.from_bytes(bytes)?.bytes(name, zip.Options.default())? } }
+    let names: Vec<str> = Vec.new()
+    in_tar(how, bytes, name, mut names)
+}
+
+/// Goes through a tar for its names, or for what `name` holds.
+priv fn in_tar(how: Packing, bytes: [u8], name: str, mut names: Vec<str>) -> Option<Vec<u8>> {
+    let r = tar.Reader.new()
+    if how is .TarGz {
+        let plain: Option<Vec<u8>> = try std.compress.gzip.decompress(bytes, MOST_UNPACKED)
+        let .Some(p) = plain else { return .None }
+        r.push(p.view_of())
+    } else { r.push(bytes) }
+    r.finish()
+    let found: Vec<u8> = Vec.new()
+    let here = false
+    loop {
+        // What is broken ends where it breaks.
+        let step: Option<tar.Step> = try r.next()
+        let .Some(st) = step else { return .None }
+        match st {
+            .Entry { header } => {
+                let own = without(header.path, "/")
+                if header.kind is .Regular && name.len() == 0 && names.len() < MOST_FILES { names.push(header.path.clone()) }
+                here = header.kind is .Regular && name.len() > 0 && own == name
+            }
+            .Data { at, len } => if here { found.append_cloned(r.buffer()[at..at + len].to_vec()) }
+            .EntryEnd => if here { return .Some(found) }
+            .End | .NeedMore => return .None
+        }
+    }
+}

@@ -331,7 +331,8 @@ priv fn Pool.event(mut p: Pool, a: u64, e: Event) {
     let key = p.agents[a].key
     match e {
         .Connected(info) => {
-            let again = p.agents[a].sign_in
+            // An agent says this once more when someone has signed in, which they may do at any time.
+            let again = p.agents[a].sign_in || p.agents[a].state is .Ready(_)
             p.agents[a].state = .Ready(info.clone())
             p.agents[a].sign_in = false
             if info.can.list && !again { p.tell(key, .List { more: .None, archived: p.archived }) }
