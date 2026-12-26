@@ -42,6 +42,7 @@ pub fn draw(mut s: State, mut v: tui.View<Msg>) {
     if foot.len() > most { foot = foot.slice(foot.len() - most, foot.len()) }
     let height = std.num.max(h.saturating_sub(foot.len() + fixed), 1)
     s.origin = Spot { x: (if side { side_width(w) } else { 0 }) + margin + 1, y: if top { 1 } else { 0 } }
+    s.field_at = FieldAt { top: h.saturating_sub(below + border / 2 + shown), from: window(lines.len(), agents.line_of(lines, s.draft.caret), shown).0, lines: shown }
     // One column each for the edge, a gap and the scroll bar.
     s.arrange(inner, height, th)
     v.col(tui.Box { width: .Fill, height: .Fill, background: th.base }) { mut v =>

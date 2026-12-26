@@ -12,6 +12,8 @@ pub struct Draft {
     /// The other end of the selection; the caret's place when nothing is selected.
     pub anchor: u64 = 0
     priv past: Vec<(str, u64)> = Vec.new()
+    /// What was undone, and can be done again until something else is changed.
+    priv ahead: Vec<(str, u64)> = Vec.new()
     /// The last change was typing, which is undone in one step.
     priv typing: bool = false
 }
@@ -31,6 +33,7 @@ pub fn Draft.selected(d: Draft) -> str {
 
 /// Keeps the text as it is now, to come back to with the caret at `caret`.
 priv fn Draft.remember(mut d: Draft, caret: u64, typing: bool) {
+    d.ahead.clear()
     if typing && d.typing { return }
     d.typing = typing
     if d.past.len() == UNDO { d.past.drop_front(1) }
@@ -49,9 +52,19 @@ pub fn Draft.insert(mut d: Draft, text: str) {
 
 pub fn Draft.undo(mut d: Draft) {
     let .Ok(last) = try d.past.pop() else { return }
+    d.ahead.push((d.text.clone(), d.caret))
     d.text = last.0.clone()
     d.caret = last.1
     d.anchor = last.1
+    d.typing = false
+}
+
+pub fn Draft.redo(mut d: Draft) {
+    let .Ok(next) = try d.ahead.pop() else { return }
+    d.past.push((d.text.clone(), d.caret))
+    d.text = next.0.clone()
+    d.caret = next.1
+    d.anchor = next.1
     d.typing = false
 }
 
@@ -107,6 +120,17 @@ pub fn Draft.place(mut d: Draft, at: u64, select: bool) {
     while i > 0 && !boundary(d.text, i) { i -= 1 }
     d.caret = i
     if !select { d.anchor = i }
+}
+
+/// Selects the word at the caret.
+pub fn Draft.select_word(mut d: Draft) {
+    let a = d.caret
+    let b = d.caret
+    while a > 0 && wordy(d.text.byte(a - 1)) { a -= 1 }
+    while b < d.text.len() && wordy(d.text.byte(b)) { b += 1 }
+    d.anchor = a
+    d.caret = b
+    d.typing = false
 }
 
 /// Whether a character starts at `i`.

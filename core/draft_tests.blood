@@ -111,3 +111,25 @@ test "a draft is drawn in lines that cover all of it" {
     let lines = agents.visual("one two three", 7.0) { s => s.str_width().to_f32() }
     assert agents.line_of(lines, 7) == 0 && agents.line_of(lines, 8) == 1 && agents.line_of(lines, 13) == 1
 }
+
+test "what was undone is done again, until something else is written" {
+    let d = agents.Draft.new()
+    d.insert("one")
+    d.insert(" two")
+    d.undo()
+    assert d.text == "one"
+    d.redo()
+    assert d.text == "one two"
+    d.undo()
+    d.insert("!")
+    d.redo()
+    assert d.text == "one!"
+}
+
+test "a word is selected with its letters of any script" {
+    let d = agents.Draft.new()
+    d.set("ein größerer Wert")
+    d.place(6, false)
+    d.select_word()
+    assert d.selected() == "größerer"
+}

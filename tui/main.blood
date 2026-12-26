@@ -52,12 +52,31 @@ priv fn wanted(o: Options, known: agents.Profiles, env: Vec<(str, str)>) -> Opti
     .Some(p)
 }
 
-/// The program's folder for this run, which nobody else can read.
+/// A folder for this run alone: what agents write to stderr, long commands for a shell, sounds.
 priv fn private_dir(env: Vec<(str, str)>) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let name = "${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+    let runs = "${states_dir(env)}/run"
+    if ready_for(states_dir(env)) && ready_for(runs) {
+        sweep(runs)
+        std.sys.Fs.create_dir_mode("$runs/$name", 448)?
+        return "$runs/$name"
+    }
+    // Somebody who has no home still gets one.
     let base = without(variable(env, "TMPDIR"), "/")
-    let path = "${if base.len() > 0 { base } else { "/tmp" }}/agentblood-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+    let path = "${if base.len() > 0 { base } else { "/tmp" }}/agentblood-$name"
     std.sys.Fs.create_dir_mode(path, 448)?
     path
+}
+
+/// Removes the folders of runs that were killed and could not do it themselves.
+fn sweep(runs: str) needs { std.sys.Fs, std.sys.Process } {
+    let all: Vec<std.sys.DirEntry> = (try std.sys.Fs.list(runs)).ok() ?? Vec.new()
+    for e in all {
+        let k = place_of(e.name, "-") ?? continue
+        let pid = std.num.parse_u64(e.name[0..k].clone()) ?? continue
+        // No signal is sent by 0, it only asks whether there is someone.
+        if (try std.sys.Process.kill(pid, 0)) is .Err(x) && x.code == std.os.ESRCH { let _ = (try std.sys.Fs.remove_tree("$runs/${e.name}")).ok() }
+    }
 }
 
 /// Leaves the terminal to a command until it ends and Enter is pressed.

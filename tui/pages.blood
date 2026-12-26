@@ -69,11 +69,11 @@ priv fn State.log(s: State) -> Vec<agents.LogLine> {
     [l.clone() for l in s.pool.agents[a].log if s.traffic || l.kind is .Stderr]
 }
 
-const KEYS: [(str, str); 45] = [
+const KEYS: [(str, str); 46] = [
     ("", "Writing"), ("Enter", "Send; while the agent works, tell it at the next moment that suits it")
     ("Tab", "Take a completion or a proposed prompt; while the agent works, send after this turn"), ("Shift+Enter, Ctrl+J", "New line")
     ("/", "Commands and skills of the agent"), ("@", "Name a file, which goes along"), ("! or $$", "Run commands in a shell; Esc goes back")
-    ("↑ ↓", "Earlier prompts, from the first and the last line"), ("Ctrl+A E, Ctrl+U K W", "Go to and delete to the start, the end, a word"), ("Ctrl+Z", "Undo")
+    ("↑ ↓", "Earlier prompts, from the first and the last line"), ("Ctrl+A E, Ctrl+U K W", "Go to and delete to the start, the end, a word"), ("Ctrl+Z, Ctrl+Y", "Undo, redo"), ("Ctrl+C, Ctrl+X", "Copy or cut what is selected, with Shift and the arrows or the mouse")
     ("Ctrl+G", "Leave out what the shell gave"), ("Alt+Z", "Take back the prompt that waits last"), ("Alt+S", "Send the prompt that waits first at once")
     ("", "The agent"), ("Esc", "Stop the turn"), ("Y N 1–9, Alt+Y N", "Answer a question"), ("Shift+Tab", "Next mode"), ("Alt+F", "Next speed"), ("Ctrl+O", "Options")
     ("Ctrl+L", "Log"), ("F4", "Quota"), ("F5", "Restart the agent")

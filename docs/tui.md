@@ -49,7 +49,8 @@ An agent that wants someone to sign in says so, and Enter shows how. Ways that n
 | Ctrl+D | changes unified, side by side, or by the width |
 | Ctrl+L, F4, F5 | log of the agent, its limits, restart it |
 | F3, F12 | settings; a picture of the screen as SVG |
-| Ctrl+C | copy what is picked, clear the composer; twice when it is empty: quit |
+| Shift with arrows, the mouse | select in the composer; a double click takes the word. Ctrl+X cuts, Ctrl+Z and Ctrl+Y undo and redo |
+| Ctrl+C | copy what is selected, clear the composer; twice when it is empty: quit |
 
 A question that comes up while someone types takes no key until there has been a short rest.
 

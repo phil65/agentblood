@@ -494,6 +494,8 @@ priv fn House.listen(mut h: House, i: u64, now: u64) -> bool needs { std.sys.Net
         let a = h.door.answer(text[0..end])
         h.guests[i].heard = kept(text[end..text.len()])
         h.guests[i].said.push_bytes(std.bytes.of_str(a.wire()))
+        // From here on the time is for taking the answer.
+        h.guests[i].since = now
         if a is .Page { .. } { h.guests[i].last = true; return true }
         h.guests[i].live = true
         h.guests[i].pinged = now
@@ -600,7 +602,7 @@ priv fn House.tidy(mut h: House, now: u64) -> u64 needs { std.sys.Net, std.sys.P
         }
         let ok = h.guests[i].push()
         let more = h.guests[i].said.len() > 0
-        if !ok || h.guests[i].last && !more || (h.guests[i].last || !h.guests[i].live) && now - h.guests[i].since > PATIENCE_NS && !h.guests[i].live { h.part(i); continue }
+        if !ok || h.guests[i].last && !more || !h.guests[i].live && now - h.guests[i].since > (if h.guests[i].last { PATIENCE_NS * 6 } else { PATIENCE_NS }) { h.part(i); continue }
         if more != h.guests[i].waits {
             h.guests[i].waits = more
             let id = h.guests[i].id
@@ -613,8 +615,8 @@ priv fn House.tidy(mut h: House, now: u64) -> u64 needs { std.sys.Net, std.sys.P
 }
 
 /// This program, to start it again.
-priv fn own_program(env: Vec<(str, str)>) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
-    let me: Option<str> = try std.sys.Fs.resolve("/proc/self/exe")
+priv fn own_program(env: Vec<(str, str)>) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let me: Option<str> = try std.sys.Process.self_path()
     if me.is_some() { return me }
     let named = if std.os.argv0_bytes() is .Some(b) { std.text.from_utf8_lossy(b.view_of()) } else { "agentblood-tui" }
     if named.contains("/") { let at: Option<str> = try std.sys.Fs.resolve(named); at } else { agents.program(named, env) }
@@ -622,7 +624,7 @@ priv fn own_program(env: Vec<(str, str)>) -> Option<str> needs { std.sys.Env, st
 
 /// Serves until it is stopped.
 fn serve(o: Options, env: Vec<(str, str)>) -> u8
-    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.os.Libc, pty.PtySys } fails { std.sys.IoError }
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.os.Libc, pty.PtySys } fails { std.sys.IoError }
 {
     let ip = if o.host == "localhost" { "127.0.0.1" } else { without(if o.host.starts_with("[") { o.host[1..o.host.len()].clone() } else { o.host.clone() }, "]") }
     if o.no_token && !is_loopback(ip) { std.sys.Stdio.eprintln("agentblood-tui: --no-token is only for this computer, not for ${o.host}"); return 2 }
