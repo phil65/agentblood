@@ -1,0 +1,339 @@
+/// `config.toml`: how the terminal program looks and behaves, agents, and what sessions start with.
+namespace agents
+
+@derive(std.Eq)
+pub struct Alerts {
+    /// `never`, `unfocused` or `always`.
+    pub when: str = "unfocused"
+    /// `auto`, `terminal` or `desktop`.
+    pub method: str = "auto"
+    pub sounds: bool = true
+    pub turn_end: bool = true
+    pub title: bool = true
+}
+
+@derive(std.Eq)
+pub struct Settings {
+    pub default_agent: str = ""
+    pub theme: str = "auto"
+    pub diff_view: str = "auto"
+    pub diff_wrap: bool = false
+    pub expand_thoughts: bool = false
+    pub tool_expand: str = "auto"
+    pub images: str = "auto"
+    pub diagrams: str = "auto"
+    pub sidebar: str = "auto"
+    pub tabs: str = "multiple"
+    /// How wide the conversation is at most; 0 for the whole terminal.
+    pub column_width: u64 = 0
+    pub footer: bool = true
+    pub status_line: bool = true
+    pub compact_input: bool = false
+    pub auto_copy: bool = false
+    pub history: bool = true
+    pub alerts: Alerts = Alerts {}
+    /// IDs of the agents that come first, in this order.
+    pub pinned: Vec<str> = Vec.new()
+    /// More folders to look into, by name.
+    pub mounts: Vec<(str, str)> = Vec.new()
+    pub setup: Setup = Setup {}
+    pub agents: Vec<Profile> = Vec.new()
+}
+
+/// A setting that has a few values, for changing it in the program.
+pub struct Choosable { pub key: str, pub name: str, pub about: str, pub values: Vec<str> }
+
+pub const THEMES: [str; 9] = ["auto", "dark", "light", "tokyo-night", "nord", "gruvbox", "dracula", "catppuccin-mocha", "solarized-light"]
+
+const SWITCH: [str; 2] = ["true", "false"]
+
+priv fn of(key: str, name: str, about: str, values: [str]) -> Choosable { Choosable { key: key.clone(), name: name.clone(), about: about.clone(), values: [v.clone() for v in values] } }
+
+pub fn choosable() -> Vec<Choosable> {
+    [
+        of("theme", "Colours", "auto takes the terminal's side, dark or light", THEMES)
+        of("diff_view", "Changes", "One column, side by side, or by the room there is", ["auto", "unified", "split"])
+        of("diff_wrap", "Wrap changes", "Long lines go on below instead of being cut", SWITCH)
+        of("tool_expand", "Tool calls", "Which are open at first; auto opens changes and commands", ["auto", "always", "never", "failed"])
+        of("expand_thoughts", "Thoughts open", "Show at once what the agent thinks", SWITCH)
+        of("images", "Pictures", "How to draw them", ["auto", "kitty", "blocks", "off"])
+        of("diagrams", "Diagrams", "Mermaid as a drawing, or as it was written", ["auto", "text", "source"])
+        of("sidebar", "Side", "The plan and the files; auto shows them for a plan", ["auto", "open", "closed"])
+        of("tabs", "Session tabs", "When the line with the sessions is there", ["multiple", "always", "never"])
+        of("column_width", "Width of the text", "0 takes the whole terminal", ["0", "80", "100", "120"])
+        of("footer", "Keys at the bottom", "", SWITCH)
+        of("status_line", "Status line", "Agent, options, context and cost", SWITCH)
+        of("compact_input", "Prompt without a border", "", SWITCH)
+        of("auto_copy", "Copy what is selected", "Without pressing Ctrl+C", SWITCH)
+        of("history", "Remember", "Prompts and sessions, for the next time", SWITCH)
+        of("notifications.when", "Notify", "When the agent asks something or is done", ["unfocused", "always", "never"])
+        of("notifications.method", "Notify through", "The desktop, or the terminal, which works over SSH", ["auto", "terminal", "desktop"])
+        of("notifications.sounds", "Sounds", "", SWITCH)
+        of("notifications.turn_end", "Notify when a turn ends", "", SWITCH)
+        of("notifications.title", "Title of the terminal", "The session, with ● while it waits for you", SWITCH)
+    ]
+}
+
+/// The value of a setting from [[choosable]].
+pub fn Settings.shown(s: Settings, key: str) -> str {
+    match key {
+        "theme" => s.theme.clone(), "diff_view" => s.diff_view.clone(), "diff_wrap" => "${s.diff_wrap}", "tool_expand" => s.tool_expand.clone()
+        "expand_thoughts" => "${s.expand_thoughts}", "images" => s.images.clone(), "diagrams" => s.diagrams.clone(), "sidebar" => s.sidebar.clone()
+        "tabs" => s.tabs.clone(), "column_width" => "${s.column_width}", "footer" => "${s.footer}", "status_line" => "${s.status_line}"
+        "compact_input" => "${s.compact_input}", "auto_copy" => "${s.auto_copy}", "history" => "${s.history}", "notifications.when" => s.alerts.when.clone()
+        "notifications.method" => s.alerts.method.clone(), "notifications.sounds" => "${s.alerts.sounds}", "notifications.turn_end" => "${s.alerts.turn_end}"
+        "notifications.title" => "${s.alerts.title}", _ => ""
+    }
+}
+
+/// Sets it; `false` when it does not take `value`.
+pub fn Settings.choose(mut s: Settings, key: str, value: str) -> bool {
+    let all = choosable()
+    let .Some(c) = all.find_index(|c| c.key == key) else { return false }
+    let on = value == "true"
+    if key == "column_width" {
+        let n = std.num.parse_u64(value) ?? return false
+        if n > 0 && n < 40 || n > 1000 { return false }
+        s.column_width = n
+        return true
+    }
+    if !all[c].values.contains(value) { return false }
+    match key {
+        "theme" => s.theme = value.clone(), "diff_view" => s.diff_view = value.clone(), "diff_wrap" => s.diff_wrap = on, "tool_expand" => s.tool_expand = value.clone()
+        "expand_thoughts" => s.expand_thoughts = on, "images" => s.images = value.clone(), "diagrams" => s.diagrams = value.clone(), "sidebar" => s.sidebar = value.clone()
+        "tabs" => s.tabs = value.clone(), "footer" => s.footer = on, "status_line" => s.status_line = on, "compact_input" => s.compact_input = on
+        "auto_copy" => s.auto_copy = on, "history" => s.history = on, "notifications.when" => s.alerts.when = value.clone(), "notifications.method" => s.alerts.method = value.clone()
+        "notifications.sounds" => s.alerts.sounds = on, "notifications.turn_end" => s.alerts.turn_end = on, "notifications.title" => s.alerts.title = on, _ => return false
+    }
+    true
+}
+
+priv fn is_name(s: str) -> bool {
+    for c in s.chars() { if !(c == '_' || c >= '0' && c <= '9' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z') { return false } }
+    true
+}
+
+priv fn is_number(s: str) -> bool {
+    for c in s.chars() { if c < '0' || c > '9' { return false } }
+    s.len() > 0
+}
+
+/// `text` with `${NAME}` replaced by the variables in `own`; what is not there becomes nothing.
+pub fn expanded(text: str, own: Vec<(str, str)>) -> str {
+    let out = ""
+    let rest = text.clone()
+    loop {
+        let at = rest.find("$${") ?? break
+        let end = rest[at..rest.len()].find("}") ?? break
+        let name = rest[at + 2..at + end].clone()
+        out.push(rest[0..at])
+        if name.len() > 0 && is_name(name) {
+            if own.find(|e| e.0 == name) is .Some(e) { out.push(e.1) }
+        } else { out.push(rest[at..at + end + 1]) }
+        rest = rest[at + end + 1..rest.len()].clone()
+    }
+    out.push(rest)
+    out
+}
+
+/// `path` with `~` for the home folder at its start replaced.
+pub fn at_home(path: str, own: Vec<(str, str)>) -> str {
+    if path != "~" && !path.starts_with("~/") { return path.clone() }
+    let home: str = if own.find(|e| e.0 == "HOME") is .Some(e) { e.1.clone() } else { "" }
+    "$home${path[1..path.len()]}"
+}
+
+/// Reads one table and keeps what it does not know, so that it can be said.
+struct Reading { own: Vec<(str, str)>, problems: Vec<str> = Vec.new() }
+
+priv fn scalar(v: toml.Value) -> Option<str> {
+    match v { .Str { v } => .Some(v.clone()), .Int { v } => .Some("$v"), .Bool { v } => .Some("$v"), .Float { v } => .Some("$v"), .DateTime { raw, .. } => .Some(raw.clone()), _ => .None }
+}
+
+priv fn Reading.text(mut r: Reading, at: str, v: toml.Value) -> str {
+    if v is .Str { v } { return expanded(v, r.own) }
+    r.problems.push("$at must be text")
+    ""
+}
+
+priv fn Reading.switch(mut r: Reading, at: str, v: toml.Value) -> bool {
+    if v is .Bool { v } { return v }
+    r.problems.push("$at must be true or false")
+    false
+}
+
+priv fn Reading.texts(mut r: Reading, at: str, v: toml.Value) -> Vec<str> {
+    if v is .Array { items } { return [r.text(at, x) for x in items] }
+    r.problems.push("$at must be a list")
+    Vec.new()
+}
+
+/// A table whose values are text; for the options of a session they may be switches and numbers, too.
+priv fn Reading.pairs(mut r: Reading, at: str, v: toml.Value) -> Vec<(str, str)> {
+    let .Table { entries } = v else {
+        r.problems.push("$at must be a table")
+        return Vec.new()
+    }
+    let out: Vec<(str, str)> = Vec.new()
+    for e in entries { if scalar(e.value) is .Some(x) { out.push((e.key.clone(), expanded(x, r.own))) } else { r.problems.push("$at.${e.key} must be a single value") } }
+    out
+}
+
+priv fn Reading.command(mut r: Reading, at: str, v: toml.Value) -> Vec<str> {
+    if v is .Str { v } {
+        if shell_words(v) is .Some(w) { return w }
+        r.problems.push("$at has a quote that is not closed")
+        return Vec.new()
+    }
+    r.texts(at, v)
+}
+
+priv fn Reading.agent(mut r: Reading, id: str, v: toml.Value, mut all: Vec<Profile>) {
+    let at = "agents.$id"
+    let .Table { entries } = v else { r.problems.push("$at must be a table"); return }
+    // Without a program and a URL it changes one that is known.
+    let own = entries.any(|e| e.key == "command" || e.key == "url")
+    let k = all.find_index(|p| p.id == id)
+    let p: Profile = if k is .Some(n) && !own { all[n].clone() } else { Profile { id: id.clone(), name: id.clone() } }
+    for e in entries {
+        let key = "$at.${e.key}"
+        match e.key {
+            "name" => p.name = r.text(key, e.value)
+            "command" => {
+                let words = r.command(key, e.value)
+                if words.len() > 0 { p.command = at_home(words[0], r.own); p.args = [words[i].clone() for i in 1..words.len()] }
+            }
+            "url" => p.url = r.text(key, e.value)
+            "env" => for x in r.pairs(key, e.value) { p.env.insert(x.0.clone(), x.1.clone()) }
+            "headers" => for x in r.pairs(key, e.value) { p.headers.insert(x.0.clone(), x.1.clone()) }
+            "options" => for x in r.pairs(key, e.value) { p.options.insert(x.0.clone(), x.1.clone()) }
+            "drop_env" => p.drop_env = r.texts(key, e.value)
+            "use_login" => p.use_login = r.switch(key, e.value)
+            "inherit_env" => p.inherit_env = r.switch(key, e.value)
+            "description" => p.about = r.text(key, e.value)
+            "install" => p.install = r.text(key, e.value)
+            "login" => p.login = r.text(key, e.value)
+            "homepage" => p.home = r.text(key, e.value)
+            _ => r.problems.push("$key is not known")
+        }
+    }
+    if p.command.len() == 0 && p.url.len() == 0 || p.command.len() > 0 && p.url.len() > 0 {
+        r.problems.push("$at needs either command or url")
+        return
+    }
+    if k is .Some(n) { all[n] = move p } else { all.push(p) }
+}
+
+priv fn Reading.server(mut r: Reading, v: toml.Value) -> Option<McpServer> {
+    let .Table { entries } = v else { r.problems.push("mcp_servers must hold tables"); return .None }
+    let s = McpServer { name: "" }
+    for e in entries {
+        let key = "mcp_servers.${e.key}"
+        match e.key {
+            "name" => s.name = r.text(key, e.value)
+            "command" => s.command = at_home(r.text(key, e.value), r.own)
+            "args" => s.args = r.texts(key, e.value)
+            "url" => s.url = r.text(key, e.value)
+            "env" => s.env = r.pairs(key, e.value)
+            "headers" => s.headers = r.pairs(key, e.value)
+            _ => r.problems.push("$key is not known")
+        }
+    }
+    if s.name.len() == 0 || (s.command.len() == 0) == (s.url.len() == 0) {
+        r.problems.push("an MCP server needs a name and either command or url")
+        return .None
+    }
+    .Some(s)
+}
+
+/// The settings in `text`, for one who has the variables `own`; `base` holds the agents known without them.
+/// The second part says what in it cannot be used.
+pub fn Settings.read(text: str, own: Vec<(str, str)>, base: Vec<Profile>) -> (Settings, Vec<str>) fails { toml.Error } {
+    let s = Settings { agents: base.clone() }
+    let r = Reading { own: own.clone() }
+    let .Table { entries } = toml.parse(text)? else { return (s, Vec.new()) }
+    let options: Vec<(str, Vec<(str, str)>)> = Vec.new()
+    for e in entries {
+        match e.key {
+            "default_agent" => s.default_agent = r.text(e.key, e.value)
+            "pinned_agents" => s.pinned = r.texts(e.key, e.value)
+            "system_prompt" => s.setup.system = r.text(e.key, e.value)
+            "system_prompt_mode" => s.setup.override = r.text(e.key, e.value) == "override"
+            "additional_directories" => s.setup.folders = [at_home(x, own) for x in r.texts(e.key, e.value)]
+            "mounts" => s.mounts = [(x.0.clone(), at_home(x.1, own)) for x in r.pairs(e.key, e.value)]
+            "mcp_servers" => if e.value is .Array { items } { for x in items { if r.server(x) is .Some(m) { s.setup.servers.push(m) } } } else { r.problems.push("mcp_servers must be a list of tables") }
+            "agents" => if e.value is .Table { entries: all } { for a in all { r.agent(a.key, a.value, mut s.agents) } } else { r.problems.push("agents must be a table") }
+            "agent_options" => if e.value is .Table { entries: all } { for a in all { options.push((a.key.clone(), r.pairs("agent_options.${a.key}", a.value))) } } else { r.problems.push("agent_options must be a table") }
+            "notifications" => if e.value is .Table { entries: all } {
+                for a in all {
+                    let key = "notifications.${a.key}"
+                    if !s.choose(key, scalar(a.value) ?? "") { r.problems.push("$key does not take this value") }
+                }
+            } else { r.problems.push("notifications must be a table") }
+            _ => if !s.choose(e.key, scalar(e.value) ?? "") {
+                r.problems.push(if choosable().any(|c| c.key == e.key) { "${e.key} does not take this value" } else { "${e.key} is not known" })
+            }
+        }
+    }
+    for (id, pairs) in options {
+        if s.agents.find_index(|p| p.id == id) is .Some(k) { for x in pairs { s.agents[k].options.insert(x.0.clone(), x.1.clone()) } } else { r.problems.push("agent_options.$id: there is no such agent") }
+    }
+    (s, r.problems.clone())
+}
+
+/// `text` with one setting changed; its comments and all else stay.
+pub fn with_setting(text: str, key: str, value: str) -> str fails { toml.EditError } {
+    let raw = if value == "true" || value == "false" || is_number(value) { value.clone() } else { toml.format_toml_string(value) }
+    toml.set_value(text, key, raw)?
+}
+
+pub fn with_pinned(text: str, ids: Vec<str>) -> str fails { toml.EditError } {
+    toml.set_value(text, "pinned_agents", "[${std.text.join([toml.format_toml_string(x) for x in ids], ", ")}]")?
+}
+
+/// Where a program is, given the variables `own`.
+pub fn program(name: str, own: Vec<(str, str)>) -> Option<str> needs { std.sys.Fs } {
+    if name.contains("/") { return if is_program(name) { .Some(name.clone()) } else { .None } }
+    let path: str = if own.find(|e| e.0 == "PATH") is .Some(e) { e.1.clone() } else { "" }
+    for dir in path.split(":") {
+        if dir.len() > 0 && is_program("$dir/$name") { return .Some("$dir/$name") }
+    }
+    .None
+}
+
+priv fn is_program(path: str) -> bool needs { std.sys.Fs } {
+    // Programs are often links to where they really are.
+    let st: Option<std.sys.Stat> = try { std.sys.Fs.stat(std.sys.Fs.resolve(path)?)? }
+    st is .Some(x) && x.kind is .File && x.mode & 73 != 0
+}
+
+/// Where the settings are; `AGENTBLOOD_CONFIG` names another file.
+pub fn config_path(own: Vec<(str, str)>) -> str needs { std.sys.Env } {
+    if own.find(|e| e.0 == "AGENTBLOOD_CONFIG") is .Some(e) && e.1.len() > 0 { return e.1.clone() }
+    "${config_dir()}/config.toml"
+}
+
+/// Reads the settings at `path`, and the agents in `agents.json` next to it. What cannot be used is named,
+/// and what cannot be read at all fails.
+pub fn Settings.load(path: str, own: Vec<(str, str)>) -> (Settings, Vec<str>) needs { std.sys.Env, std.sys.Fs } fails { ProfileError } {
+    let base = registry()
+    let set_up: Vec<Profile> = Profiles.load("${config_dir()}/agents.json")?.agents
+    for p in set_up {
+        // The usual ones are known in more detail.
+        if Profiles.usual().agents.contains(p) { continue }
+        if base.find_index(|b| b.id == p.id) is .Some(k) { base[k] = p.clone() } else { base.push(p.clone()) }
+    }
+    let text = file_text(path)?
+    let (s, problems) = Settings.read(text, own, base) catch { toml.Error { line, msg, .. } => fail ProfileError.Broken { path: path.clone(), why: "line $line: $msg" } }
+    for p in mut s.agents { p.found = .Some(p.url.len() > 0 || program(p.command, own).is_some()) }
+    for m in mut s.setup.servers { if m.command.len() > 0 { m.command = program(m.command, own) ?? m.command.clone() } }
+    (s, problems)
+}
+
+/// What is in a file of settings; nothing when there is none.
+pub fn file_text(path: str) -> str needs { std.sys.Fs } fails { ProfileError } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => if kind is .NotFound { "" } else { fail ProfileError.Broken { path: path.clone(), why: "$kind" } }
+        std.Malformed => fail ProfileError.Broken { path: path.clone(), why: "it is not UTF-8" }
+    }
+}

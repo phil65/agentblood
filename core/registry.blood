@@ -1,0 +1,38 @@
+/// Agents that this program knows without being told. Of these, the ones that speak v2 come first.
+namespace agents
+
+priv fn known(id: str, name: str, command: str, about: str, home: str, install: str, login: str = "") -> Profile {
+    let words = command.split(" ")
+    Profile {
+        id: id.clone(), name: name.clone(), command: words[0].clone(), args: [words[i].clone() for i in 1..words.len()]
+        about: about.clone(), home: home.clone(), install: install.clone(), login: login.clone(), known: true
+    }
+}
+
+pub fn registry() -> Vec<Profile> {
+    let npm = "npm install -g"
+    [
+        known("claude", "Claude Code", "claude-agent-acp", "Anthropic's coding agent, through an adapter", "https://github.com/agentclientprotocol/claude-agent-acp", "$npm @agentclientprotocol/claude-agent-acp", "claude /login")
+        known("codex", "Codex", "codex-acp", "OpenAI's coding agent, through an adapter", "https://github.com/agentclientprotocol/codex-acp", "$npm @agentclientprotocol/codex-acp", "codex login")
+        known("agentpool", "AgentPool", "agentpool serve-acp", "Agents of your own, from a YAML file", "https://github.com/phil65/agentpool", "uv tool install agentpool")
+        known("opencode", "opencode", "opencode acp", "An open agent for many models", "https://opencode.ai", "curl -fsSL https://opencode.ai/install | bash", "opencode auth login")
+        known("gemini", "Gemini CLI", "gemini --experimental-acp", "Google's agent", "https://github.com/google-gemini/gemini-cli", "$npm @google/gemini-cli")
+        known("amp", "Amp", "npx -y amp-acp", "Sourcegraph's agent, through an adapter", "https://ampcode.com", "$npm @sourcegraph/amp amp-acp", "amp login")
+        known("auggie", "Auggie", "auggie --acp", "Augment Code's agent", "https://www.augmentcode.com/product/CLI", "$npm @augmentcode/auggie", "auggie login")
+        known("copilot", "Copilot CLI", "copilot --acp", "GitHub's agent", "https://github.com/github/copilot-cli", "$npm @github/copilot")
+        known("cursor", "Cursor CLI", "agent acp", "Cursor's agent", "https://cursor.com/docs/cli/acp", "curl https://cursor.com/install -fsS | bash", "agent login")
+        known("goose", "goose", "goose acp", "Block's open agent", "https://block.github.io/goose/", "curl -fsSL https://github.com/block/goose/releases/download/stable/download_cli.sh | bash", "goose configure")
+        known("grok", "Grok Build", "grok agent stdio", "xAI's agent", "https://x.ai/news/grok-build-cli", "curl -fsSL https://x.ai/cli/install.sh | bash", "grok login")
+        known("kimi", "Kimi CLI", "kimi acp", "Moonshot AI's agent", "https://www.kimi.com/", "uv tool install kimi-cli")
+        known("kiro", "Kiro CLI", "kiro-cli acp", "Amazon's agent", "https://kiro.dev/cli/", "curl -fsSL https://cli.kiro.dev/install | bash", "kiro-cli login")
+        known("vibe", "Mistral Vibe", "vibe-acp", "Mistral's open agent", "https://mistral.ai", "curl -LsSf https://mistral.ai/vibe/install.sh | bash")
+        known("cagent", "Docker cagent", "cagent acp", "Docker's builder for agents", "https://docs.docker.com/ai/cagent/", "")
+        known("openhands", "OpenHands", "openhands acp", "An open platform for agents", "https://openhands.dev/", "uv tool install openhands --python 3.12", "openhands login")
+        known("deepagents", "Deep Agents", "deepagents-code --acp", "LangChain's open agent", "https://github.com/langchain-ai/deepagents", "curl -LsSf https://langch.in/dcode | bash")
+        known("crow-cli", "crow-cli", "crow-cli acp", "A small agent made for ACP", "https://crow-ai.dev", "uv tool install crow-cli")
+        known("hf", "Hugging Face", "hf-inference-acp -x", "Open models at Hugging Face's providers", "https://huggingface.co", "uv tool install -U hf-inference-acp --with-executables-from huggingface_hub")
+        known("openclaw", "OpenClaw", "openclaw acp", "A personal assistant", "https://openclaw.ai/", "curl -fsSL https://openclaw.ai/install.sh | bash")
+        known("stakpak", "Stakpak", "stakpak acp", "An agent for operations, in Rust", "https://stakpak.dev/", "cargo install stakpak")
+        known("vtcode", "VT Code", "vtcode acp", "An agent in Rust that reads syntax trees", "https://github.com/vinhnx/vtcode", "cargo install --git https://github.com/vinhnx/vtcode")
+    ]
+}
