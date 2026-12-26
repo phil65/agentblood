@@ -150,7 +150,7 @@ fn part(p: agents.Part, key: str, f: Folds, width: u64, th: tui.Theme, mut album
         .Image { mime, data, uri } => {
             let from = if uri is .Some(u) { "  $u" } else { "" }
             let note = one(fit("${p.label()}$from", width), pen(th.faint))
-            let drawn = album.lines(data, width, th.base)
+            let drawn = album.lines(data, width, ground(th))
             let lines: Vec<Line> = if move drawn is .Some(l) { l } else { Vec.new() }
             lines.push(if lines.len() > 0 || album.way is .Off || mime.len() == 0 { note } else { one(fit("Cannot draw ${p.label()}$from", width), pen(th.faint)) })
             lines

@@ -40,8 +40,8 @@ build/agentblood --demo chat                      # a made-up session
 build/agentblood --demo chat --shot chat.png      # the same as a picture, without a window
 ```
 
-Agents are read from `~/.config/agentblood/agents.json`; without it there are Claude Code, Codex
-and opencode.
+Some twenty agents are known, such as Claude Code, Codex and opencode; those that are installed are shown. More can be set
+up in `~/.config/agentblood/config.toml` ([docs/tui.md](docs/tui.md#settings)) or in `agents.json` next to it:
 
 ```json
 {"agents": [
@@ -65,29 +65,10 @@ agent can still read your files.
 
 ### In the terminal
 
-It is modelled on [acptui](https://github.com/phil65/acptui), and so are its keys.
-
-| Key | |
-|---|---|
-| Enter; Shift+Enter, Alt+Enter, Ctrl+J | send, or queue while the agent works; new line |
-| Escape | stop the turn, refuse a question, leave a menu |
-| Ctrl+P or F1 | everything that can be done, with its key |
-| Ctrl+T, Ctrl+N, Ctrl+R | start an agent, a session, open an earlier session |
-| Ctrl+O, Shift+Tab | options of the session, next mode |
-| Alt+Left, Alt+Right, Alt+W | the other sessions, close this one |
-| `/` | commands of the agent; Tab takes one |
-| Y, N, 1–9, Enter | answer a question; Alt+Y and Alt+N also while something is written |
-| Alt+S, Alt+Z | send what waits now, take it back |
-| Alt+Up, Alt+Down, then Enter | go through what is folded, fold it out |
-| Page Up, Page Down, Ctrl+Home, Ctrl+End, mouse wheel | scroll |
-| Up, Down at the edge of the composer | earlier prompts |
-| Ctrl+B | plan and sessions at the side |
-| Ctrl+C | clear the composer; twice when it is empty: quit |
-| Ctrl+Q | quit |
-
-What it does not have of acptui yet: forms the agent asks to fill in, files attached with `@`, images,
-Mermaid, subagents, fork and rewind, a shell, notifications, MCP servers and system prompts for sessions, and
-settings.
+`agentblood-tui` is modelled on [acptui](https://github.com/phil65/acptui). Ctrl+P has everything that can be done and F1
+all keys. Beyond what the window does, it has forms, files attached with `@`, pictures and Mermaid, subagents, fork and
+rewind, a shell, notifications, limits, a log, settings, and `agentblood-tui serve` for the browser.
+[docs/tui.md](docs/tui.md) tells the rest.
 
 What is inside: [docs/architecture.md](docs/architecture.md).
 

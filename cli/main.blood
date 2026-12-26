@@ -96,7 +96,7 @@ fn run(o: Options) -> u8
     }
     fails { std.sys.IoError, agents.ProfileError }
 {
-    let known = agents.Profiles.load("${agents.config_dir()}/agents.json")?
+    let known = agents.Settings.present()?
     let profile = known.any(o.agent)
     if o.clean_env { profile.inherit_env = false }
     let p = agents.Pool.new(agents.Profiles { agents: [profile.clone()] })

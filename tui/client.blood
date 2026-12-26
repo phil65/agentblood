@@ -84,7 +84,7 @@ function follow(url) {
 const safe = url => /^(https?:|mailto:)/i.test(url)
 
 // Glyphs that fill their cell are drawn as one, since those of fonts leave gaps.
-const FILLS = { '▀': [0, 50], '▄': [50, 100], '█': [0, 100] }
+const FILLS = { '▀': [0, 50, 'bottom'], '▄': [50, 100, 'bottom'], '█': [0, 100, 'bottom'], '▌': [0, 50, 'right'], '▐': [50, 100, 'right'] }
 
 function draw(y, runs) {
   let row = rows[y]
@@ -103,9 +103,9 @@ function draw(y, runs) {
     s.style.width = r.n * w + 'px'
     x += r.n
     const fill = FILLS[r.t[0]]
-    if (fill && r.t === r.t[0].repeat(r.t.length)) {
+    if (fill && r.t === r.t[0].repeat(r.t.length) && (fill[2] === 'bottom' || r.n === 1)) {
       const fg = r.f || 'var(--fg)', bg = r.b || 'transparent'
-      s.style.background = 'linear-gradient(to bottom, ' + bg + ' ' + fill[0] + '%, ' + fg + ' ' + fill[0] + '%, ' + fg + ' ' + fill[1] + '%, ' + bg + ' ' + fill[1] + '%)'
+      s.style.background = 'linear-gradient(to ' + fill[2] + ', ' + bg + ' ' + fill[0] + '%, ' + fg + ' ' + fill[0] + '%, ' + fg + ' ' + fill[1] + '%, ' + bg + ' ' + fill[1] + '%)'
       return s
     }
     if (r.b) s.style.background = r.b

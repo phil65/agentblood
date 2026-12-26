@@ -42,6 +42,13 @@ priv fn palette(name: str) -> Option<Palette> {
 
 fn ink(c: u32) -> tui.InkPen { tui.InkPen { foreground: tui.Color.hex(c) } }
 
+/// What is behind the text. A theme that follows the terminal leaves it to that, but colours can only be mixed
+/// with one that is known.
+pub fn ground(th: tui.Theme) -> tui.Color {
+    if !th.base.is_default() { return th.base }
+    if th.mode is .Light { tui.Theme.light(th.depth).base } else { tui.Theme.dark(th.depth).base }
+}
+
 /// The theme `name`; `own` is what the terminal has.
 pub fn themed(name: str, own: tui.Theme) -> tui.Theme {
     if name == "dark" { return if own.mode is .Dark { own.clone() } else { tui.Theme.dark(own.depth) } }

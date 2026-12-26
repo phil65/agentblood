@@ -8,7 +8,7 @@ agents (tasks) ──Heard──▶ Pool ──draw──▶ window
 
 | Package | |
 |---|---|
-| `core/` (`agents`) | Everything that needs no window. Pure but for `hub.blood`, `link.blood` and `profile.blood`. |
+| `core/` (`agents`) | Everything that needs no window. Pure but for `hub.blood`, `link.blood`, `profile.blood` and `settings.blood`. |
 | `cli/` (`agentblood.cli`) | One prompt from the command line, on the same core. Keeps the core honest. |
 | `app/` (`agentblood`) | The window: draws the state, turns input into messages. |
 | `tui/` (`agentblood.tui`) | The same in a terminal, on Blood's `tui`. |
@@ -23,6 +23,7 @@ agents (tasks) ──Heard──▶ Pool ──draw──▶ window
   done is collected in `Pool.orders`, so tests need no agent.
 - `thread.blood` holds a session's entries, each with a revision; `rows.blood` folds them to rows and
   redoes only what changed; `queue.blood` holds prompts that wait.
+- `settings.blood` reads `config.toml` and changes single lines of it; `registry.blood` lists the agents that are known.
 - `draft.blood` (text being written) and `prose.blood` (Markdown as words, broken into lines) are here
   and not in the window because they are pure: they ask for the width of a text and draw nothing.
 
@@ -39,23 +40,39 @@ revision, width and fold.
 
 ## Terminal
 
-- `state.blood`: `State`, `Msg`, `State.on`; `keys.blood`: what keys do. Neither draws.
-- `lines.blood`: Markdown, code and diffs as lines of styled text; `rows.blood`: a row of the transcript as lines.
-- `view.blood`: draws the lines on the screen. `main.blood`: the loop, `--demo` and `--print`.
+`State` draws nothing and does nothing: what is to be done is collected as `Job`s, as in the core.
+
+| | |
+|---|---|
+| `state.blood`, `keys.blood` | `State`, `Msg`, `State.on`; what keys do. |
+| `menus.blood`, `pages.blood`, `filling.blood` | Lists to choose from, what takes the whole screen, forms. |
+| `blocks.blood`, `tree.blood`, `archives.blood` | The marked block and picked text, the files at the side, what is in archives. |
+| `lines.blood`, `rows.blood`, `pictures.blood` | Markdown, code, changes and diagrams as lines of styled text; a row of the transcript; pictures. |
+| `view.blood`, `themes.blood` | Draws all of it. |
+| `main.blood`, `options.blood` | The loop and the command line. |
+| `world.blood`, `shell.blood` | Do the jobs: files, clipboard, notifications, history; shells in a pseudoterminal. What takes long is done by tasks. |
+| `serve.blood`, `client.blood` | The program in browsers. |
 
 A row is turned into lines once and kept until its revision or the width changes, so heights are exact and only
 what the agent is writing is done again. All text of agents goes through `clean`, which takes out what a terminal
 would act on. Keys do not answer a question that came up less than 0.7 seconds after the last key.
 
+`serve` starts this same program in a pseudoterminal for each browser. Blood's `vt` keeps the screen of each, and the
+browser gets the rows that have changed as JSON over a WebSocket, so the page is small and needs no terminal of its own.
+One task waits for all of them (`std.sys.Poll`). Those who are slow miss pictures, not what is on them. `Door.answer`
+decides who may come in, from the head of a request alone.
+
 ## What Blood 0.0.23 makes us do
 
 | | |
 |---|---|
-| `ui` does not build on Linux as a dependency ([#229](https://github.com/anomalyco/blood/issues/229)) | It is a workspace member, `tools/vendor-ui.sh`. `tui` shares parts with it, so it is one too. |
+| `ui` does not build on Linux as a dependency ([#229](https://github.com/anomalyco/blood/issues/229)) | It is a workspace member, `tools/vendor-ui.sh`. `tui`, `terminal` and `vt` share parts with it, so they are too. |
 | `ui`'s multi-line editor takes no input from a program | Own composer: `draft.blood`, `composer.blood`. |
-| `tui` has no hyperlinks, and `mermaid` no text output, before the version after 0.0.23 | A link's target is written out, a diagram stays code. |
+| `mermaid` draws with characters only after 0.0.23 | It is taken from a commit. |
+| `tui` has no hyperlinks yet | Links are clicked in the program, and their target is written out. |
+| `tui` follows the terminal's background only when told to | `Runtime.set_ground_follow`. |
 | Text has one look per piece | Own line breaking: `prose.blood`. |
 | No italics, no input methods under Wayland, no screen readers on Linux | Missing here too. |
 
-Also missing in the window: selecting text in the transcript, opening links, images, files attached to a prompt,
-settings in the window, and saving anything between starts (the agents keep the sessions).
+Missing in the window, though the terminal has it: selecting text in the transcript, opening links, pictures, files
+attached to a prompt, forms, and settings.

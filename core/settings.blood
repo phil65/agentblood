@@ -315,6 +315,15 @@ pub fn config_path(own: Vec<(str, str)>) -> str needs { std.sys.Env } {
     "${config_dir()}/config.toml"
 }
 
+/// The agents of the settings: those that are here, or the usual ones when none is. What cannot be read in
+/// the settings is left to `agentblood-tui`, which says so.
+pub fn Settings.present() -> Profiles needs { std.sys.Env, std.sys.Fs } fails { ProfileError } {
+    let env = environment()
+    let (s, _) = Settings.load(config_path(env), env)?
+    let here = [p.clone() for p in s.agents if p.found != .Some(false)]
+    if here.len() > 0 { Profiles { agents: here } } else { Profiles.usual() }
+}
+
 /// Reads the settings at `path`, and the agents in `agents.json` next to it. What cannot be used is named,
 /// and what cannot be read at all fails.
 pub fn Settings.load(path: str, own: Vec<(str, str)>) -> (Settings, Vec<str>) needs { std.sys.Env, std.sys.Fs } fails { ProfileError } {
