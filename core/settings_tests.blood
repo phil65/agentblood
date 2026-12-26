@@ -1,0 +1,71 @@
+namespace agents.tests
+
+const OWN: [(str, str); 3] = [("HOME", "/h"), ("KEY", "k"), ("SHELL", "zsh")]
+
+fn own() -> Vec<(str, str)> { [(e.0.clone(), e.1.clone()) for e in OWN] }
+
+test "a command is split like a shell does" {
+    assert agents.shell_words("a 'b c' \"d \\\" e\" f\\ g  h''") == .Some(["a", "b c", "d \" e", "f g", "h"])
+    assert agents.shell_words("a ''") == .Some(["a", ""]) && agents.shell_words("a 'b").is_none()
+}
+
+test "variables are filled in" {
+    assert agents.expanded("a $${KEY} $${NO} $$KEY $${x-y} $${", own()) == "a k  $$KEY $${x-y} $${"
+    assert agents.at_home("~/a", own()) == "/h/a" && agents.at_home("~x/a", own()) == "~x/a"
+}
+
+fn config() -> str {
+    let lines: Vec<str> = [
+        "# mine", "theme = 'nord' # dark", "diff_view = 'split'", "column_width = 100", "pinned_agents = ['b', 'claude']"
+        "additional_directories = ['~/more']", "system_prompt_mode = 'override'"
+        "[notifications]", "when = 'always'", "sounds = false", "[mounts]", "notes = '~/notes'"
+        "[agents.b]", "command = \"b --x 'y z'\"", "env = { A = '$${KEY}' }"
+        "[agents.claude]", "use_login = true", "drop_env = ['P']", "[agent_options.claude]", "model = 'opus'", "fast = true"
+        "[[mcp_servers]]", "name = 'd'", "command = 'docs'", "args = ['-s']"
+        "[[mcp_servers]]", "name = 'h'", "url = 'http://h'", "headers = { K = '$${KEY}' }"
+    ]
+    std.text.join(lines, "\n")
+}
+
+test "settings are read" {
+    let (s, problems) = agents.Settings.read(config(), own(), agents.registry())?
+    assert problems.len() == 0
+    assert s.theme == "nord" && s.diff_view == "split" && s.column_width == 100 && s.pinned == ["b", "claude"]
+    assert s.setup.folders == ["/h/more"] && s.setup.override && s.mounts == [("notes", "/h/notes")]
+    assert s.alerts.when == "always" && !s.alerts.sounds && s.alerts.turn_end
+    let .Some(b) = s.agents.find(|p| p.id == "b") else { assert false; return }
+    assert b.command == "b" && b.args == ["--x", "y z"] && b.env.get_str("A")? == "k"
+    // What is known about an agent stays when only a part of it is changed.
+    let .Some(c) = s.agents.find(|p| p.id == "claude") else { assert false; return }
+    assert c.command == "claude-agent-acp" && c.use_login && c.drop_env == ["P"] && c.options.get_str("model")? == "opus" && c.options.get_str("fast")? == "true"
+    assert s.setup.servers.len() == 2 && s.setup.servers[1].headers == [("K", "k")]
+}
+
+test "what cannot be used is named" {
+    let (s, problems) = agents.Settings.read("theme = 'x'\nfoo = 1\ncolumn_width = 3\n[agents.a]\nname = 'A'\n[agent_options.zz]\na = 1\n[notifications]\nwhen = 'no'\n", own(), Vec.new())?
+    assert problems.len() == 6 && s.theme == "auto" && s.agents.len() == 0
+    assert (try agents.Settings.read("a = ", own(), Vec.new())).is_err()
+}
+
+test "every setting that can be chosen can be read back" {
+    for c in agents.choosable() {
+        for v in c.values {
+            let s = agents.Settings {}
+            assert s.choose(c.key, v) && s.shown(c.key) == v
+            let (r, problems) = agents.Settings.read(agents.with_setting("# kept\n", c.key, v)?, own(), Vec.new())?
+            assert problems.len() == 0 && r.shown(c.key) == v
+        }
+        let s = agents.Settings {}
+        assert !s.choose(c.key, "nonsense")
+    }
+}
+
+test "changing a setting keeps the rest of the file" {
+    let t = agents.with_pinned(agents.with_setting(config(), "theme", "dark")?, ["x"])?
+    assert t.contains("# mine") && t.contains("theme = \"dark\" # dark") && t.contains("pinned_agents = [\"x\"]") && t.contains("[agents.claude]")
+}
+
+test "agents that are known have names of their own" {
+    let all = agents.registry()
+    for i in 0..all.len() { for k in 0..i { assert all[i].id != all[k].id } }
+}
