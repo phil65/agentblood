@@ -162,3 +162,15 @@ test "an agent with another version is refused" {
         assert why.contains("version 3")
     }
 }
+
+test "a command's output is taken out of base64" {
+    provide { std.sys.Host } {
+        let w = wire()
+        defer end(move w)
+        let l = opened(mut w, NEW)?
+        let e = says(mut w, mut l, "${update("s", "{'sessionUpdate':'terminal_update','terminalId':'x','command':'ls','exitStatus':{'exitCode':1}}")}${update("s", "{'sessionUpdate':'terminal_output_chunk','terminalId':'x','data':'aGk='}")}")?
+        assert e.len() == 2
+        assert e[0] == .Update { session: "s", update: .Shell(agents.ShellPatch { id: "x", command: .Set("ls"), ended: .Set("exit 1") }) }
+        assert e[1] == .Update { session: "s", update: .ShellOutput { id: "x", bytes: std.bytes.of_str("hi") } }
+    }
+}

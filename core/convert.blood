@@ -223,6 +223,24 @@ priv fn compaction_status(s: std.FieldPatch<acp.CompactionStatus>) -> std.FieldP
     }
 }
 
+/// What is no base64 is nothing.
+priv fn bytes_of(data: str) -> Vec<u8> {
+    std.enc.base64_decode_vec(std.bytes.of_str(data), .Standard) catch { std.Malformed { .. } => Vec.new() }
+}
+
+priv fn shell_of(t: acp.TerminalUpdate) -> agents.ShellPatch {
+    agents.ShellPatch {
+        id: t.terminal_id.value.clone()
+        command: t.command.clone()
+        output: match t.output { .Set(o) => .Set(bytes_of(o.data)), .Clear => .Clear, .Unchanged => .Unchanged }
+        ended: match t.exit_status {
+            .Set(e) => .Set(if e.signal is .Some(s) { "signal $s" } else if e.exit_code is .Some(n) { "exit $n" } else { "ended" })
+            .Clear => .Clear
+            .Unchanged => .Unchanged
+        }
+    }
+}
+
 /// `.None` for what this program has no use for yet.
 pub fn update_of(u: acp.SessionUpdate) -> Option<agents.Update> {
     match u {
@@ -259,7 +277,9 @@ pub fn update_of(u: acp.SessionUpdate) -> Option<agents.Update> {
         })
         .CompactionSummaryChunk(c) => .Some(.CompactionChunk { id: c.compaction_id.value.clone(), text: text_of(c.content) })
         .ReplayComplete(_) => .Some(.Replayed)
-        .TerminalUpdate(_) | .TerminalOutputChunk(_) | .PromptSuggestionsUpdate(_) | .CursorUpdate(_) | .SessionRewound(_)
+        .TerminalUpdate(t) => .Some(.Shell(shell_of(t)))
+        .TerminalOutputChunk(c) => .Some(.ShellOutput { id: c.terminal_id.value.clone(), bytes: bytes_of(c.data) })
+        .PromptSuggestionsUpdate(_) | .CursorUpdate(_) | .SessionRewound(_)
             | .TokenUsage(_) | .SubagentUpdate(_) | .SessionMessage(_) | .SessionMessageChunk(_) | .Other(_) => .None
     }
 }

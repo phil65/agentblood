@@ -84,6 +84,18 @@ pub fn Pool.visit(mut p: Pool, agent: u64, s: SessionInfo) {
     }
 }
 
+/// Asks all agents anew for the sessions they keep.
+pub fn Pool.refresh(mut p: Pool) {
+    let keys: Vec<u64> = Vec.new()
+    for a in p.agents { if a.state is .Ready(info) && info.can.list { keys.push(a.key) } }
+    for k in keys { p.tell(k, .List { more: .None }) }
+}
+
+/// Asks for the next page of the sessions the agent keeps.
+pub fn Pool.more(mut p: Pool, agent: u64) {
+    if p.agent(agent) is .Some(a) && p.agents[a].more is .Some(m) { p.tell(agent, .List { more: .Some(m.clone()) }) }
+}
+
 /// Looks at an open session.
 pub fn Pool.look(mut p: Pool, i: u64) {
     if i >= p.open.len() { return }

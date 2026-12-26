@@ -1,0 +1,107 @@
+/// A row of the transcript as lines.
+namespace agentblood.tui
+
+priv fn mark_of(s: agents.ToolStatus, th: tui.Theme) -> Bit {
+    match s {
+        .Pending => bit("○ ", pen(th.faint))
+        .Running => bit("● ", pen(th.link))
+        .Done => bit("✔ ", pen(th.ok))
+        .Failed => bit("✘ ", pen(th.danger))
+        .Cancelled => bit("⊘ ", pen(th.faint))
+    }
+}
+
+/// A line that says what happened, and folds what there is to it.
+priv fn head(key: str, open: bool, move bits: Vec<Bit>) -> Line {
+    bits.insert(0, bit(if open { "▾ " } else { "▸ " }, tui.Style { dim: true })) ?? ()
+    Line { bits, on: .Some(.Fold { key: key.clone() }) }
+}
+
+/// The lines of `r`, with an empty one before it unless it is the first.
+pub fn lines_of(t: agents.Thread, r: agents.Row, unfolded: Vec<str>, width: u64, th: tui.Theme) -> Vec<Line> {
+    let out: Vec<Line> = Vec.new()
+    if r.first > 0 { out.push(Line {}) }
+    let open = unfolded.contains(r.key)
+    if r.group is .Some(g) {
+        let mark = if g.running > 0 { mark_of(.Running, th) } else if g.failed > 0 { mark_of(.Failed, th) } else { mark_of(.Done, th) }
+        let note = if g.current is .Some(c) { fit(plain(c), 60) } else if g.failed > 0 { "${g.failed} failed" } else { "" }
+        let label = fit("${g.verb} ${g.detail}", less(width, 4))
+        let bits: Vec<Bit> = [mark, bit(label, pen(th.text))]
+        if note.len() > 0 { bits.push(bit("  $note", pen(th.faint))) }
+        out.push(head(r.key, open, move bits))
+        if open {
+            for i in r.first..r.last + 1 {
+                for l in move edge(tool(t, t.tools[t.entries[i].tool], unfolded, less(width, 2), th), bit("  ", tui.Style {})) { out.push(l) }
+            }
+        }
+        return out
+    }
+    let e = t.entries[r.first]
+    let more: Vec<Line> = match e.kind {
+        .User => {
+            let lines = edge(prose(e.text, less(width, 3), pen(th.text), th), bit("▌ ", pen(th.accent)))
+            for l in mut lines { l.background = th.raised }
+            lines
+        }
+        .Agent => prose(e.text, width, pen(th.text), th)
+        .Thought => {
+            let bits: Vec<Bit> = [bit("Thought", tui.Style { italic: true, ..pen(th.quiet) })]
+            if !open { bits.push(bit("  ${fit(e.text, less(width, 12))}", pen(th.faint))) }
+            let lines: Vec<Line> = [head(r.key, open, move bits)]
+            if open { for l in move edge(prose(e.text, less(width, 2), tui.Style { italic: true, ..pen(th.quiet) }, th), bit("  ", tui.Style {})) { lines.push(l) } }
+            lines
+        }
+        .Tool => tool(t, t.tools[e.tool], unfolded, width, th)
+        .Compaction => [Line { bits: [bit("≡ Context compacted", pen(th.quiet)), bit("  ${fit(e.status.replace("_", " "), 40)}", pen(th.faint))] }]
+        .Notice => edge(prose(e.text, less(width, 2), pen(th.warn), th), bit("▌ ", pen(th.warn)))
+        .Error => edge(prose(e.text, less(width, 2), pen(th.danger), th), bit("▌ ", pen(th.danger)))
+    }
+    for l in move more { out.push(l) }
+    out
+}
+
+/// A title without the marks that some agents put around commands.
+fn plain(title: str) -> str { title.replace("`", "") }
+
+priv fn tool(t: agents.Thread, x: agents.Tool, unfolded: Vec<str>, width: u64, th: tui.Theme) -> Vec<Line> {
+    let key = "t:${x.id}"
+    let open = unfolded.contains(key)
+    let title = plain(if x.title.len() > 0 { x.title } else { x.name ?? "Tool" })
+    let bits: Vec<Bit> = [mark_of(x.status, th), bit(fit(title, less(width, 18)), pen(th.text))]
+    for b in x.blocks {
+        if b is .Diff { added, removed, .. } {
+            bits.push(bit("  +$added", pen(th.ok)))
+            bits.push(bit(" −$removed", pen(th.danger)))
+        }
+        if b is .Terminal { id } && t.shell(id) is .Some(s) && s.ended is .Some(how) { bits.push(bit("  ${fit(how, 20)}", pen(if how == "exit 0" { th.faint } else { th.danger }))) }
+    }
+    let out: Vec<Line> = [head(key, open, move bits)]
+    if !open { return out }
+    let w = less(width, 2)
+    let inside: Vec<Line> = Vec.new()
+    for p in x.places {
+        let at = if p.line is .Some(n) { ":$n" } else { "" }
+        inside.push(one("↳ ${fit(p.path, less(w, 10))}$at", pen(th.faint)))
+    }
+    for b in x.blocks {
+        match b {
+            .Text(s) => for l in move prose(s, w, pen(th.quiet), th) { inside.push(l) }
+            .Diff { path, patch, .. } => {
+                inside.push(one(fit(path, w), tui.Style { bold: true, ..pen(th.quiet) }))
+                for l in move changes(path, patch, w, th) { inside.push(l) }
+            }
+            .Terminal { id } => if t.shell(id) is .Some(s) {
+                if s.command.len() > 0 { inside.push(Line { bits: [bit(" $$ ", pen(th.accent)), bit(fit(s.command, less(w, 3)), tui.Style { bold: true, ..pen(th.text) })], background: th.raised }) }
+                if s.output.len() > 0 { for l in move code(clean(s.text()), "", w, true, th) { inside.push(l) } }
+            }
+            .Session { id } => inside.push(one("Subagent ${fit(id, less(w, 9))}", pen(th.faint)))
+            .Other { kind } => inside.push(one("Cannot show ${fit(kind, less(w, 12))}", pen(th.faint)))
+        }
+    }
+    if x.blocks.len() == 0 {
+        if x.input is .Some(s) { for l in move code(clean(s), "json", w, false, th) { inside.push(l) } }
+        if x.output is .Some(s) { for l in move code(clean(s), "", w, false, th) { inside.push(l) } }
+    }
+    for l in move edge(move inside, bit("  ", tui.Style {})) { out.push(l) }
+    out
+}

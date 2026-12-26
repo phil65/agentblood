@@ -1,0 +1,145 @@
+/// The program: a terminal on one side, the hub with the agents on the other.
+///
+///     agentblood-tui [--cwd DIR] [--clean-env] [--demo SCENE [--print WxH]] [AGENT]
+///
+/// AGENT is the ID of a profile, a URL, or a program with its arguments in one word. `--demo` shows a
+/// made-up session, `--print` writes it as text instead of taking the terminal.
+namespace agentblood.tui
+
+struct Options {
+    cwd: str
+    agent: Option<str> = .None
+    demo: Option<str> = .None
+    print: Option<(u16, u16)> = .None
+    clean_env: bool = false
+}
+
+priv fn options() -> Option<Options> needs { std.sys.Env } {
+    let o = Options { cwd: std.sys.Env.var("PWD") ?? "/" }
+    let args = std.os.args()
+    let i: u64 = 0
+    while i < args.len() {
+        let more = i + 1 < args.len()
+        if args[i] == "--clean-env" { o.clean_env = true } else if args[i] == "--cwd" && more {
+            i += 1
+            o.cwd = args[i].clone()
+        } else if args[i] == "--demo" && more {
+            i += 1
+            o.demo = .Some(args[i].clone())
+        } else if args[i] == "--print" && more {
+            i += 1
+            let parts = args[i].split("x")
+            if parts.len() != 2 { return .None }
+            let .Some(w) = (try parts[0].parse_u64()).ok() else { return .None }
+            let .Some(h) = (try parts[1].parse_u64()).ok() else { return .None }
+            if w < 20 || h < 8 || w > 1000 || h > 500 { return .None }
+            o.print = .Some((w.to_u16(), h.to_u16()))
+        } else if o.agent.is_none() && !args[i].starts_with("--") { o.agent = .Some(args[i].clone()) } else { return .None }
+        i += 1
+    }
+    if o.print.is_some() && o.demo.is_none() { .None } else { .Some(o) }
+}
+
+/// Hands on what the agents say, and wakes the terminal's loop for it.
+priv fn pass_on(heard: std.sync.Channel<agents.Heard>, news: std.sync.Sink<Msg>, waker: terminal.Waker) needs { terminal.TermWakeSys } {
+    while (try heard.recv()) is .Ok(x) {
+        if news.send(.News(x)) is .Err(_) { return }
+        let _ = waker.wake()
+    }
+}
+
+fn give(mut s: State, orders: std.sync.Channel<agents.Order>) { for x in move s.pool.take_orders() { let _ = orders.send(move x) } }
+
+/// A made-up session.
+pub fn demo(scene: str, cwd: str) -> State {
+    let s = State.new(agents.demo(scene), cwd)
+    s.unfolded.push("t:c4")
+    s.unfolded.push("t:c5")
+    // Its agent does not exist.
+    let _ = s.pool.take_orders()
+    s
+}
+
+/// The screen as text.
+pub fn printed(mut s: State, w: u16, h: u16) -> str {
+    let app = tui.TestApp.new<Msg>(w, h)
+    app.draw { mut v => draw(mut s, mut v) }
+    app.text()
+}
+
+priv fn run(o: Options) -> u8
+    needs {
+        std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots
+        std.tasks.Tasks, http.HostLookup, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys
+    }
+    fails { std.sys.IoError, agents.ProfileError }
+{
+    let s = if o.demo is .Some(d) { demo(d, o.cwd) } else { State.new(agents.Pool.new(agents.Profiles.load("${agents.config_dir()}/agents.json")?), o.cwd) }
+    if o.print is .Some((w, h)) {
+        std.sys.Stdio.write_out(printed(mut s, w, h))?
+        return 0
+    }
+    if o.clean_env { for p in mut s.pool.profiles.agents { p.inherit_env = false } }
+    if o.agent is .Some(a) {
+        let p = s.pool.profiles.any(a)
+        if o.clean_env { p.inherit_env = false }
+        if s.pool.profiles.find(p.id).is_none() { s.pool.profiles.agents.push(p.clone()) }
+        let _ = s.pool.connect(p.id, o.cwd)
+    } else if o.demo.is_none() { s.show(.Agents) }
+
+    let orders: std.sync.Channel<agents.Order> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move orders)
+    let heard: std.sync.Channel<agents.Heard> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move heard)
+    let out = heard.sink()
+    defer std.sync.Sink.release(move out)
+    let news: std.sync.Channel<Msg> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move news)
+    let passed = news.sink()
+    defer std.sync.Sink.release(move passed)
+    let env = agents.environment()
+    let config = tui.RunConfig { title: "agentblood", tick_ms: 250 }
+    let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let waker = wake.waker()
+    scope {
+        let task = fork { agents.hub(orders, out, env) }
+        let bell = fork { pass_on(heard, passed, waker) }
+        give(mut s, orders)
+        let status = tui.run(
+            mut rt, mut s, config, wake, news,
+            { mut s, mut v => draw(mut s, mut v) },
+            { mut s, move m =>
+                s.now = std.perf.now_ns()
+                let quit = s.on(move m)
+                give(mut s, orders)
+                if quit { .Quit } else { .Redraw }
+            },
+            { mut s, e, input =>
+                s.now = std.perf.now_ns()
+                let what = s.heard(e, input)
+                give(mut s, orders)
+                what
+            },
+        )
+        orders.close()
+        std.tasks.Task.join_ok(move task)
+        heard.close()
+        std.tasks.Task.join_ok(move bell)
+        if status == 0 { 0 } else { 1 }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let .Some(o) = options() else {
+            std.sys.Stdio.eprintln("usage: agentblood-tui [--cwd DIR] [--clean-env] [--demo SCENE [--print WxH]] [AGENT]")
+            return 2
+        }
+        try { run(o)? } catch {
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$path: $kind"); 1 }
+            agents.ProfileError.Broken { path, why } => { std.sys.Stdio.eprintln("$path: $why"); 1 }
+        }
+    }
+}

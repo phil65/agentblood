@@ -1,0 +1,280 @@
+/// Text as lines that fit the terminal: Markdown, code, diffs. Nothing here draws or knows the state,
+/// so how high something is, is known before it is on the screen.
+namespace agentblood.tui
+
+/// A piece of a line in one style.
+@derive(std.Eq)
+pub struct Bit { pub text: str, pub style: tui.Style = tui.Style {} }
+
+@derive(std.Eq)
+pub struct Line {
+    pub bits: Vec<Bit> = Vec.new()
+    /// Up to the right edge.
+    pub background: tui.Color = tui.Color {}
+    /// What a click does.
+    pub on: Option<Msg> = .None
+}
+
+/// The most lines of code or output that are shown at once; a tool may well print a million.
+const MOST_LINES: u64 = 400
+
+fn wide(s: str) -> u64 { std.text.str_width(s) }
+
+/// How wide something is that was written here, and so may have tabs; [[clean]] shows one as four blanks.
+fn wide_written(s: str) -> u64 { wide(if s.contains("\t") { s.replace("\t", "    ") } else { s.clone() }) }
+
+fn bit(text: str, style: tui.Style) -> Bit { Bit { text: text.clone(), style } }
+
+fn pen(p: tui.InkPen) -> tui.Style { tui.Style.from_pen(p) }
+
+fn one(text: str, style: tui.Style) -> Line { Line { bits: [bit(text, style)] } }
+
+fn Line.width(l: Line) -> u64 {
+    let n: u64 = 0
+    for b in l.bits { n += wide(b.text) }
+    n
+}
+
+/// `text` without anything that a terminal would act on. What agents send is not to be trusted.
+fn clean(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    terminal.push_sanitized(mut out, text.replace("\r\n", "\n").replace("\t", "    "), true)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// `text` in one line that is no wider than `width`.
+fn fit(text: str, width: u64) -> str {
+    let t = clean(agents.first_line(text, 400))
+    if wide(t) <= width { return t }
+    let out = ""
+    let n: u64 = 1
+    let i: u64 = 0
+    while i < t.len() {
+        let end = std.text.next_grapheme(t, i)
+        n += wide(t[i..end])
+        if n > width { break }
+        out.push(t[i..end])
+        i = end
+    }
+    if width > 0 { out.push("…") }
+    out
+}
+
+/// Puts `before` in front of the first line and blanks as wide in front of the others.
+fn hang(move lines: Vec<Line>, before: Bit) -> Vec<Line> {
+    let blank = std.text.repeat(" ", wide(before.text))
+    for i in 0..lines.len() { lines[i].bits.insert(0, if i == 0 { before.clone() } else { bit(blank, tui.Style {}) }) ?? () }
+    lines
+}
+
+/// Puts `before` in front of every line.
+fn edge(move lines: Vec<Line>, before: Bit) -> Vec<Line> {
+    for l in mut lines { l.bits.insert(0, before.clone()) ?? () }
+    lines
+}
+
+/// `more`, no wider than what there is.
+fn less(width: u64, more: u64) -> u64 { if width > more + 8 { width - more } else { 8 } }
+
+fn styled(look: agents.Look, base: tui.Style, th: tui.Theme) -> tui.Style {
+    let s = base
+    if look.code { s.foreground = th.warn.foreground }
+    if look.link { s.foreground = th.link.foreground; s.underline = true }
+    if look.bold { s.bold = true }
+    if look.italic { s.italic = true }
+    if look.gone { s.strike = true }
+    s
+}
+
+/// `text` as Markdown.
+pub fn prose(text: str, width: u64, base: tui.Style, th: tui.Theme) -> Vec<Line> {
+    let out: Vec<Line> = Vec.new()
+    let ps = agents.paragraphs(clean(text))
+    for i in 0..ps.len() {
+        let p = ps[i]
+        if i > 0 && !p.tight { out.push(Line {}) }
+        let left = p.depth * 3 + if p.quoted { 2 } else { 0 }
+        let w = less(width, left)
+        let lines: Vec<Line> = match p.kind {
+            .Rule => [one(std.text.repeat("─", w), pen(th.faint))]
+            .Code => code(p.code, p.lang, w, false, th)
+            .Text | .Heading { .. } => {
+                let s = base
+                if p.kind is .Heading { level } {
+                    s = pen(if level <= 2 { th.accent } else { th.title })
+                    s.bold = true
+                }
+                words(p.words, w, s, th)
+            }
+        }
+        if p.quoted { lines = edge(move lines, bit("│ ", pen(th.faint))) }
+        if p.depth > 0 {
+            let mark = p.mark.clone()
+            // Right before the text, however long the number is.
+            let gap = p.depth * 3
+            let used = wide(mark) + 1
+            let before = if mark.len() == 0 { std.text.repeat(" ", gap) } else { "${std.text.repeat(" ", gap - std.num.min(gap, used))}$mark " }
+            lines = hang(move lines, bit(before, pen(th.accent)))
+        }
+        for l in move lines { out.push(l) }
+    }
+    out
+}
+
+/// The text of Markdown, for where there is room for a line only.
+fn unmarked(text: str) -> str {
+    let out = ""
+    for p in agents.paragraphs(text) {
+        if out.len() > 0 { out.push(" ") }
+        for w in p.words { out.push(w.text) }
+        out.push(p.code)
+    }
+    out
+}
+
+priv fn words(all: Vec<agents.Words>, width: u64, base: tui.Style, th: tui.Theme) -> Vec<Line> {
+    let out: Vec<Line> = Vec.new()
+    for l in agents.broken(targets(all), width.to_f32(), |s, _look| wide(s).to_f32()) {
+        out.push(Line { bits: [Bit { text: p.text.clone(), style: styled(p.look, base, th) } for p in l] })
+    }
+    out
+}
+
+/// The same with the target of each link after it, unless that is what it says.
+priv fn targets(all: Vec<agents.Words>) -> Vec<agents.Words> {
+    let out: Vec<agents.Words> = Vec.new()
+    let said = ""
+    for i in 0..all.len() {
+        out.push(all[i].clone())
+        let .Some(to) = all[i].link else { continue }
+        said.push(all[i].text)
+        if i + 1 < all.len() && all[i + 1].link == all[i].link { continue }
+        if said != to { out.push(agents.Words { text: " ($to)" }) }
+        said = ""
+    }
+    out
+}
+
+/// `text` in the colours of `lang`, which may be a file's ending. Of too many lines the first are shown,
+/// or the last with `tail`.
+pub fn code(text: str, lang: str, width: u64, tail: bool, th: tui.Theme) -> Vec<Line> {
+    let out: Vec<Line> = Vec.new()
+    let all = text.split("\n")
+    let from = if tail && all.len() > MOST_LINES { all.len() - MOST_LINES } else { 0 }
+    let to = std.num.min(all.len(), from + MOST_LINES)
+    if from > 0 { out.push(one("… $from lines before", pen(th.faint))) }
+    let lexer = syntax.start(lang)
+    for i in from..to { for l in colored(mut lexer, all[i], less(width, 1), th) { out.push(Line { background: th.raised, ..l }) } }
+    if to < all.len() { out.push(one("… ${all.len() - to} more lines", pen(th.faint))) }
+    edge(move out, bit(" ", tui.Style {}))
+}
+
+priv fn toned(t: syntax.Tone, th: tui.Theme) -> tui.Style {
+    match t {
+        .Keyword => tui.Style { bold: true, ..pen(th.accent) }
+        .StringLit | .Addition => pen(th.ok)
+        .Comment => tui.Style { italic: true, ..pen(th.faint) }
+        .Number | .Constant => pen(th.warn)
+        .Type | .Info => pen(th.link)
+        .Function => pen(th.title)
+        .Deletion => pen(th.danger)
+        .Plain | .Space | .Property | .Parameter | .Variable | .Operator | .Punctuation => pen(th.text)
+    }
+}
+
+/// One line of code, broken where `width` ends.
+priv fn colored(mut lexer: syntax.Lexer, line: str, width: u64, th: tui.Theme) -> Vec<Line> {
+    let spans: Vec<syntax.Span> = Vec.new()
+    syntax.lex_line(mut lexer, line, mut spans)
+    let out: Vec<Line> = Vec.new()
+    for (a, b) in agents.visual(line, width.to_f32(), |s| wide(s).to_f32()) {
+        let l = Line {}
+        let at = a
+        for s in spans {
+            let from = std.num.max(s.start, a)
+            let to = std.num.min(s.end, b)
+            if from >= to { continue }
+            if from > at { l.bits.push(bit(line[at..from].clone(), pen(th.text))) }
+            l.bits.push(bit(line[from..to].clone(), toned(s.tone, th)))
+            at = to
+        }
+        if at < b { l.bits.push(bit(line[at..b].clone(), pen(th.text))) }
+        out.push(l)
+    }
+    out
+}
+
+/// What a file is written in, by its ending.
+fn lang_of(path: str) -> str {
+    let dot = path.rfind(".") ?? return ""
+    path[dot + 1..path.len()].clone()
+}
+
+/// The numbers at which a hunk starts: `@@ -12,3 +14,4 @@`.
+fn hunk_start(head: str) -> (u64, u64) {
+    let parts = head.split(" ")
+    if parts.len() < 3 { return (1, 1) }
+    (number(parts[1]), number(parts[2]))
+}
+
+priv fn number(s: str) -> u64 {
+    let n: u64 = 0
+    for c in s.chars() {
+        if c == ',' { break }
+        if c >= '0' && c <= '9' && n < 1_000_000_000 { n = n * 10 + (c - '0').to_u64() }
+    }
+    n
+}
+
+priv fn padded(n: u64, width: u64) -> str {
+    let s = "$n"
+    "${std.text.repeat(" ", width - std.num.min(width, s.len()))}$s"
+}
+
+/// A unified diff with line numbers.
+pub fn changes(path: str, patch: str, width: u64, th: tui.Theme) -> Vec<Line> {
+    let out: Vec<Line> = Vec.new()
+    // Agents may say only which files changed.
+    if patch.trim_view().len() == 0 { return out }
+    let all = clean(patch).trim_end().split("\n")
+    let lexer = syntax.start(lang_of(path))
+    let old: u64 = 1
+    let new: u64 = 1
+    let digits: u64 = 1
+    for l in all {
+        if l.starts_with("@@") {
+            let (a, b) = hunk_start(l)
+            digits = std.num.max(digits, "${std.num.max(a, b) + 200}".len())
+        }
+    }
+    let room = less(width, digits * 2 + 4)
+    for i in 0..std.num.min(all.len(), MOST_LINES) {
+        let l = all[i]
+        if l.starts_with("@@") {
+            let (a, b) = hunk_start(l)
+            old = a
+            new = b
+            lexer.reset()
+            out.push(one(fit(l, width), pen(th.faint)))
+            continue
+        }
+        let sign = if l.len() > 0 { l[0..1].clone() } else { " " }
+        let rest = if l.len() > 0 && (sign == "+" || sign == "-" || sign == " ") { l[1..l.len()].clone() } else { l.clone() }
+        let blank = std.text.repeat(" ", digits)
+        let (numbers, ink, back) = match sign {
+            "+" => ("$blank ${padded(new, digits)}", th.ok, tui.Color.tint(th.base, th.ok.foreground, 36))
+            "-" => ("${padded(old, digits)} $blank", th.danger, tui.Color.tint(th.base, th.danger.foreground, 36))
+            _ => ("${padded(old, digits)} ${padded(new, digits)}", th.faint, tui.Color {})
+        }
+        if sign != "+" { old += 1 }
+        if sign != "-" { new += 1 }
+        let lines = colored(mut lexer, rest, room, th)
+        for k in 0..lines.len() {
+            let start: Vec<Bit> = [bit(if k == 0 { numbers } else { "$blank $blank" }, pen(th.faint)), bit(if k == 0 { " $sign " } else { "   " }, pen(ink))]
+            start.append_cloned(lines[k].bits)
+            out.push(Line { bits: move start, background: back })
+        }
+    }
+    if all.len() > MOST_LINES { out.push(one("… ${all.len() - MOST_LINES} more lines", pen(th.faint))) }
+    out
+}

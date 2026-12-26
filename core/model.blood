@@ -53,6 +53,9 @@ pub enum Update {
     Tool(ToolPatch)
     /// More content of a tool call.
     ToolBlock { id: str, block: Block }
+    Shell(ShellPatch)
+    /// More output of a command.
+    ShellOutput { id: str, bytes: Vec<u8> }
     State(Activity)
     Plan(Plan)
     PlanGone { id: str }
@@ -133,6 +136,17 @@ pub enum ToolStatus { Pending, Running, Done, Failed, Cancelled }
 
 pub fn ToolStatus.is_over(s: ToolStatus) -> bool { s is .Done | .Failed | .Cancelled }
 
+/// What changed in a command that the agent runs.
+@derive(std.Eq)
+pub struct ShellPatch {
+    pub id: str
+    pub command: std.FieldPatch<str> = .Unchanged
+    /// All of the output so far.
+    pub output: std.FieldPatch<Vec<u8>> = .Unchanged
+    /// How it ended, such as `exit 0`.
+    pub ended: std.FieldPatch<str> = .Unchanged
+}
+
 /// A part of what a tool call shows.
 @derive(std.Eq)
 pub enum Block {
@@ -140,6 +154,7 @@ pub enum Block {
     Text(str)
     /// A unified diff, without the lines that name the files.
     Diff { path: str, patch: str, added: u64, removed: u64 }
+    /// The output of a command, in [[Thread.shells]].
     Terminal { id: str }
     /// The session of a subagent.
     Session { id: str }

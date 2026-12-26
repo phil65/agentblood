@@ -1,0 +1,204 @@
+namespace agentblood.tui.tests
+
+struct Screen { app: tui.TestApp<agentblood.tui.Msg>, s: agentblood.tui.State }
+
+fn screen(scene: str, w: u16, h: u16) -> Screen {
+    let x = Screen { app: tui.TestApp.new<agentblood.tui.Msg>(w, h), s: agentblood.tui.demo(scene, "/home/me/project") }
+    x.frame()
+    x
+}
+
+fn Screen.frame(mut x: Screen) { let _ = x.app.draw { mut v => agentblood.tui.draw(mut x.s, mut v) } }
+
+/// Presses a key a second after the last one. `true` when it quits.
+fn Screen.key(mut x: Screen, code: u32, mods: u8) -> bool {
+    x.app.tick(1_000_000_000)
+    x.frame()
+    x.hit(code, mods)
+}
+
+fn Screen.hit(mut x: Screen, code: u32, mods: u8) -> bool {
+    let quit = x.s.heard(terminal.Event.Key { code, mods, kind: terminal.KEY_PRESS }, b"") is .Quit
+    x.frame()
+    quit
+}
+
+fn Screen.write(mut x: Screen, text: str) { for c in text.chars() { let _ = x.hit(c, 0) } }
+
+fn Screen.says(mut x: Screen, move u: agents.Update) {
+    let _ = x.s.on(.News(agents.Heard { agent: 1, events: [.Update { session: "demo", update: move u }] }))
+    x.frame()
+}
+
+/// What the agents were told since the last time.
+fn Screen.told(mut x: Screen) -> Vec<agents.Request> {
+    let out: Vec<agents.Request> = Vec.new()
+    for o in x.s.pool.take_orders() { if o is .Tell { request, .. } { out.push(request.clone()) } }
+    out
+}
+
+test "the transcript starts at its end, and stays there while text arrives" {
+    let x = screen("long", 100, 30)
+    assert x.s.list.is_following_tail() && x.s.pool.open[0].rows.rows.len() > 800
+    x.says(.Chunk { role: .Agent, message: "z", text: "One more.\n\nThe very last." })
+    assert x.app.contains("The very last.")
+    let _ = x.key(terminal.KEY_PAGE_UP, 0)
+    assert !x.app.contains("The very last.")
+    let before = x.app.text()
+    x.says(.Chunk { role: .Agent, message: "z", text: "\n\nAnd more." })
+    let same = x.app.text()
+    // The scroll bar may move.
+    assert before.lines()[5].replace("▐", " ") == same.lines()[5].replace("▐", " ")
+    let _ = x.key(terminal.KEY_END, terminal.MOD_CTRL)
+    assert x.app.contains("And more.")
+}
+
+test "no line is wider than the screen, and every height fits" {
+    for w in [20u16, 33u16, 61u16, 140u16] {
+        for h in [8u16, 14u16, 40u16] {
+            for scene in ["welcome", "chat", "question"] {
+                let x = screen(scene, w, h)
+                let _ = x.key(terminal.KEY_HOME, terminal.MOD_CTRL)
+                for l in x.s.visible() { assert l.width() <= w.to_u64() }
+                assert tui.lint_layout(x.app.rt.view.decl, x.app.rt.laid).len() == 0
+            }
+        }
+    }
+}
+
+test "folding hides what is inside, by click and by key" {
+    let x = screen("chat", 100, 60)
+    assert x.app.contains("r.bytes.append")
+    let _ = x.s.on(.Fold { key: "t:c4" })
+    x.frame()
+    assert !x.app.contains("r.bytes.append")
+    // The last fold is the command, the one before it the edit.
+    let _ = x.key(terminal.KEY_UP, terminal.MOD_ALT)
+    let _ = x.key(terminal.KEY_UP, terminal.MOD_ALT)
+    let _ = x.key(terminal.KEY_ENTER, 0)
+    assert x.app.contains("r.bytes.append")
+}
+
+test "whoever is typing does not answer a question that just came up" {
+    let x = screen("question", 100, 40)
+    // The demo's question is there from the start; this one is new.
+    let _ = x.s.on(.Answer { request: 7, option: "n" })
+    x.says(.PermissionGone { request: 7 })
+    let _ = x.told()
+    x.app.tick(5_000_000_000)
+    x.frame()
+    x.says(.Permission(agents.Permission { request: 8, title: "Delete it?", options: [agents.PermissionOption { id: "y", name: "Yes", kind: .AllowOnce }] }))
+    x.write("y")
+    assert x.told().len() == 0 && x.s.draft.text == "y"
+    // With something written, letters are letters however long that was ago.
+    let _ = x.key('y', 0)
+    assert x.told().len() == 0 && x.s.draft.text == "yy"
+    let _ = x.key('y', terminal.MOD_ALT)
+    let t = x.told()
+    assert t.len() == 1 && t[0] is .Answer { request: 8, option, .. } && option == .Some("y")
+}
+
+test "a question is answered by letter, number and Enter, and Escape refuses" {
+    let all: [(u32, str); 5] = [('y', "y"), ('2', "a"), ('n', "n"), (terminal.KEY_ENTER, "y"), (terminal.KEY_ESCAPE, "n")]
+    for (code, want) in all {
+        let x = screen("question", 100, 40)
+        let _ = x.key(code, 0)
+        let t = x.told()
+        assert t.len() == 1 && t[0] is .Answer { option, .. } && option == .Some(want.clone())
+    }
+}
+
+test "a question shows the change it is about" {
+    let x = screen("chat", 100, 40)
+    let _ = x.s.on(.Fold { key: "t:c4" })
+    x.says(.Permission(agents.Permission { request: 9, title: "Edit?", tool: .Some("c4"), options: [agents.PermissionOption { id: "y", name: "Yes", kind: .AllowOnce }] }))
+    let _ = x.key(terminal.KEY_PAGE_UP, 0)
+    assert x.app.contains("r.bytes.append")
+}
+
+test "prompts are sent, queued, taken back and recalled" {
+    let x = screen("chat", 100, 40)
+    x.write("first")
+    let _ = x.hit(terminal.KEY_ENTER, 0)
+    assert x.told()[0] is .Prompt { text, .. } && text == "first"
+    x.write("second")
+    let _ = x.hit(terminal.KEY_ENTER, 0)
+    assert x.told().len() == 0 && x.app.contains("Next  second")
+    let _ = x.key('z', terminal.MOD_ALT)
+    assert x.s.draft.text == "second" && !x.app.contains("Next  second")
+    let _ = x.key('c', terminal.MOD_CTRL)
+    let _ = x.key(terminal.KEY_UP, 0)
+    assert x.s.draft.text == "first"
+    let _ = x.key(terminal.KEY_DOWN, 0)
+    assert x.s.draft.text == ""
+}
+
+test "up and down go by the lines on the screen" {
+    let x = screen("chat", 40, 30)
+    x.write("aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii")
+    let lines = x.s.written()
+    assert lines.len() == 2
+    let _ = x.key(terminal.KEY_UP, 0)
+    assert x.s.draft.caret == x.s.draft.text.len() - lines[1].0
+    let _ = x.key(terminal.KEY_DOWN, 0)
+    assert x.s.draft.caret == x.s.draft.text.len()
+}
+
+test "the agent's commands complete" {
+    let x = screen("chat", 100, 30)
+    x.says(.Commands([agents.Command { name: "review", about: "Reviews **changes**" }, agents.Command { name: "plan", about: "Plans" }]))
+    x.write("/re")
+    assert x.app.contains("/review  Reviews changes") && !x.app.contains("/plan")
+    let _ = x.key(terminal.KEY_TAB, 0)
+    assert x.s.draft.text == "/review "
+}
+
+test "a menu is searched, and does what it says" {
+    let x = screen("chat", 100, 30)
+    let _ = x.key('o', terminal.MOD_CTRL)
+    assert x.app.contains("Mode: Ask first")
+    x.write("ask")
+    let _ = x.hit(terminal.KEY_ENTER, 0)
+    assert x.app.contains("Edit freely")
+    let _ = x.key(terminal.KEY_DOWN, 0)
+    let _ = x.key(terminal.KEY_ENTER, 0)
+    let t = x.told()
+    assert t.len() == 1 && t[0] is .SetOption { id, value, .. } && id == "mode" && value == "auto"
+    assert x.s.menu.is_none()
+}
+
+test "Ctrl+C clears first, and quits when pressed twice" {
+    let x = screen("chat", 100, 30)
+    x.write("abc")
+    assert !x.key('c', terminal.MOD_CTRL) && x.s.draft.text == ""
+    assert !x.key('c', terminal.MOD_CTRL)
+    assert x.app.contains("again quits")
+    let _ = x.key('a', 0)
+    let _ = x.key(terminal.KEY_BACKSPACE, 0)
+    assert !x.key('c', terminal.MOD_CTRL)
+    assert x.key('c', terminal.MOD_CTRL)
+}
+
+test "what agents send does not reach the terminal as more than text" {
+    let x = screen("chat", 100, 30)
+    x.says(.Chunk { role: .Agent, message: "evil", text: "a\x1b]52;c;aGk=\x07b\x1b[2Jc\u{202e}d" })
+    x.says(.Title(.Set("t\x1b]0;x\x07")))
+    let sent = x.app.ansi_str()
+    assert !sent.contains("]52;") && !sent.contains("]0;x") && !x.app.text().contains("\u{202e}")
+}
+
+test "a paste is text, with its lines" {
+    let x = screen("chat", 100, 30)
+    let input = std.bytes.of_str("xone\r\ntwo\rthree")
+    let _ = x.s.heard(terminal.Event.Paste { span: std.bytes.Span { off: 1, len: input.len().to_u32() - 1 } }, input.view_of())
+    assert x.s.draft.text == "one\ntwo\nthree" && x.told().len() == 0
+}
+
+test "the cursor stands after a tab" {
+    let x = screen("chat", 100, 30)
+    let input = std.bytes.of_str("a\tb")
+    let _ = x.s.heard(terminal.Event.Paste { span: std.bytes.Span { off: 0, len: 3 } }, input.view_of())
+    x.frame()
+    assert x.s.draft.text == "a\tb" && x.app.contains("a    b")
+    assert x.app.rt.view.decl.inputs[0].cursor_col == 6
+}

@@ -230,3 +230,19 @@ test "a prompt that failed does not take the next one's ID" {
     let _ = t.apply(.Text { role: .User, message: "u2", text: .Set("second") })
     assert t.entries[0].text == "first" && t.entries[0].id == "" && t.entries[2].id == "u2"
 }
+
+test "a command's output arrives in pieces, and changes the tool call that shows it" {
+    let t = thread()
+    let _ = t.apply(.Tool(agents.ToolPatch { id: "c", title: .Set("Run it"), blocks: .Set([.Terminal { id: "x" }]) }))
+    let _ = t.apply(chunk(.Agent, "1", "after"))
+    let before = t.entries[0].rev
+    let _ = t.apply(.Shell(agents.ShellPatch { id: "x", command: .Set("make") }))
+    // A character may be cut in two.
+    let whole = std.bytes.of_str("\x1b[31mé\x1b[0m\r\n 1%\r99%\r\n")
+    let _ = t.apply(.ShellOutput { id: "x", bytes: whole.slice(0, 6) })
+    let _ = t.apply(.ShellOutput { id: "x", bytes: whole.slice(6, whole.len()) })
+    let _ = t.apply(.Shell(agents.ShellPatch { id: "x", ended: .Set("exit 2") }))
+    let .Some(s) = t.shell("x") else { assert false; return }
+    assert s.text() == "é\n99%" && s.command == "make" && s.ended == .Some("exit 2")
+    assert t.entries[0].rev > before && t.settled == t.entries[0].rev
+}
