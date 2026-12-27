@@ -18,6 +18,8 @@ test "a diff numbers its lines on both sides" {
     assert t[2].trim_view() == "10     - b"
     assert agentblood.tui.changes("a.py", "", 40, theme()).len() == 0
     assert t[3].trim_view() == "10 + c" && t[4].trim_view() == "11 + d"
+    let multi = plain(agentblood.tui.changes("a.py", "@@ -1 +1 @@\n-x\n+y\n--- a/b\n+++ b/b\n@@ -1 +1 @@\n-p\n+q\n", 40, theme())).split("\n")
+    assert multi[3] == "--- a/b" && multi[4] == "+++ b/b"
 }
 
 test "of long output the end is shown" {

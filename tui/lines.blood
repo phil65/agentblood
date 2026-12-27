@@ -334,12 +334,13 @@ priv fn beside(path: str, all: Vec<str>, width: u64, wrap: bool, th: tui.Theme) 
     for i in 0..n + 1 {
         let l: str = if i < n { all[i].clone() } else { "" }
         let sign: str = if l.len() > 0 { l[0..1].clone() } else { " " }
-        if i < n && sign == "-" {
+        let header = i < n && agents.is_diff_header(l)
+        if i < n && !header && sign == "-" {
             gone.push(Half { number: .Some(old), lines: cut(colored(mut before, l[1..l.len()].clone(), room - 1, th), wrap, th) })
             old += 1
             continue
         }
-        if i < n && sign == "+" {
+        if i < n && !header && sign == "+" {
             come.push(Half { number: .Some(new), lines: cut(colored(mut after, l[1..l.len()].clone(), room - 1, th), wrap, th) })
             new += 1
             continue
@@ -352,6 +353,10 @@ priv fn beside(path: str, all: Vec<str>, width: u64, wrap: bool, th: tui.Theme) 
         gone.clear()
         come.clear()
         if i == n { break }
+        if header {
+            out.push(one(fit(l, width), pen(th.faint)))
+            continue
+        }
         if l.starts_with("@@") {
             let (a, b) = hunk_start(l)
             old = a
@@ -405,6 +410,10 @@ pub fn changes(path: str, patch: str, width: u64, th: tui.Theme, sides: Sides = 
     let room = less(width, digits * 2 + 4)
     for i in 0..std.num.min(all.len(), MOST_LINES) {
         let l = all[i]
+        if agents.is_diff_header(l) {
+            out.push(one(fit(l, width), pen(th.faint)))
+            continue
+        }
         if l.starts_with("@@") {
             let (a, b) = hunk_start(l)
             old = a

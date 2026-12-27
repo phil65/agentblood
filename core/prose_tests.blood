@@ -61,3 +61,17 @@ test "code says what it is written in" {
     assert p[0].lang == "rust" && p[0].code == "fn a() {}"
     assert p[1].lang == ""
 }
+
+test "nested inline styles and linked images keep their outer style" {
+    let bold = agents.paragraphs("**outer **inner** after**")[0]
+    assert bold.words.any(|w| w.text.contains("after") && w.look.bold)
+    let em = agents.paragraphs("*a *b* c*")[0]
+    assert em.words.any(|w| w.text.contains("c") && w.look.italic)
+    let del = agents.paragraphs("~~a ~~b~~ c~~")[0]
+    assert del.words.any(|w| w.text.contains("c") && w.look.gone)
+    let linked = agents.paragraphs("[![alt](img.png) click](https://example.com)")[0]
+    assert linked.words.any(|w| w.text == "alt" && w.look.link && w.link == .Some("img.png"))
+    assert linked.words.any(|w| w.text.contains("click") && w.look.link && w.link == .Some("https://example.com"))
+    let img = agents.paragraphs("![alt](img.png)")[0]
+    assert img.words.any(|w| w.text == "alt" && w.look.link && w.link == .Some("img.png"))
+}

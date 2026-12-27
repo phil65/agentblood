@@ -117,3 +117,55 @@ test "the nearest character to a click" {
     assert agentblood.nearest(stops, -5.0) == 4 && agentblood.nearest(stops, 5.0) == 5 && agentblood.nearest(stops, 900.0) == 7
     assert agentblood.line_at(0.0, 2, 6) == 2 && agentblood.line_at(12.0 + 21.0 * 1.5, 2, 6) == 3 && agentblood.line_at(999.0, 2, 6) == 5
 }
+
+test "soft-wrapped lines keep clicks and vertical moves on the target line" {
+    let lines = agents.visual("hello longword12", 12.0, |x| x.len().to_f32())
+    assert lines == [(0, 6), (6, 16)]
+    let stops0: Vec<(u64, f32)> = [(i, i.to_f32()) for i in 0..7]
+    let at = agentblood.nearest_on(lines, stops0, 0, 10.0)
+    assert at == 5 && agents.line_of(lines, at) == 0
+    // Hard break (\n) keeps its end stop, soft wrap after it drops its end stop, last line keeps its end stop.
+    let multi = agents.visual("hello\na bbbbbbbb", 8.0, |x| x.len().to_f32())
+    assert multi == [(0, 5), (6, 8), (8, 16)]
+    let m0: Vec<(u64, f32)> = [(i, i.to_f32()) for i in 0..6]
+    let m1: Vec<(u64, f32)> = [(6, 0.0), (7, 1.0), (8, 2.0)]
+    let m2: Vec<(u64, f32)> = [(8 + i, i.to_f32()) for i in 0..9]
+    assert agentblood.nearest_on(multi, m0, 0, 10.0) == 5 && agents.line_of(multi, 5) == 0
+    let down = agentblood.nearest_on(multi, m1, 1, 5.0)
+    assert down == 7 && agents.line_of(multi, down) == 1
+    assert agentblood.nearest_on(multi, m2, 2, 100.0) == 16 && agents.line_of(multi, 16) == 2
+}
+
+test "compaction rows unfold only when they carry text" {
+    let s = agentblood.demo("chat")
+    s.unfolded.clear()
+    s.pool.hear(agents.Heard { agent: 1, events: [
+        .Update { session: "demo", update: .Compaction { id: "c1", status: .Set("completed"), summary: .Set("Earlier summary"), error: .Unchanged } }
+        .Update { session: "demo", update: .Compaction { id: "c2", status: .Set("completed"), summary: .Unchanged, error: .Unchanged } }
+    ] })
+    let view = ui.Scene.open<agentblood.Msg>(1024, 1100.0, 760.0)
+    defer view.close()
+    frame(mut s, mut view)
+    let list = ui.key("root").child("main").child("list")
+    let n = s.pool.open[0].rows.rows.len()
+    let with_text = n - 2
+    let empty_row = n - 1
+    let row_with = list.child("row").index(with_text).child("column")
+    let row_empty = list.child("row").index(empty_row).child("column")
+    assert view.rect_of(row_with.child("inside")).is_none()
+    assert view.rect_of(row_with.child("head").child("fold")).is_some()
+    // Clicking the compaction row with summary text unfolds it and lays out its body.
+    let .Some(r1) = view.rect_of(row_with.child("head")) else { assert false; return }
+    let .Some(p1) = view.pick(.Control, r1.x + r1.w * 0.5, r1.y + r1.h * 0.5) else { assert false; return }
+    view.dispatch_pick_with(mut s, p1, agentblood.draw) { mut st, move m, move c => st.on(move m); c }
+    frame(mut s, mut view)
+    assert s.is_unfolded(s.pool.open[0].rows.rows[with_text].key) && view.rect_of(row_with.child("inside")).is_some()
+    // A compaction row with no text has no fold toggle and clicking it does not unfold it or stop follow.
+    s.follow = true
+    assert view.rect_of(row_empty.child("head").child("fold")).is_none()
+    let .Some(r2) = view.rect_of(row_empty.child("head")) else { assert false; return }
+    if view.pick(.Control, r2.x + r2.w * 0.5, r2.y + r2.h * 0.5) is .Some(p2) {
+        view.dispatch_pick_with(mut s, p2, agentblood.draw) { mut st, move m, move c => st.on(move m); c }
+    }
+    assert !s.is_unfolded(s.pool.open[0].rows.rows[empty_row].key) && s.follow
+}

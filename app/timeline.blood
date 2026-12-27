@@ -49,7 +49,11 @@ priv fn row(mut v: ui.View<Msg>, s: State, t: agents.Thread, r: agents.Row, widt
             if open { v.col("inside", ui.Box { pad: ui.Insets { left: 16.0, top: 4.0, right: 0.0, bottom: 0.0 } }) { mut v => prose(mut v, "text", e.text, width - 16.0, k.muted) } }
         }
         .Tool => tool(mut v, s, t, t.tools[e.tool], width)
-        .Compaction => head(mut v, r.key, k.faint, "Context compacted", e.status, "", false)
+        .Compaction => if e.text.len() > 0 {
+            let open = s.is_unfolded(r.key)
+            head(mut v, r.key, k.faint, "Context compacted", e.status, "", open)
+            if open { v.col("inside", ui.Box { pad: ui.Insets { left: 16.0, top: 4.0, right: 0.0, bottom: 0.0 } }) { mut v => prose(mut v, "text", e.text, width - 16.0, k.muted) } }
+        } else { static_head(mut v, k.faint, "Context compacted", e.status) }
         .Notice => boxed(mut v, e.text, width, k.warn)
         .Error => boxed(mut v, e.text, width, k.bad)
         .Child => {
@@ -66,6 +70,16 @@ priv fn boxed(mut v: ui.View<Msg>, text: str, width: f32, color: ui.Color) {
     let k = ink()
     v.col("boxed", ui.Box { style: v.style(ui.Style { bg: .Some(ui.Color.mix_srgb(k.bg, color, 0.12)), radius: 8.0, pad: ui.Insets.xy(14.0, 10.0) }) }) { mut v =>
         prose(mut v, "text", text, width - 28.0, color)
+    }
+}
+
+/// A line like [[head]], when there is nothing to unfold inside it.
+priv fn static_head(mut v: ui.View<Msg>, mark: ui.Color, verb: str, detail: str) {
+    let k = ink()
+    v.row("head", ui.Box { gap: 8.0, align: .Center, style: v.style(ui.Style { radius: 6.0, pad: ui.Insets.xy(6.0, 4.0) }) }) { mut v =>
+        v.rect("mark", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: v.style(ui.Style { bg: .Some(mark), radius: 3.5 }) })
+        v.text("verb", verb, v.style(words(BODY, ui.FACE_MEDIUM, k.text)))
+        if detail.len() > 0 { v.text("detail", detail, v.style(words(BODY, ui.FACE_REGULAR, k.muted))) }
     }
 }
 
@@ -109,7 +123,7 @@ priv fn tool(mut v: ui.View<Msg>, s: State, of: agents.Thread, t: agents.Tool, w
                     .Text(x) => prose(mut v, "text", x, w, k.muted)
                     .Diff { path, patch, .. } => {
                         v.text("path", path, v.style(words(SMALL, ui.FACE_MEDIUM, k.muted)))
-                        code_block(mut v, "diff", patch, w, k.side, |x| if x.starts_with("+") { k.good } else if x.starts_with("-") { k.bad } else if x.starts_with("@@") { k.accent } else { k.muted })
+                        code_block(mut v, "diff", patch, w, k.side, |x| if agents.is_diff_header(x) { k.muted } else if x.starts_with("+") { k.good } else if x.starts_with("-") { k.bad } else if x.starts_with("@@") { k.accent } else { k.muted })
                     }
                     .Terminal { id } => if of.shell(id) is .Some(x) {
                         code_block(mut v, "terminal", x.text(), w, k.side, |_s| k.text)

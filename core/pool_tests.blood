@@ -214,3 +214,24 @@ test "an agent with its own login gets no keys" {
     let q = agents.Profile { id: "a", name: "A" }
     assert q.environment([("ANTHROPIC_API_KEY", ""), ("B", "")]) == ["B="]
 }
+
+test "signing in retries session listing, and opens a session only when none is open" {
+    let p = ready(true)
+    let _ = p.take_orders()
+    let info = agents.AgentInfo { name: "A", version: "1", protocol: 2, can: agents.Abilities { list: true, close: true } }
+    p.hear(agents.Heard { agent: 1, events: [
+        .Failed { doing: .List, session: .None, error: "auth required", sign_in: true }
+        .Failed { doing: .Start, session: .None, error: "auth required", sign_in: true }
+    ] })
+    assert p.agents[0].sign_in && p.open.len() == 0
+    // After sign-in, both session/list and session/new are requested.
+    p.hear(agents.Heard { agent: 1, events: [.Connected(info.clone())] })
+    let after = p.take_orders()
+    assert after.len() == 2 && after[0] is .Tell { request: .List { .. }, .. } && after[1] is .Tell { request: .New { .. }, .. }
+    // Once a session is open, another Connected refreshes the list without opening an extra session.
+    p.hear(agents.Heard { agent: 1, events: [.Opened { session: "s", cwd: "/w", title: .None, options: Vec.new(), commands: Vec.new() }] })
+    p.hear(agents.Heard { agent: 1, events: [.Failed { doing: .Prompt, session: .Some("s"), error: "auth required", sign_in: true }] })
+    p.hear(agents.Heard { agent: 1, events: [.Connected(info)] })
+    let again = p.take_orders()
+    assert again.len() == 1 && again[0] is .Tell { request: .List { .. }, .. }
+}

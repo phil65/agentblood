@@ -177,6 +177,12 @@ test "a diff of two texts" {
 test "a patch loses the lines that name its files" {
     let b = agents.patch_block("a", "Modified", "--- a/a\n+++ b/a\n@@ -1 +1 @@\n-x\n+y\n")
     assert b is .Diff { patch, added, removed, .. } && patch == "@@ -1 +1 @@\n-x\n+y\n" && added == 1 && removed == 1
+    let multi = agents.patch_block("a, b", "Modified", "--- a/a\n+++ b/a\n@@ -1 +1 @@\n-x\n+y\n--- a/b\n+++ b/b\n@@ -1 +1 @@\n-p\n+q\n")
+    assert multi is .Diff { added, removed, .. } && added == 2 && removed == 2
+    let empty = agents.patch_block("empty", "Added", "--- a/empty\n+++ b/empty\n")
+    assert empty is .Diff { added, removed, .. } && added == 0 && removed == 0
+    let comment = agents.patch_block("a.lua", "Modified", "--- a/a.lua\n+++ b/a.lua\n@@ -1 +0,0 @@\n--- comment\n")
+    assert comment is .Diff { added, removed, .. } && added == 0 && removed == 1
 }
 
 test "the queue sends one prompt per turn, the urgent one first" {
