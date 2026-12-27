@@ -102,34 +102,45 @@ priv fn Reader.code(mut r: Reader, move text: str, move lang: str) {
     r.add(Para { kind: .Code, code: text.trim_end().clone(), lang })
 }
 
+priv struct InlineState {
+    bold: u64 = 0
+    italic: u64 = 0
+    gone: u64 = 0
+    links: Vec<str> = Vec.new()
+}
+
+priv fn InlineState.look(s: InlineState) -> Look {
+    Look { bold: s.bold > 0, italic: s.italic > 0, link: s.links.len() > 0, gone: s.gone > 0 }
+}
+
+priv fn InlineState.link(s: InlineState) -> Option<str> {
+    if s.links.len() > 0 { .Some(s.links[s.links.len() - 1].clone()) } else { .None }
+}
+
 priv fn words(mut inlines: md.Inlines, text: [u8], cell: bool) -> Vec<Words> {
     let out: Vec<Words> = Vec.new()
-    let look = Look {}
-    let link: Option<str> = .None
-    if cell { inlines.parse_cell(text) { i => take(mut out, mut look, mut link, i) } } else {
-        inlines.parse(text) { i => take(mut out, mut look, mut link, i) }
+    let state = InlineState {}
+    if cell { inlines.parse_cell(text) { i => take(mut out, mut state, i) } } else {
+        inlines.parse(text) { i => take(mut out, mut state, i) }
     }
     out
 }
 
-priv fn take(mut out: Vec<Words>, mut look: Look, mut link: Option<str>, i: md.Inline) {
+priv fn take(mut out: Vec<Words>, mut state: InlineState, i: md.Inline) {
+    let look = state.look()
     match i {
-        .Text { text } | .Html { text } => out.push(Words { text: decoded(text), look, link: link.clone() })
-        .Code { text } => out.push(Words { text: decoded(text), look: Look { code: true, ..look }, link: link.clone() })
+        .Text { text } | .Html { text } => out.push(Words { text: decoded(text), look, link: state.link() })
+        .Code { text } => out.push(Words { text: decoded(text), look: Look { code: true, ..look }, link: state.link() })
         .Autolink { text, .. } => out.push(Words { text: decoded(text), look: Look { link: true, ..look }, link: .Some(decoded(text)) })
-        .Open { tag } | .Close { tag } => {
-            let on = i is .Open { .. }
-            match tag { .Em => look.italic = on, .Strong => look.bold = on, .Del => look.gone = on }
+        .Open { tag } => match tag { .Em => state.italic += 1, .Strong => state.bold += 1, .Del => state.gone += 1 }
+        .Close { tag } => match tag {
+            .Em => if state.italic > 0 { state.italic -= 1 }
+            .Strong => if state.bold > 0 { state.bold -= 1 }
+            .Del => if state.gone > 0 { state.gone -= 1 }
         }
-        .Link { dest, .. } | .Image { dest, .. } => {
-            look.link = true
-            link = .Some(decoded(dest))
-        }
-        .EndLink | .EndImage => {
-            look.link = false
-            link = .None
-        }
-        .Break { kind } => out.push(Words { text: if kind is .Hard { "\n" } else { " " }, look })
+        .Link { dest, .. } | .Image { dest, .. } => state.links.push(decoded(dest))
+        .EndLink | .EndImage => { let _ = (try state.links.pop()).ok() }
+        .Break { kind } => out.push(Words { text: if kind is .Hard { "\n" } else { " " }, look, link: state.link() })
     }
 }
 

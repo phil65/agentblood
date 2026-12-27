@@ -177,3 +177,18 @@ test "a command's output is taken out of base64" {
         assert e[1] == .Update { session: "s", update: .ShellOutput { id: "x", bytes: std.bytes.of_str("hi") } }
     }
 }
+
+const OLD_ASK: str = "{'jsonrpc':'2.0','id':77,'method':'session/request_permission','params':{'sessionId':'s','toolCall':{'toolCallId':'c','title':'rm'},'options':[{'optionId':'y','name':'Yes','kind':'allow_once'}]}}\n"
+
+test "a v1 question that the agent takes back is gone" {
+    provide { std.sys.Host } {
+        let w = wire()
+        defer end(move w)
+        let l = opened(mut w, OLD)?
+        let asked = says(mut w, mut l, OLD_ASK)?
+        assert asked.len() == 2 && asked[1] is .Update { update: .Permission(p), .. } && p.request == 1
+        let e = says(mut w, mut l, "{'jsonrpc':'2.0','method':'$$/cancel_request','params':{'requestId':77}}\n")?
+        assert e == [.Update { session: "s", update: .PermissionGone { request: 1 } }] && sent(w).contains("-32800")
+        assert tell(mut w, mut l, .Answer { session: "s", request: 1, option: .Some("y") })?.len() == 0 && sent(w) == ""
+    }
+}

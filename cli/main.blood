@@ -54,14 +54,24 @@ fn show(p: agents.Pool) -> str {
     out
 }
 
+/// Exit code once the turn is no longer running.
+fn exit_code(p: agents.Pool, failed: bool) -> u8 {
+    let t = p.open[0].thread
+    if failed || p.agents[0].state is .Gone { .. } || t.entries.any(|e| e.kind is .Error) { return 1 }
+    if t.activity is .Idle { stop: .Some(why) } && why != "cancelled" { return 1 }
+    0
+}
+
 /// Runs until the turn is over. Gives the exit code.
 fn turn(mut p: agents.Pool, o: Options, orders: std.sync.Channel<agents.Order>, heard: std.sync.Channel<agents.Heard>) -> u8
     needs { std.sys.Stdio } fails { std.sys.IoError }
 {
     let sent = false
+    let failed = false
     loop {
         for x in move p.take_orders() { let _ = orders.send(move x) }
         let .Ok(h) = try heard.recv() else { return 1 }
+        if h.events.any(|e| e is .Failed { doing, .. } && doing is .Prompt) { failed = true }
         p.hear(h)
         for problem in p.problems { std.sys.Stdio.eprintln(problem) }
         let refused = h.events.any(|e| e is .Failed { doing, .. } && doing is .Start)
@@ -84,7 +94,7 @@ fn turn(mut p: agents.Pool, o: Options, orders: std.sync.Channel<agents.Order>, 
         }
         if sent && !p.open[0].thread.is_running() {
             std.sys.Stdio.write_out(show(p))?
-            return if p.agents[0].state is .Gone { .. } { 1 } else { 0 }
+            return exit_code(p, failed)
         }
     }
 }

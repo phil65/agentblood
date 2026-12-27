@@ -77,9 +77,17 @@ fn quiet(mut v: ui.View<Msg>, k: Ink) -> ui.StyleId {
 
 /// Which byte of a line is nearest to `x`; `stops` holds where each character starts, and the end.
 fn nearest(stops: Vec<(u64, f32)>, x: f32) -> u64 {
-    let best = 0
+    let best: u64 = 0
     for i in 0..stops.len() { if std.f32.abs(stops[i].1 - x) < std.f32.abs(stops[best].1 - x) { best = i } }
     stops[best].0
+}
+
+/// Which byte of line `n` is nearest to `x`. On a soft-wrapped line the end offset belongs to the
+/// next line, so it is left out.
+fn nearest_on(lines: Vec<(u64, u64)>, stops: Vec<(u64, f32)>, n: u64, x: f32) -> u64 {
+    if n + 1 < lines.len() && lines[n].1 == lines[n + 1].0 && stops.len() > 1 {
+        nearest(stops.slice(0, stops.len() - 1), x)
+    } else { nearest(stops, x) }
 }
 
 /// Where the characters of `text[a..b]` start.
@@ -150,7 +158,10 @@ priv fn heard(move e: ui.InputEvent, lines: Vec<(u64, u64)>, stops: Vec<Vec<(u64
         .Focus => .Send(.Focus { on: true })
         .Blur => .Send(.Focus { on: false })
         .Text { text } => .Send(.Write { text: text.clone() })
-        .Down { clicks, .. } => if clicks >= 3 { .Send(.SelectAll) } else { .Send(.Place { at: nearest(stops[line_at(e.y, first, end) - from], e.x - COMPOSER_PAD), select: m.shift }) }
+        .Down { clicks, .. } => if clicks >= 3 { .Send(.SelectAll) } else {
+            let target = line_at(e.y, first, end)
+            .Send(.Place { at: nearest_on(lines, stops[target - from], target, e.x - COMPOSER_PAD), select: m.shift })
+        }
         .Key { key, .. } => match key {
             .Enter => if m.shift || m.opt { .Send(.Write { text: "\n" }) } else { .Send(.Submit) }
             // It comes as a key only, never as text.
@@ -162,10 +173,10 @@ priv fn heard(move e: ui.InputEvent, lines: Vec<(u64, u64)>, stops: Vec<Vec<(u64
             .Home => .Send(.Go { to: if m.cmd { .Start } else { .LineStart }, select: m.shift })
             .End => .Send(.Go { to: if m.cmd { .End } else { .LineEnd }, select: m.shift })
             .Up => if on == 0 { .Send(.Go { to: .Start, select: m.shift }) } else {
-                .Send(.Place { at: nearest(stops[on - 1 - from], x_at(stops[on - from], d.caret)), select: m.shift })
+                .Send(.Place { at: nearest_on(lines, stops[on - 1 - from], on - 1, x_at(stops[on - from], d.caret)), select: m.shift })
             }
             .Down => if on + 1 >= lines.len() { .Send(.Go { to: .End, select: m.shift }) } else {
-                .Send(.Place { at: nearest(stops[on + 1 - from], x_at(stops[on - from], d.caret)), select: m.shift })
+                .Send(.Place { at: nearest_on(lines, stops[on + 1 - from], on + 1, x_at(stops[on - from], d.caret)), select: m.shift })
             }
             .Escape => if running { .Send(.Cancel) } else { .Pass }
             .Char { ch } => {

@@ -7,7 +7,7 @@ mkdir -p build
 blood check
 
 # One after the other: Blood's store fails now and then when several builds write to it.
-blood test core app tui
+blood test core cli app tui
 blood lint > build/lint.txt 2>&1
 # Findings in dependencies are not ours.
 if grep -E '^(core|cli|app|tui)/' build/lint.txt; then exit 1; fi

@@ -1,0 +1,40 @@
+namespace agentblood.cli.tests
+
+fn ready_pool() -> agents.Pool {
+    let p = agents.Pool.new(agents.Profiles { agents: [agents.Profile { id: "a", name: "A", command: "a" }] })
+    let _ = p.connect("a", "/w")
+    let _ = p.take_orders()
+    p.hear(agents.Heard { agent: 1, events: [
+        .Connected(agents.AgentInfo { name: "A", version: "1", protocol: 2, can: agents.Abilities {} })
+        .Opened { session: "s", cwd: "/w", title: .None, options: Vec.new(), commands: Vec.new() }
+    ] })
+    let _ = p.take_orders()
+    p
+}
+
+test "exit code is non-zero when a prompt fails or the turn stops with an error" {
+    let ok = ready_pool()
+    let _ = ok.prompt(0, "hi")
+    ok.hear(agents.Heard { agent: 1, events: [.Update { session: "s", update: .Accepted { message: "u1", key: .None } }, .Update { session: "s", update: .State(.Idle { stop: .None }) }] })
+    assert agentblood.cli.exit_code(ok, false) == 0
+
+    let rpc_err = ready_pool()
+    let _ = rpc_err.prompt(0, "hi")
+    rpc_err.hear(agents.Heard { agent: 1, events: [.Failed { doing: .Prompt, session: .Some("s"), error: "auth required", sign_in: true }] })
+    assert !rpc_err.open[0].thread.is_running() && agentblood.cli.exit_code(rpc_err, true) == 1
+    assert agentblood.cli.exit_code(rpc_err, false) == 1
+
+    let refused = ready_pool()
+    let _ = refused.prompt(0, "hi")
+    refused.hear(agents.Heard { agent: 1, events: [.Update { session: "s", update: .Accepted { message: "u1", key: .None } }, .Update { session: "s", update: .State(.Idle { stop: .Some("the agent refused") }) }] })
+    assert agentblood.cli.exit_code(refused, false) == 1
+
+    let cancelled = ready_pool()
+    let _ = cancelled.prompt(0, "hi")
+    cancelled.hear(agents.Heard { agent: 1, events: [.Update { session: "s", update: .Accepted { message: "u1", key: .None } }, .Update { session: "s", update: .State(.Idle { stop: .Some("cancelled") }) }] })
+    assert agentblood.cli.exit_code(cancelled, false) == 0
+
+    let gone = ready_pool()
+    gone.hear(agents.Heard { agent: 1, events: [.Disconnected { reason: .None }] })
+    assert agentblood.cli.exit_code(gone, false) == 1
+}

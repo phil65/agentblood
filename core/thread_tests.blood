@@ -177,6 +177,41 @@ test "a diff of two texts" {
 test "a patch loses the lines that name its files" {
     let b = agents.patch_block("a", "Modified", "--- a/a\n+++ b/a\n@@ -1 +1 @@\n-x\n+y\n")
     assert b is .Diff { patch, added, removed, .. } && patch == "@@ -1 +1 @@\n-x\n+y\n" && added == 1 && removed == 1
+    let multi = agents.patch_block("a, b", "Modified", "--- a/a\n+++ b/a\n@@ -1 +1 @@\n-x\n+y\n--- a/b\n+++ b/b\n@@ -1 +1 @@\n-p\n+q\n")
+    assert multi is .Diff { added, removed, .. } && added == 2 && removed == 2
+    let empty = agents.patch_block("empty", "Added", "--- a/empty\n+++ b/empty\n")
+    assert empty is .Diff { added, removed, .. } && added == 0 && removed == 0
+    let comment = agents.patch_block("a.lua", "Modified", "--- a/a.lua\n+++ b/a.lua\n@@ -1 +0,0 @@\n--- comment\n")
+    assert comment is .Diff { added, removed, .. } && added == 0 && removed == 1
+}
+
+test "only the position tells a file name from a change in a patch" {
+    // `-- old` is removed, `++ new` is added; the next file follows.
+    let lines = "--- a/a.sql\n+++ b/a.sql\n@@ -1,2 +1,2 @@\n x\n--- old\n+++ new\n--- a/b\n+++ b/b\n@@ -1 +1 @@\n-p\n+q\n".lines()
+    let names = agents.file_lines(lines)
+    assert [i for i in 0..lines.len() if names[i]] == [0, 1, 6, 7]
+    let b = agents.patch_block("a.sql, b", "Modified", std.text.join(lines, "\n"))
+    assert b is .Diff { added, removed, .. } && added == 2 && removed == 2
+    // The numbers of the hunk are too small, or missing.
+    for head in ["@@ -1,1 +1,1 @@", "@@"] {
+        let less = agents.patch_block("a, b", "Modified", "$head\n-a\n+b\n--- c\n+d\n--- a/b\n+++ b/b\n@@ -1 +1 @@\n-p\n+q\n")
+        assert less is .Diff { added, removed, .. } && added == 3 && removed == 3
+    }
+    // The same with a pair of changes that looks like file names.
+    for head in ["@@ -1,1 +1,1 @@", "@@"] {
+        let less = agents.patch_block("a", "Modified", "$head\n-a\n+b\n--- old\n+++ new\n c\n")
+        assert less is .Diff { added, removed, .. } && added == 2 && removed == 2
+    }
+    // The numbers are too large.
+    for head in ["@@ -1,2 +1,1 @@", "@@ -1,1 +1,3 @@", "@@ -1,9 +1,9 @@"] {
+        for next in ["", "diff --git a/b b/b\n"] {
+            let more = agents.patch_block("a, b", "Modified", "$head\n-x\n+y\n$next--- a/b\n+++ b/b\n@@ -1 +1 @@\n-p\n+q\n")
+            assert more is .Diff { added, removed, .. } && added == 2 && removed == 2
+        }
+    }
+    // A hunk that ends with such a pair, and another one after it.
+    let two = agents.patch_block("a", "Modified", "@@ -1,2 +1,2 @@\n x\n--- old\n+++ new\n@@ -9 +9 @@\n-p\n+q\n")
+    assert two is .Diff { added, removed, .. } && added == 2 && removed == 2
 }
 
 test "the queue sends one prompt per turn, the urgent one first" {

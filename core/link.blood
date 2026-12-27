@@ -458,6 +458,15 @@ priv fn Link.take_questions(mut l: Link, s: str) -> Vec<Question> {
     taken
 }
 
+/// The agent took a question back, so it is answered as cancelled and cleared.
+priv fn Link.cancel_question(mut l: Link, mut c: acp.Client, id: jsonrpc.Id, mut out: Vec<Event>) fails { std.sys.IoError } {
+    if l.questions.find_index(|q| q.id == id) is .Some(i) {
+        let q = l.questions.remove(i) ?? return
+        c.reject(q.id, jsonrpc.RpcError.new(acp.ErrorCode.REQUEST_CANCELLED, "cancelled"))?
+        if q.session.len() > 0 { out.push(.Update { session: q.session.clone(), update: .PermissionGone { request: q.request } }) } else { out.push(.FormGone { request: q.request }) }
+    }
+}
+
 /// What `e` means here, added to `out`.
 pub fn Link.hear(mut l: Link, mut c: acp.Client, e: acp.ClientEvent, mut out: Vec<Event>) fails { std.sys.IoError } {
     l.log_heard(e, mut out)
@@ -475,11 +484,8 @@ pub fn Link.hear(mut l: Link, mut c: acp.Client, e: acp.ClientEvent, mut out: Ve
         .Note(.AuthStatusUpdate(n)) => out.push(.Account(agents.v2.account_of(n.state, n.accounts)))
         .Note(.QuotaStatusUpdate(n)) => out.push(.Quota(agents.v2.quota_of(n.pools)))
         // The agent does not want to know any more.
-        .Note(.CancelRequest(n)) => if l.questions.find_index(|q| q.id == n.request_id) is .Some(i) {
-            let q = l.questions.remove(i) ?? return
-            c.reject(q.id, jsonrpc.RpcError.new(acp.ErrorCode.REQUEST_CANCELLED, "cancelled"))?
-            if q.session.len() > 0 { out.push(.Update { session: q.session.clone(), update: .PermissionGone { request: q.request } }) } else { out.push(.FormGone { request: q.request }) }
-        }
+        .Note(.CancelRequest(n)) => l.cancel_question(mut c, n.request_id, mut out)?
+        .V1Note(.CancelRequest(n)) => l.cancel_question(mut c, n.request_id, mut out)?
         .Call { id, call: .ElicitationCreate(r) } => {
             l.asked += 1
             let s = match r.kind {
@@ -533,6 +539,7 @@ priv fn Link.log_heard(l: Link, e: acp.ClientEvent, mut out: Vec<Event>) {
         .Note(.QuotaStatusUpdate(n)) => l.note(.Got, "quota/status_update ${std.json.encode(n)}", mut out)
         .Note(.ElicitationComplete(n)) => l.note(.Got, "elicitation/complete ${std.json.encode(n)}", mut out)
         .Note(.CancelRequest(n)) => l.note(.Got, "$$/cancel_request ${told(n.request_id)}", mut out)
+        .V1Note(.CancelRequest(n)) => l.note(.Got, "$$/cancel_request ${told(n.request_id)}", mut out)
         .Note(.Ext { method, params }) => l.note(.Got, "$method ${std.json.encode(params)}", mut out)
         .V1Note(.Update(n)) => l.note(.Got, "session/update ${std.json.encode(n)}", mut out)
         .Call { id, call: .RequestPermission(r) } => l.note(.Got, "session/request_permission ${told(id)} ${std.json.encode(r)}", mut out)
