@@ -88,6 +88,16 @@ test "code is broken where the line ends" {
     assert lines.len() == 3
 }
 
+test "changed lines that look like file names have the color of a change" {
+    let patch = "@@ -1,2 +1,2 @@\n a\n--- old\n+++ new\n--- a/b\n+++ b/b\n@@ -1 +1 @@\n-p\n+q\n"
+    let names = agentblood.name_starts(patch)
+    let k = agentblood.ink()
+    let got = [agentblood.diff_color(names, l.0, patch[l.0..l.1].clone()) for l in agentblood.code_lines(patch, 100.0, 1.0)]
+    let want = [k.accent, k.muted, k.bad, k.good, k.muted, k.muted, k.accent, k.bad, k.good, k.muted]
+    assert got.len() == want.len()
+    for i in 0..want.len() { assert got[i].r == want[i].r && got[i].g == want[i].g && got[i].b == want[i].b }
+}
+
 test "the composer writes, sends and queues" {
     let s = agentblood.demo("chat")
     s.on(.Write { text: "Thanks" })

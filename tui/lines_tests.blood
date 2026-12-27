@@ -22,6 +22,16 @@ test "a diff numbers its lines on both sides" {
     assert multi[3] == "--- a/b" && multi[4] == "+++ b/b"
 }
 
+test "changed lines that look like file names are changes" {
+    let patch = "@@ -10,3 +10,3 @@\n a\n--- old note\n+++ new note\n b\n"
+    let t = plain(agentblood.tui.changes("a.sql", patch, 60, theme())).split("\n")
+    assert t[2].trim_view() == "11     - -- old note" && t[3].trim_view() == "11 + ++ new note"
+    assert t[4].trim_view() == "12  12   b"
+    let s = plain(agentblood.tui.changes("a.sql", patch, 60, theme(), agentblood.tui.Sides { split: true })).split("\n")
+    assert s.len() == 4 && s[2].contains("11 -- old note") && s[2].contains("│ 11 ++ new note")
+    assert s[3].starts_with(" 12 b") && s[3].contains("│ 12 b")
+}
+
 test "of long output the end is shown" {
     let all = std.text.join(["n$i" for i in 0..1000], "\n")
     let end = agentblood.tui.code(all, "", 40, true, theme())

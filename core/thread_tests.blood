@@ -185,6 +185,20 @@ test "a patch loses the lines that name its files" {
     assert comment is .Diff { added, removed, .. } && added == 0 && removed == 1
 }
 
+test "only the position tells a file name from a change in a patch" {
+    // `-- old` is removed, `++ new` is added; the next file follows.
+    let lines = "--- a/a.sql\n+++ b/a.sql\n@@ -1,2 +1,2 @@\n x\n--- old\n+++ new\n--- a/b\n+++ b/b\n@@ -1 +1 @@\n-p\n+q\n".lines()
+    let names = agents.file_lines(lines)
+    assert [i for i in 0..lines.len() if names[i]] == [0, 1, 6, 7]
+    let b = agents.patch_block("a.sql, b", "Modified", std.text.join(lines, "\n"))
+    assert b is .Diff { added, removed, .. } && added == 2 && removed == 2
+    // The numbers of the hunk are too small, or missing.
+    for head in ["@@ -1,1 +1,1 @@", "@@"] {
+        let less = agents.patch_block("a, b", "Modified", "$head\n-a\n+b\n--- c\n+d\n--- a/b\n+++ b/b\n@@ -1 +1 @@\n-p\n+q\n")
+        assert less is .Diff { added, removed, .. } && added == 3 && removed == 3
+    }
+}
+
 test "the queue sends one prompt per turn, the urgent one first" {
     let q = agents.Queue.new()
     let _ = q.add(agents.Prompt.of("a"))

@@ -18,7 +18,8 @@ fn code_advance(mut v: ui.View<Msg>) -> f32 { v.measure_text("MMMMMMMMMM", ui.Fo
 /// The most lines of code that are drawn; a tool may well print a million.
 const MOST_LINES: u64 = 400
 
-fn code_block(mut v: ui.View<Msg>, key: str, text: str, width: f32, bg: ui.Color, color: |str| -> ui.Color) {
+/// `color` gets a line, and at which byte of `text` it starts.
+fn code_block(mut v: ui.View<Msg>, key: str, text: str, width: f32, bg: ui.Color, color: |u64, str| -> ui.Color) {
     let advance = code_advance(mut v)
     let lines = code_lines(text, width - 24.0, advance)
     let n = std.num.min(lines.len(), MOST_LINES)
@@ -28,7 +29,7 @@ fn code_block(mut v: ui.View<Msg>, key: str, text: str, width: f32, bg: ui.Color
         for i in 0..n {
             let (a, b) = lines[i]
             let s = text[a..b].clone()
-            line(mut v, s, 12.0, 8.0 + i.to_f32() * CODE_LINE, width - 12.0, CODE_LINE, f, color(s))
+            line(mut v, s, 12.0, 8.0 + i.to_f32() * CODE_LINE, width - 12.0, CODE_LINE, f, color(a, s))
         }
     }
     if lines.len() > n {
@@ -53,7 +54,7 @@ fn prose(mut v: ui.View<Msg>, key: str, text: str, width: f32, color: ui.Color) 
 priv fn para(mut v: ui.View<Msg>, p: agents.Para, width: f32, color: ui.Color, k: Ink) {
     match p.kind {
         .Rule => v.rect("rule", ui.Box { h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(k.line) }) })
-        .Code => code_block(mut v, "code", p.code, width, k.side, |_s| k.text)
+        .Code => code_block(mut v, "code", p.code, width, k.side, |_at, _s| k.text)
         .Text | .Heading { .. } => {
             let pt = if p.kind is .Heading { level } { if level == 1 { 20.0 } else if level == 2 { 17.0 } else { 15.0 } } else { BODY }
             let high = if p.kind is .Heading { .. } { pt * 1.45 } else { LINE }

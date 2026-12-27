@@ -11,11 +11,6 @@ pub fn pretty(v: std.json.Value) -> str {
     std.json.format_pretty(raw) catch { std.json.Bad { .. } => raw }
 }
 
-/// Whether `line` is a unified-diff file header (`--- ...` or `+++ ...`).
-pub fn is_diff_header(line: str) -> bool {
-    line.starts_with("+++ ") || line.starts_with("--- ") || line.starts_with("+++\t") || line.starts_with("---\t")
-}
-
 /// How many lines a hunk range such as `-12,3` or `+1` covers.
 priv fn hunk_count(part: str) -> u64 {
     let comma = std.text.find_byte_from(part, 0, |b| b == ',')
@@ -34,46 +29,45 @@ priv fn hunk_counts(line: str) -> Option<(u64, u64)> {
     .Some((hunk_count(parts[1]), hunk_count(parts[2])))
 }
 
+/// Whether `line` starts like `--- a/x` or `+++ b/x`, by `mark`.
+priv fn is_named(line: str, mark: str) -> bool { line.starts_with("$mark ") || line.starts_with("$mark\t") }
+
+/// Which lines of a unified diff name its files. How they start does not tell: without a `-- note`
+/// there is a `--- note` in the diff. So only a pair after what the `@@` line counted is one.
+pub fn file_lines(lines: Vec<str>) -> Vec<bool> {
+    let out: Vec<bool> = Vec.new()
+    // What is left of the hunk.
+    let old: u64 = 0
+    let new: u64 = 0
+    for i in 0..lines.len() {
+        let l = lines[i]
+        let first = is_named(l, "---") && i + 1 < lines.len() && is_named(lines[i + 1], "+++")
+        let second = is_named(l, "+++") && i > 0 && out[i - 1] && is_named(lines[i - 1], "---")
+        out.push(old == 0 && new == 0 && (first || second))
+        if l.starts_with("@@") {
+            let (o, n) = hunk_counts(l) ?? (0, 0)
+            old = o
+            new = n
+        } else if !l.starts_with("\\") {
+            if !l.starts_with("+") && old > 0 { old -= 1 }
+            if !l.starts_with("-") && new > 0 { new -= 1 }
+        }
+    }
+    out
+}
+
 /// A [[Block.Diff]] from a unified diff, without the lines before its first hunk.
 pub fn patch_block(path: str, how: str, patch: str) -> Block {
     let lines = patch.lines()
     let from: u64 = 0
-    let has_hunk = for i in 0..lines.len() {
-        if lines[i].starts_with("@@") {
-            from = i
-            break true
-        }
-    } else { false }
+    for i in 0..lines.len() { if lines[i].starts_with("@@") { from = i; break } }
+    let names = file_lines(lines)
     let added: u64 = 0
     let removed: u64 = 0
     let kept = ""
-    let in_hunk = false
-    let exact = false
-    let old_left: u64 = 0
-    let new_left: u64 = 0
     for i in from..lines.len() {
         let l = lines[i]
-        if l.starts_with("@@") {
-            in_hunk = true
-            if hunk_counts(l) is .Some((o, n)) {
-                old_left = o
-                new_left = n
-                exact = true
-            } else { exact = false }
-        } else if in_hunk && exact {
-            if old_left == 0 && new_left == 0 { in_hunk = false } else if l.starts_with("+") {
-                added += 1
-                if new_left > 0 { new_left -= 1 }
-            } else if l.starts_with("-") {
-                removed += 1
-                if old_left > 0 { old_left -= 1 }
-            } else if !l.starts_with("\\") {
-                if old_left > 0 { old_left -= 1 }
-                if new_left > 0 { new_left -= 1 }
-            }
-        } else if (!has_hunk || in_hunk) && !is_diff_header(l) {
-            if l.starts_with("+") { added += 1 } else if l.starts_with("-") { removed += 1 }
-        }
+        if !names[i] { if l.starts_with("+") { added += 1 } else if l.starts_with("-") { removed += 1 } }
         kept.push(l)
         kept.push("\n")
     }

@@ -101,6 +101,25 @@ priv fn head(mut v: ui.View<Msg>, key: str, mark: ui.Color, verb: str, detail: s
 /// A title in one line, without the marks that some agents put around commands.
 fn plain(title: str) -> str { agents.first_line(title.replace("`", ""), 80) }
 
+/// Where the lines of a diff start that name its files.
+fn name_starts(patch: str) -> Vec<u64> {
+    let lines = patch.split("\n")
+    let names = agents.file_lines(lines)
+    let out: Vec<u64> = Vec.new()
+    let at: u64 = 0
+    for i in 0..lines.len() {
+        if names[i] { out.push(at) }
+        at += lines[i].len() + 1
+    }
+    out
+}
+
+/// The color of the line of a diff that starts at `at`; `names` is from [[name_starts]].
+fn diff_color(names: Vec<u64>, at: u64, line: str) -> ui.Color {
+    let k = ink()
+    if names.contains(at) { k.muted } else if line.starts_with("+") { k.good } else if line.starts_with("-") { k.bad } else if line.starts_with("@@") { k.accent } else { k.muted }
+}
+
 priv fn tool(mut v: ui.View<Msg>, s: State, of: agents.Thread, t: agents.Tool, width: f32) {
     let k = ink()
     let key = "t:${t.id}"
@@ -123,10 +142,11 @@ priv fn tool(mut v: ui.View<Msg>, s: State, of: agents.Thread, t: agents.Tool, w
                     .Text(x) => prose(mut v, "text", x, w, k.muted)
                     .Diff { path, patch, .. } => {
                         v.text("path", path, v.style(words(SMALL, ui.FACE_MEDIUM, k.muted)))
-                        code_block(mut v, "diff", patch, w, k.side, |x| if agents.is_diff_header(x) { k.muted } else if x.starts_with("+") { k.good } else if x.starts_with("-") { k.bad } else if x.starts_with("@@") { k.accent } else { k.muted })
+                        let names = name_starts(patch)
+                        code_block(mut v, "diff", patch, w, k.side, |at, x| diff_color(names, at, x))
                     }
                     .Terminal { id } => if of.shell(id) is .Some(x) {
-                        code_block(mut v, "terminal", x.text(), w, k.side, |_s| k.text)
+                        code_block(mut v, "terminal", x.text(), w, k.side, |_at, _s| k.text)
                         if x.ended is .Some(how) { v.text("ended", how, v.style(words(SMALL, ui.FACE_REGULAR, k.faint))) }
                     }
                     .Session { id } => v.text("session", "Subagent $id", v.style(words(SMALL, ui.FACE_REGULAR, k.faint)))
@@ -135,7 +155,7 @@ priv fn tool(mut v: ui.View<Msg>, s: State, of: agents.Thread, t: agents.Tool, w
                 }
             }
         }
-        if t.input is .Some(x) && t.blocks.len() == 0 { code_block(mut v, "input", x, w, k.side, |_s| k.muted) }
-        if t.output is .Some(x) && t.blocks.len() == 0 { code_block(mut v, "output", x, w, k.side, |_s| k.text) }
+        if t.input is .Some(x) && t.blocks.len() == 0 { code_block(mut v, "input", x, w, k.side, |_at, _s| k.muted) }
+        if t.output is .Some(x) && t.blocks.len() == 0 { code_block(mut v, "output", x, w, k.side, |_at, _s| k.text) }
     }
 }
