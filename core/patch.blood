@@ -33,27 +33,46 @@ priv fn hunk_counts(line: str) -> Option<(u64, u64)> {
 priv fn is_named(line: str, mark: str) -> bool { line.starts_with("$mark ") || line.starts_with("$mark\t") }
 
 /// Which lines of a unified diff name its files. How they start does not tell: without a `-- note`
-/// there is a `--- note` in the diff. So only a pair after what the `@@` line counted is one.
+/// there is a `--- note` in the diff. So a pair is one after what the `@@` line counted. Counts
+/// written by hand can be wrong: then what follows the pair tells, a `@@` or more of the hunk.
 pub fn file_lines(lines: Vec<str>) -> Vec<bool> {
     let out: Vec<bool> = Vec.new()
     // What is left of the hunk.
     let old: u64 = 0
     let new: u64 = 0
+    let had_hunk = false
     for i in 0..lines.len() {
         let l = lines[i]
-        let first = is_named(l, "---") && i + 1 < lines.len() && is_named(lines[i + 1], "+++")
+        let after = if i + 2 < lines.len() { lines[i + 2].clone() } else { "" }
+        let pair = is_named(l, "---") && i + 1 < lines.len() && is_named(lines[i + 1], "+++")
+        let first = pair && if old == 0 && new == 0 {
+            !had_hunk || !is_change_or_context(after)
+        } else {
+            // With one line left on both sides the pair is what the hunk ends with.
+            after.starts_with("@@") && !(old == 1 && new == 1)
+        }
         let second = is_named(l, "+++") && i > 0 && out[i - 1] && is_named(lines[i - 1], "---")
-        out.push(old == 0 && new == 0 && (first || second))
-        if l.starts_with("@@") {
+        out.push(first || second)
+        if first || second || l.starts_with("diff ") {
+            old = 0
+            new = 0
+            had_hunk = false
+        } else if l.starts_with("@@") {
             let (o, n) = hunk_counts(l) ?? (0, 0)
             old = o
             new = n
+            had_hunk = true
         } else if !l.starts_with("\\") {
             if !l.starts_with("+") && old > 0 { old -= 1 }
             if !l.starts_with("-") && new > 0 { new -= 1 }
         }
     }
     out
+}
+
+/// Whether `line` looks like one inside of a hunk.
+priv fn is_change_or_context(line: str) -> bool {
+    line.starts_with(" ") || line.starts_with("-") || line.starts_with("+") || line.starts_with("\\")
 }
 
 /// A [[Block.Diff]] from a unified diff, without the lines before its first hunk.

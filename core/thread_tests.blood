@@ -197,6 +197,21 @@ test "only the position tells a file name from a change in a patch" {
         let less = agents.patch_block("a, b", "Modified", "$head\n-a\n+b\n--- c\n+d\n--- a/b\n+++ b/b\n@@ -1 +1 @@\n-p\n+q\n")
         assert less is .Diff { added, removed, .. } && added == 3 && removed == 3
     }
+    // The same with a pair of changes that looks like file names.
+    for head in ["@@ -1,1 +1,1 @@", "@@"] {
+        let less = agents.patch_block("a", "Modified", "$head\n-a\n+b\n--- old\n+++ new\n c\n")
+        assert less is .Diff { added, removed, .. } && added == 2 && removed == 2
+    }
+    // The numbers are too large.
+    for head in ["@@ -1,2 +1,1 @@", "@@ -1,1 +1,3 @@", "@@ -1,9 +1,9 @@"] {
+        for next in ["", "diff --git a/b b/b\n"] {
+            let more = agents.patch_block("a, b", "Modified", "$head\n-x\n+y\n$next--- a/b\n+++ b/b\n@@ -1 +1 @@\n-p\n+q\n")
+            assert more is .Diff { added, removed, .. } && added == 2 && removed == 2
+        }
+    }
+    // A hunk that ends with such a pair, and another one after it.
+    let two = agents.patch_block("a", "Modified", "@@ -1,2 +1,2 @@\n x\n--- old\n+++ new\n@@ -9 +9 @@\n-p\n+q\n")
+    assert two is .Diff { added, removed, .. } && added == 2 && removed == 2
 }
 
 test "the queue sends one prompt per turn, the urgent one first" {
