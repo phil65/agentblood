@@ -19,6 +19,9 @@ Desktop and terminal client for ACP agents in Blood. Read `docs/architecture.md`
 
 ## Specs
 
+`.repodeck.toml` has the upstreams with their pins (`[[watch]]`) and the recurring jobs with their steps
+(`[[tasks]]`, e.g. `sync-blood`): look there before a sync.
+
 | Spec | URL | Targets | Code | Update check |
 |---|---|---|---|---|
 | Agent Client Protocol | https://agentclientprotocol.com | v1 and v2, through `acp-blood` | `core/convert.blood`, `core/convert_v1.blood`, `core/link.blood` | releases of agentclientprotocol/agent-client-protocol |
