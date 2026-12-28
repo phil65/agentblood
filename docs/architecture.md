@@ -62,13 +62,13 @@ browser gets the rows that have changed as JSON over a WebSocket, so the page is
 One task waits for all of them (`std.sys.Poll`). Those who are slow miss pictures, not what is on them. `Door.answer`
 decides who may come in, from the head of a request alone.
 
-## What Blood 0.0.23 makes us do
+## What Blood 0.0.25 makes us do
 
 | | |
 |---|---|
 | `ui` does not build on Linux as a dependency ([#229](https://github.com/anomalyco/blood/issues/229)) | It is a workspace member, `tools/vendor-ui.sh`. `tui`, `terminal` and `vt` share parts with it, so they are too. |
 | `ui`'s multi-line editor takes no input from a program | Own composer: `draft.blood`, `composer.blood`. |
-| `mermaid` draws with characters only after 0.0.23 | It is taken from a commit. |
+| `mermaid` draws with characters only after 0.0.25 | `tools/vendor-ui.sh` takes it from a commit. |
 | `tui` has no hyperlinks yet | Links are clicked in the program, and their target is written out. |
 | `tui` follows the terminal's background only when told to | `Runtime.set_ground_follow`. |
 | Text has one look per piece | Own line breaking: `prose.blood`. |

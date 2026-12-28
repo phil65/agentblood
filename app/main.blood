@@ -125,7 +125,7 @@ priv fn run(o: Options) -> u8
         std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots
         std.tasks.Tasks, http.HostLookup, ui.WindowHost, Bell
     }
-    fails { std.sys.IoError, agents.ProfileError }
+    fails { agents.ProfileError }
 {
     if o.shot is .Some(path) { return if picture(o.demo ?? "chat", path, o.w, o.h) { 0 } else { 2 } }
     let s = if o.demo is .Some(d) { demo(d) } else { State.new(agents.Pool.new(agents.Settings.present()?), o.cwd) }
@@ -165,7 +165,6 @@ pub fn main() -> u8 {
             return 2
         }
         try { run(o)? } catch {
-            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$path: $kind"); 1 }
             agents.ProfileError.Broken { path, why } => { std.sys.Stdio.eprintln("$path: $why"); 1 }
         }
     }

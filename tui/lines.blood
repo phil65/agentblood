@@ -224,7 +224,7 @@ pub fn code(text: str, lang: str, width: u64, tail: bool, th: tui.Theme) -> Vec<
     let to = std.num.min(all.len(), from + MOST_LINES)
     if from > 0 { out.push(one("… $from lines before", pen(th.faint))) }
     let lexer = syntax.start(lang)
-    for i in from..to { for l in colored(mut lexer, all[i], less(width, 1), th) { out.push(Line { background: th.raised, ..l }) } }
+    for i in from..to { for l in colored(mut lexer, all[i], less(width, 1), th) { out.push(Line { background: th.raised, ..l.clone() }) } }
     if to < all.len() { out.push(one("… ${all.len() - to} more lines", pen(th.faint))) }
     edge(move out, bit(" ", tui.Style {}))
 }
