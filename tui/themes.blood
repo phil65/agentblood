@@ -40,11 +40,11 @@ priv fn palette(name: str) -> Option<Palette> {
     }
 }
 
-fn ink(c: u32) -> tui.InkPen { tui.InkPen { foreground: tui.Color.hex(c) } }
+fn ink(c: u32) -> tui.InkPen { tui.InkPen { foreground: ui.tokens.PackedColor.hex(c) } }
 
 /// What is behind the text. A theme that follows the terminal leaves it to that, but colours can only be mixed
 /// with one that is known.
-pub fn ground(th: tui.Theme) -> tui.Color {
+pub fn ground(th: tui.Theme) -> ui.tokens.PackedColor {
     if !th.base.is_default() { return th.base }
     if th.mode is .Light { tui.Theme.light(th.depth).base } else { tui.Theme.dark(th.depth).base }
 }
@@ -56,8 +56,8 @@ pub fn themed(name: str, own: tui.Theme) -> tui.Theme {
     let .Some(p) = palette(name) else { return own.clone() }
     if !(own.depth is .Truecolor) { return if p.dark { tui.Theme.dark(own.depth) } else { tui.Theme.light(own.depth) } }
     tui.Theme {
-        sunken: tui.Color.hex(p.sunken), base: tui.Color.hex(p.base), raised: tui.Color.hex(p.raised), overlay: tui.Color.hex(p.overlay), selected: tui.Color.hex(p.selected)
+        sunken: ui.tokens.PackedColor.hex(p.sunken), base: ui.tokens.PackedColor.hex(p.base), raised: ui.tokens.PackedColor.hex(p.raised), overlay: ui.tokens.PackedColor.hex(p.overlay), selected: ui.tokens.PackedColor.hex(p.selected)
         text: ink(p.text), title: ink(p.text), quiet: ink(p.quiet), faint: ink(p.faint), accent: ink(p.accent), link: ink(p.link), ok: ink(p.ok), warn: ink(p.warn)
-        danger: ink(p.danger), border: tui.Color.hex(p.faint), border_focus: tui.Color.hex(p.accent), depth: own.depth, mode: if p.dark { .Dark } else { .Light }
+        danger: ink(p.danger), border: ui.tokens.PackedColor.hex(p.faint), border_focus: ui.tokens.PackedColor.hex(p.accent), depth: own.depth, mode: if p.dark { .Dark } else { .Light }
     }
 }

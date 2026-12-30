@@ -139,7 +139,7 @@ pub fn State.paste_form(mut s: State, text: str) {
     s.filling = .Some(w)
 }
 
-priv fn Filling.spot(w: Filling, th: tui.Theme, move bits: Vec<Bit>, k: u64) -> Line { Line { bits, background: if k == w.at { th.selected } else { tui.Color {} }, on: .Some(.Spot { at: k }) } }
+priv fn Filling.spot(w: Filling, th: tui.Theme, move bits: Vec<Bit>, k: u64) -> Line { Line { bits, background: if k == w.at { th.selected } else { ui.tokens.PackedColor.default() }, on: .Some(.Spot { at: k }) } }
 
 /// The form as lines, and the one the keyboard is on.
 pub fn Filling.lines(w: Filling, width: u64, th: tui.Theme) -> (Vec<Line>, u64) {

@@ -168,11 +168,11 @@ priv fn State.block_svg(s: State, key: str) -> Vec<u8> {
 }
 
 /// A colour for the web.
-priv fn web(c: tui.Color, other: tui.Color) -> str {
+priv fn web(c: ui.tokens.PackedColor, other: ui.tokens.PackedColor) -> str {
     let x = if c.is_default() { other } else { c }
     let digits = "0123456789abcdef"
     let out = "#"
-    let n = if x.to_term() is .Rgb { r, g, b } { r.to_u32() * 65536 + g.to_u32() * 256 + b.to_u32() } else { 0x808080 }
+    let n = if terminal.unpack_color(x.raw()) is .Rgb { r, g, b } { r.to_u32() * 65536 + g.to_u32() * 256 + b.to_u32() } else { 0x808080 }
     for i in 0..6 {
         let d = (n >> ((5 - i) * 4).to_u32() & 15).to_u64()
         out.push(digits[d..d + 1])
@@ -287,7 +287,7 @@ fn columns(text: str, from: u64, to: u64) -> str {
 }
 
 /// A line with the columns from `from` to `to` on another ground.
-pub fn picked_line(l: Line, from: u64, to: u64, ground: tui.Color) -> Line {
+pub fn picked_line(l: Line, from: u64, to: u64, ground: ui.tokens.PackedColor) -> Line {
     let bits: Vec<Bit> = Vec.new()
     let x: u64 = 0
     for b in l.bits {

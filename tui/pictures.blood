@@ -32,7 +32,7 @@ priv fn digest(data: Vec<u8>) -> u64 {
 }
 
 /// `data` as lines no wider than `width`; `.None` when it cannot be read or must not be drawn.
-pub fn Album.lines(mut a: Album, data: Vec<u8>, width: u64, ground: tui.Color) -> Option<Vec<Line>> {
+pub fn Album.lines(mut a: Album, data: Vec<u8>, width: u64, ground: ui.tokens.PackedColor) -> Option<Vec<Line>> {
     if a.way is .Off || data.len() == 0 { return .None }
     let d = digest(data)
     if a.shots.find(|s| s.digest == d && s.len == data.len() && s.width == width && s.way == a.way) is .Some(s) { return .Some(s.lines.clone()) }
@@ -55,7 +55,7 @@ fn room(w: u64, h: u64, width: u64) -> (u64, u64) {
     (std.num.min(std.num.max(MOST_ROWS * 2 * w / std.num.max(h, 1), 1), width), MOST_ROWS)
 }
 
-priv fn blocks(i: image.Image, cols: u64, rows: u64, ground: tui.Color) -> Option<Vec<Line>> {
+priv fn blocks(i: image.Image, cols: u64, rows: u64, ground: ui.tokens.PackedColor) -> Option<Vec<Line>> {
     let small: Option<image.Image> = try image.resample(i, cols.to_u32(), (rows * 2).to_u32(), .Box)
     let .Some(s) = small else { return .None }
     let out: Vec<Line> = Vec.new()
@@ -72,9 +72,9 @@ priv fn blocks(i: image.Image, cols: u64, rows: u64, ground: tui.Color) -> Optio
     .Some(out)
 }
 
-priv fn pixel(i: image.Image, x: u64, y: u64, ground: tui.Color) -> tui.Color {
+priv fn pixel(i: image.Image, x: u64, y: u64, ground: ui.tokens.PackedColor) -> ui.tokens.PackedColor {
     let at = (y * i.w.to_u64() + x) * 4
-    tui.Color.tint(ground, tui.Color.rgb(i.pixels[at], i.pixels[at + 1], i.pixels[at + 2]), i.pixels[at + 3])
+    ui.tokens.PackedColor.tint(ground, ui.tokens.PackedColor.rgb(i.pixels[at], i.pixels[at + 1], i.pixels[at + 2]), i.pixels[at + 3])
 }
 
 /// The marks by which kitty finds the row of a cell. Its columns follow from the cell before.
@@ -94,7 +94,7 @@ priv fn Album.behind(mut a: Album, i: image.Image, cols: u64, rows: u64) -> Opti
     let id = a.next
     a.next += 1
     a.jobs.push(.Picture { id, png: p, cols, rows })
-    let ink = tui.Style { foreground: tui.Color.rgb((id >> 16 & 255).to_u8(), (id >> 8 & 255).to_u8(), (id & 255).to_u8()) }
+    let ink = tui.Style { foreground: ui.tokens.PackedColor.rgb((id >> 16 & 255).to_u8(), (id >> 8 & 255).to_u8(), (id & 255).to_u8()) }
     let out: Vec<Line> = Vec.new()
     for y in 0..rows {
         let row = std.text.from_scalar(ROW_MARKS[y])

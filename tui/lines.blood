@@ -15,7 +15,7 @@ pub struct Bit {
 pub struct Line {
     pub bits: Vec<Bit> = Vec.new()
     /// Up to the right edge.
-    pub background: tui.Color = tui.Color {}
+    pub background: ui.tokens.PackedColor = ui.tokens.PackedColor.default()
     /// What a click does.
     pub on: Option<Msg> = .None
 }
@@ -349,7 +349,7 @@ priv fn beside(path: str, all: Vec<str>, width: u64, wrap: bool, th: tui.Theme) 
         for k in 0..std.num.max(gone.len(), come.len()) {
             let a: Half = if k < gone.len() { Half { number: gone[k].number, lines: gone[k].lines.clone() } } else { Half { number: .None, lines: Vec.new() } }
             let b: Half = if k < come.len() { Half { number: come[k].number, lines: come[k].lines.clone() } } else { Half { number: .None, lines: Vec.new() } }
-            both(mut out, a, b, half, digits, tui.Color.tint(ground(th), th.danger.foreground, 36), tui.Color.tint(ground(th), th.ok.foreground, 36), th)
+            both(mut out, a, b, half, digits, ui.tokens.PackedColor.tint(ground(th), th.danger.foreground, 36), ui.tokens.PackedColor.tint(ground(th), th.ok.foreground, 36), th)
         }
         gone.clear()
         come.clear()
@@ -370,7 +370,7 @@ priv fn beside(path: str, all: Vec<str>, width: u64, wrap: bool, th: tui.Theme) 
         let rest = if sign == " " && l.len() > 0 { l[1..l.len()].clone() } else { l.clone() }
         let _ = colored(mut before, rest, room - 1, th)
         let same = cut(colored(mut after, rest, room - 1, th), wrap, th)
-        both(mut out, Half { number: .Some(old), lines: same.clone() }, Half { number: .Some(new), lines: same.clone() }, half, digits, tui.Color {}, tui.Color {}, th)
+        both(mut out, Half { number: .Some(old), lines: same.clone() }, Half { number: .Some(new), lines: same.clone() }, half, digits, ui.tokens.PackedColor.default(), ui.tokens.PackedColor.default(), th)
         old += 1
         new += 1
     }
@@ -379,7 +379,7 @@ priv fn beside(path: str, all: Vec<str>, width: u64, wrap: bool, th: tui.Theme) 
 }
 
 /// Puts two halves on lines, as many as the longer one needs.
-priv fn both(mut out: Vec<Line>, a: Half, b: Half, half: u64, digits: u64, left: tui.Color, right: tui.Color, th: tui.Theme) {
+priv fn both(mut out: Vec<Line>, a: Half, b: Half, half: u64, digits: u64, left: ui.tokens.PackedColor, right: ui.tokens.PackedColor, th: tui.Theme) {
     for k in 0..std.num.max(std.num.max(a.lines.len(), b.lines.len()), 1) {
         let bits: Vec<Bit> = Vec.new()
         for side in 0..2 {
@@ -428,9 +428,9 @@ pub fn changes(path: str, patch: str, width: u64, th: tui.Theme, sides: Sides = 
         let rest = if l.len() > 0 && (sign == "+" || sign == "-" || sign == " ") { l[1..l.len()].clone() } else { l.clone() }
         let blank = std.text.repeat(" ", digits)
         let (numbers, ink, back) = match sign {
-            "+" => ("$blank ${padded(new, digits)}", th.ok, tui.Color.tint(ground(th), th.ok.foreground, 36))
-            "-" => ("${padded(old, digits)} $blank", th.danger, tui.Color.tint(ground(th), th.danger.foreground, 36))
-            _ => ("${padded(old, digits)} ${padded(new, digits)}", th.faint, tui.Color {})
+            "+" => ("$blank ${padded(new, digits)}", th.ok, ui.tokens.PackedColor.tint(ground(th), th.ok.foreground, 36))
+            "-" => ("${padded(old, digits)} $blank", th.danger, ui.tokens.PackedColor.tint(ground(th), th.danger.foreground, 36))
+            _ => ("${padded(old, digits)} ${padded(new, digits)}", th.faint, ui.tokens.PackedColor.default())
         }
         if sign != "+" { old += 1 }
         if sign != "-" { new += 1 }

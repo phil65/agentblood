@@ -7,7 +7,9 @@ Package {
     ffi: Ffi { symbols: ["blood_ui_post_event"] }
     deps: [
         Dep { name: "agents", source: .Path { path: "../core" }, allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
-        Dep { name: "ui", source: .Path { path: "../pkg/ui" }, allow_ffi: true }
-        Dep { name: "ui.app", source: .Path { path: "../pkg/ui/app" }, allow_ffi: true }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]
 }

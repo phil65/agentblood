@@ -429,7 +429,7 @@ test "a setting is changed, kept and seen" {
 
 test "changes are coloured on a terminal that keeps its own background" {
     let th = tui.Theme.dark(.Truecolor)
-    th.base = tui.Color {}
+    th.base = ui.tokens.PackedColor.default()
     let patch = "@@ -1,2 +1,2 @@\n a\n-old\n+new\n"
     assert agentblood.tui.changes("x.txt", patch, 80, th, agentblood.tui.Sides { split: false, wrap: false }).any(|l| !l.background.is_default())
     assert agentblood.tui.changes("x.txt", patch, 80, th, agentblood.tui.Sides { split: true, wrap: false }).any(|l| l.bits.any(|b| b.text.contains("old") && !b.style.background.is_default()))
@@ -451,14 +451,14 @@ test "a picture takes two pixels for a cell" {
     let i = image.Image { w: 2, h: 2, pixels: [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255] }
     let png = image.png_encode(i)?
     let a = agentblood.tui.Album.new()
-    let .Some(lines) = a.lines(png, 40, tui.Color.hex(0)) else { assert false; return }
-    assert lines.len() == 1 && lines[0].bits.len() == 2 && lines[0].bits[0].style.foreground == tui.Color.rgb(255, 0, 0) && lines[0].bits[0].style.background == tui.Color.rgb(0, 0, 255)
+    let .Some(lines) = a.lines(png, 40, ui.tokens.PackedColor.hex(0)) else { assert false; return }
+    assert lines.len() == 1 && lines[0].bits.len() == 2 && lines[0].bits[0].style.foreground == ui.tokens.PackedColor.rgb(255, 0, 0) && lines[0].bits[0].style.background == ui.tokens.PackedColor.rgb(0, 0, 255)
     a.way = .Kitty
-    let .Some(cells) = a.lines(png, 40, tui.Color.hex(0)) else { assert false; return }
+    let .Some(cells) = a.lines(png, 40, ui.tokens.PackedColor.hex(0)) else { assert false; return }
     assert cells.len() == 1 && cells[0].width() == 2 && a.jobs[0] is .Picture { id: 1, cols: 2, rows: 1, .. }
     // It is given to the terminal once.
-    let _ = a.lines(png, 40, tui.Color.hex(0))
-    assert a.jobs.len() == 1 && a.lines(std.bytes.of_str("no picture").view_of().to_vec(), 40, tui.Color.hex(0)).is_none()
+    let _ = a.lines(png, 40, ui.tokens.PackedColor.hex(0))
+    assert a.jobs.len() == 1 && a.lines(std.bytes.of_str("no picture").view_of().to_vec(), 40, ui.tokens.PackedColor.hex(0)).is_none()
 }
 
 test "a diagram is drawn when it is whole, and turned over with a key" {
