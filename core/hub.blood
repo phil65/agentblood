@@ -42,7 +42,7 @@ priv fn drop_job(move j: Job) {
 pub fn hub(orders: std.sync.Channel<Order>, out: std.sync.Sink<Heard>, env: Vec<(str, str)>, logs: str)
     needs {
         std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks
-        http.HostLookup
+        http.HostLookup, tls.Tls
     }
 {
     // A task gets what it owns through here.
@@ -121,7 +121,7 @@ priv fn starting(p: Profile, cwd: str, env: Vec<(str, str)>, errors: str) -> std
 pub fn try_out(p: Profile, cwd: str, env: Vec<(str, str)>, errors: str) -> (str, bool)
     needs {
         std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks
-        http.HostLookup
+        http.HostLookup, tls.Tls
     }
 {
     let e = Errors { path: if p.url.len() > 0 { "" } else { errors.clone() } }
@@ -164,7 +164,7 @@ priv fn who(mut c: acp.Client) -> AgentInfo needs { std.sys.Clock } fails { std.
 priv fn work(move j: Job, out: std.sync.Sink<Heard>, env: Vec<(str, str)>, logs: str)
     needs {
         std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks
-        http.HostLookup
+        http.HostLookup, tls.Tls
     }
 {
     let Job { agent, profile: p, cwd, setup, inbox } = move j

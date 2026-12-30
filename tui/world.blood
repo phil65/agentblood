@@ -402,7 +402,7 @@ priv fn World.give(mut w: World, id: u32, png: Vec<u8>, cols: u64, rows: u64) ne
 
 /// Does slow things until there will be no more. Several of these may run side by side.
 pub fn help(slow: std.sync.Channel<Slow>, out: std.sync.Sink<Msg>, waker: terminal.Waker, env: Vec<(str, str)>, folder: str)
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, http.HostLookup, terminal.TermWakeSys }
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, http.HostLookup, tls.Tls, terminal.TermWakeSys }
 {
     while (try slow.recv()) is .Ok(x) {
         match x {
@@ -434,12 +434,13 @@ const MOST_FILES: u64 = 200_000
 fn survey(root: str) -> Vec<str> needs { std.sys.Fs } {
     let archive = without(root, "!")
     if archive != root && packing_of(archive) is .Some(how) { return if archive_bytes(archive) is .Some(b) { members(how, b.view_of()) } else { Vec.new() } }
-    let o = walk.Options.new([root.clone()])
+    let o = walk.Options.from_strs([root.clone()])
     o.gitignore = .Always
     let w = walk.Walk.new(o)
     let out: Vec<str> = Vec.new()
     while w.next() is .Some(e) {
-        if !(e.kind is .Dir) { out.push(e.rel.clone()) }
+        // A name that is no text could not be written into a prompt.
+        if !(e.kind is .Dir) && (try e.rel.to_str()).ok() is .Some(name) { out.push(name) }
         if out.len() >= MOST_FILES { break }
     }
     out.sort()
@@ -503,7 +504,7 @@ pub fn screenshot(mut s: State, w: u16, h: u16) -> (Vec<u8>, str) {
             if terminal.cell_width(g, x, y) == 0 { continue }
             let text = terminal.cell_text(g, x, y)
             let c = terminal.cell_style(g, x, y)
-            let style = tui.Style { foreground: tui.Color.from_raw(terminal.pack_color(c.fg)), background: tui.Color.from_raw(terminal.pack_color(c.bg)), attributes: c.attr.bits }
+            let style = tui.Style { foreground: ui.tokens.PackedColor.from_raw(terminal.pack_color(c.fg)), background: ui.tokens.PackedColor.from_raw(terminal.pack_color(c.bg)), attributes: c.attr.bits }
             let n = l.bits.len()
             if n > 0 && l.bits[n - 1].style == style { l.bits[n - 1].text.push(text) } else { l.bits.push(bit(text, style)) }
         }

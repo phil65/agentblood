@@ -201,8 +201,8 @@ priv fn Answer.wire(a: Answer) -> str {
 
 priv fn hex(c: vt.Rgb) -> str { "#${std.enc.hex_str_in([c.r, c.g, c.b], .Lower)}" }
 
-priv fn css(t: vt.Terminal, c: vt.PackedColor) -> str {
-    match c.to_color() {
+priv fn css(t: vt.Terminal, c: ui.tokens.PackedColor) -> str {
+    match vt.Color.from_packed(c) {
         .Default => ""
         .Indexed(i) => hex(t.palette_color(.Palette(i)))
         .Rgb { r, g, b } => hex(vt.Rgb { r, g, b })

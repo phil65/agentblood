@@ -2,7 +2,6 @@
 # Everything that must hold before a commit. Needs Blood, and for the window what README.md lists.
 set -eu
 cd "$(dirname "$0")/.."
-tools/vendor-ui.sh
 mkdir -p build
 blood check
 

@@ -205,7 +205,7 @@ priv fn sidebar(mut v: tui.View<Msg>, s: State, width: u64, height: u64, th: tui
             lines.push(Line { bits: [bit(fit(a.profile.name, less(w, 10)), pen(th.faint)), bit(how, pen(th.warn))] })
             for i in mine {
                 let on = s.pool.current is .Some(k) && s.root(k) == i
-                lines.push(Line { bits: [bit(" ", tui.Style {}), state_of(s.pool.open[i], th), bit(fit(s.pool.open[i].thread.shown(), less(w, 3)), pen(if on { th.text } else { th.quiet }))], background: if on { th.selected } else { tui.Color {} }, on: .Some(.Look { at: i }) })
+                lines.push(Line { bits: [bit(" ", tui.Style {}), state_of(s.pool.open[i], th), bit(fit(s.pool.open[i].thread.shown(), less(w, 3)), pen(if on { th.text } else { th.quiet }))], background: if on { th.selected } else { ui.tokens.PackedColor.default() }, on: .Some(.Look { at: i }) })
             }
         }
         lines.push(Line {})
@@ -226,7 +226,7 @@ priv fn sidebar(mut v: tui.View<Msg>, s: State, width: u64, height: u64, th: tui
             let ink = match n.kind { .Root => th.title, .Folder => th.link, .File => th.text, .Mark => th.quiet }
             let seen = if n.kind is .File && touched.any(|t| t == n.path || n.path.ends_with("/$t")) { "● " } else { "" }
             let left = std.num.min(n.depth, 12) * 2
-            lines.push(Line { bits: [bit("${std.text.repeat(" ", left)}$sign", pen(th.faint)), bit(seen, pen(th.ok)), bit(fit(n.label, less(w, left + 4)), pen(ink))], background: if s.tree.focused && i == at { th.selected } else { tui.Color {} }, on: .Some(.Node { id: n.id.clone() }) })
+            lines.push(Line { bits: [bit("${std.text.repeat(" ", left)}$sign", pen(th.faint)), bit(seen, pen(th.ok)), bit(fit(n.label, less(w, left + 4)), pen(ink))], background: if s.tree.focused && i == at { th.selected } else { ui.tokens.PackedColor.default() }, on: .Some(.Node { id: n.id.clone() }) })
         }
     }
     v.col(tui.Box { width: .Fixed(width.to_u16()), height: .Fill, background: th.sunken, clip: true, padding: tui.Insets { right: 1 } }) { mut v =>
@@ -292,7 +292,7 @@ priv fn question(mut out: Vec<Line>, s: State, q: agents.Permission, n: u64, wid
     for k in 0..q.options.len() {
         let o = q.options[k]
         let ink = if o.kind.allows() { th.ok } else { th.danger }
-        lines.push(Line { bits: [bit(" ${k + 1} ", pen(th.faint)), bit(fit(o.name, less(w, 4)), pen(ink))], background: if calm && k == s.at { th.selected } else { tui.Color {} }, on: .Some(.Answer { request: q.request, option: o.id.clone() }) })
+        lines.push(Line { bits: [bit(" ${k + 1} ", pen(th.faint)), bit(fit(o.name, less(w, 4)), pen(ink))], background: if calm && k == s.at { th.selected } else { ui.tokens.PackedColor.default() }, on: .Some(.Answer { request: q.request, option: o.id.clone() }) })
     }
     let more = if n > 1 { "  ${n - 1} more after this" } else { "" }
     lines.push(one(if s.draft.text.len() == 0 { "Enter, a number, Y or N$more" } else { "Alt+Y or Alt+N, or a click$more" }, pen(th.faint)))
@@ -319,7 +319,7 @@ priv fn completions(mut out: Vec<Line>, s: State, width: u64, th: tui.Theme) {
         let name = fit(label, most)
         let hint = if c.hint.len() > 0 { " ${fit(c.hint, 30)}" } else { "" }
         let used = wide(name) + wide(hint) + 2
-        out.push(Line { bits: [bit(name, pen(th.accent)), bit(hint, pen(th.faint)), bit(if c.note.len() > 0 { "  ${fit(unmarked(c.note), less(width, used))}" } else { "" }, pen(th.quiet))], background: if i == at { th.selected } else { tui.Color {} } })
+        out.push(Line { bits: [bit(name, pen(th.accent)), bit(hint, pen(th.faint)), bit(if c.note.len() > 0 { "  ${fit(unmarked(c.note), less(width, used))}" } else { "" }, pen(th.quiet))], background: if i == at { th.selected } else { ui.tokens.PackedColor.default() } })
     }
 }
 
@@ -455,7 +455,7 @@ priv fn menu(mut v: tui.View<Msg>, s: State, m: Menu, w: u64, h: u64, th: tui.Th
             let gap = inner - std.num.min(inner, wide(label) + wide(note) + 2)
             put(mut v, Line {
                 bits: [bit(if x.on { "✔ " } else { "  " }, pen(th.ok)), bit(label, pen(th.text)), bit(std.text.repeat(" ", gap), tui.Style {}), bit(note, pen(th.faint))]
-                background: if i == at { th.selected } else { tui.Color {} }, on: .Some(x.msg.clone())
+                background: if i == at { th.selected } else { ui.tokens.PackedColor.default() }, on: .Some(x.msg.clone())
             }, 0)
         }
         if to < items.len() { put(mut v, one("  ${items.len() - to} more", pen(th.faint)), 0) }

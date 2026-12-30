@@ -16,13 +16,12 @@ The same in a terminal, as `agentblood-tui`:
 
 ## Build
 
-Needs Blood 0.0.25, and on Linux what [its `ui` package lists](https://github.com/anomalyco/blood/tree/v0.0.25/pkg/ui#install):
+Needs Blood 0.0.28, and on Linux what [its `ui` package lists](https://github.com/anomalyco/blood/tree/v0.0.28/pkg/ui#install):
 Clang 19 or newer, the development packages of Wayland, XCB, xkbcommon, FreeType, HarfBuzz and Fontconfig, and
 wgpu-native v29. Headers outside `/usr/include` and `/usr/local/include` are only found when
 `BLOOD_CC` names a Clang (or a wrapper of it) in the `bin/` next to their `include/`.
 
 ```sh
-tools/vendor-ui.sh   # fetches Blood's ui package, see the script for why
 blood build agentblood.main -o build/agentblood
 blood build agentblood.cli.main -o build/agentblood-cli
 blood build agentblood.tui.main -o build/agentblood-tui
