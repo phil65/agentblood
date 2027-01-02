@@ -95,6 +95,15 @@ pub fn QuestionTracker.answer(
     if !(q.status is .Pending) {
         fail Error.InvalidInput { message: "question ${id.raw} is not pending (${q.status})" }
     }
+    // Validate the original raw submitted value directly against the JSON Schema BEFORE
+    // form projection so undeclared properties cannot slip past `additionalProperties: false`.
+    let raw_problems = schema_form.validate_value(q.schema, value)
+    if !raw_problems.is_empty() {
+        let msgs: Vec<str> = [format_problem(p) for p in raw_problems]
+        fail Error.Validation {
+            message: "answer does not match form schema: ${std.text.join(msgs, "; ")}"
+        }
+    }
     let filled = schema_form.Form.with_value(q.schema, value)
     let (checked_val, problems) = filled.check()
     if !problems.is_empty() {

@@ -541,7 +541,7 @@ test "Client.load replaces broken cache files cleanly" {
             std.sys.Fs.make_dir_all("/cache")?
             std.sys.write_text("/cache/model-benchmarks.json", broken)?
             http.ClientStubCtrl.add_route(http.StubRoute.text(.Get, .Any, 200u16, models_json()))
-            let client = model_scores.Client.new("/cache").with_url("https://openrouter.ai/api/v1/models")
+            let client = model_scores.Client.new("/cache")
             let s1 = client.load()?
             assert s1.find("claude-opus-5-6").is_some()
             let s2 = client.load()?
@@ -585,5 +585,32 @@ test "Client.load without cache reports status, json, http, and bad gzip errors"
         assert rhttp.err() is .Some(.Http { .. })
 
         assert !std.sys.Fs.exists("/made")?
+    }
+}
+
+test "Client.load isolates disk cache across custom URLs" {
+    provide {
+        std.sys.MemFs()
+        std.sys.Clock.Fixed
+        http.Client.Stub(http.ClientStubConfig.empty())
+    } {
+        let json_a = r#"{"data":[{"id":"vendor/model-a","name":"Model A","benchmarks":{"artificial_analysis":{"coding_agent_index":81.0}}}]}"#
+        let json_b = r#"{"data":[{"id":"vendor/model-b","name":"Model B","benchmarks":{"artificial_analysis":{"coding_agent_index":92.0}}}]}"#
+
+        http.ClientStubCtrl.add_route(http.StubRoute.text(.Get, .Target { target: "/scores-a" }, 200u16, json_a))
+        http.ClientStubCtrl.add_route(http.StubRoute.text(.Get, .Target { target: "/scores-b" }, 200u16, json_b))
+
+        let client_a = model_scores.Client.new("/shared-scores").with_url("https://host-a.example/scores-a")
+        let client_b = model_scores.Client.new("/shared-scores").with_url("https://host-b.example/scores-b")
+
+        let sa = client_a.load()?
+        assert sa.find("vendor/model-a").is_some() && sa.find("vendor/model-b").is_none()
+
+        let sb = client_b.load()?
+        assert sb.find("vendor/model-b").is_some() && sb.find("vendor/model-a").is_none()
+        assert http.ClientStubCtrl.request_count() == 2
+
+        let files = std.sys.Fs.list("/shared-scores")?
+        assert files.len() == 2
     }
 }

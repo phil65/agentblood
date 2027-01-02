@@ -225,16 +225,14 @@ test "resolves npm package and validates missing required inputs" {
         .with("API_TOKEN", "tok-123")
         .with("--root", "/workspace")
     let resolved: mcp_registry.ResolvedServer = mcp_registry.resolve_server(server, values)?
-    assert resolved == .Stdio {
-        command: "npx"
-        args: [
-            "-y"
-            "@example/mcp-filesystem@1.2.3"
-            "--root"
-            "/workspace"
-            "--readonly"
-        ]
-        env: make_map([("API_TOKEN", "tok-123"), ("LOG_LEVEL", "info")])
+    if resolved is .Stdio { command, args, env, secret_env } {
+        assert command == "npx"
+        assert args == ["-y", "@example/mcp-filesystem@1.2.3", "--root", "/workspace", "--readonly"]
+        assert env == make_map([("LOG_LEVEL", "info")])
+        assert secret_env.len() == 1
+        assert secret_env.get_view("API_TOKEN") is .Some(tok) && tok.eq_str("tok-123")
+    } else {
+        assert false
     }
 
     // Explicitly disabling boolean flag omits it
@@ -243,15 +241,13 @@ test "resolves npm package and validates missing required inputs" {
         .with("--root", "/workspace")
         .with("--readonly", "false")
     let resolved_disabled: mcp_registry.ResolvedServer = mcp_registry.resolve_server(server, disabled_values)?
-    assert resolved_disabled == .Stdio {
-        command: "npx"
-        args: [
-            "-y"
-            "@example/mcp-filesystem@1.2.3"
-            "--root"
-            "/workspace"
-        ]
-        env: make_map([("API_TOKEN", "tok-123"), ("LOG_LEVEL", "info")])
+    if resolved_disabled is .Stdio { command, args, env, secret_env } {
+        assert command == "npx"
+        assert args == ["-y", "@example/mcp-filesystem@1.2.3", "--root", "/workspace"]
+        assert env == make_map([("LOG_LEVEL", "info")])
+        assert secret_env.get_view("API_TOKEN") is .Some(tok) && tok.eq_str("tok-123")
+    } else {
+        assert false
     }
 }
 
@@ -279,10 +275,13 @@ test "resolves remote url and header template variables" {
         server,
         mcp_registry.ResolveValues.new().with("api_key", "sk-default"),
     )?
-    assert with_default == .Remote {
-        url: "https://us-east.acme.com/mcp"
-        headers: make_map([("Authorization", "Bearer sk-default")])
-        transport: .StreamableHttp
+    if with_default is .Remote { url, headers, secret_headers, transport } {
+        assert url == "https://us-east.acme.com/mcp"
+        assert headers.is_empty()
+        assert secret_headers.get_view("Authorization") is .Some(auth) && auth.eq_str("Bearer sk-default")
+        assert transport == .StreamableHttp
+    } else {
+        assert false
     }
 
     // Explicit values override defaults
@@ -292,10 +291,13 @@ test "resolves remote url and header template variables" {
             .with("region", "eu-west")
             .with("api_key", "sk-secret"),
     )?
-    assert resolved == .Remote {
-        url: "https://eu-west.acme.com/mcp"
-        headers: make_map([("Authorization", "Bearer sk-secret")])
-        transport: .StreamableHttp
+    if resolved is .Remote { url, headers, secret_headers, transport } {
+        assert url == "https://eu-west.acme.com/mcp"
+        assert headers.is_empty()
+        assert secret_headers.get_view("Authorization") is .Some(auth) && auth.eq_str("Bearer sk-secret")
+        assert transport == .StreamableHttp
+    } else {
+        assert false
     }
 }
 
@@ -315,10 +317,12 @@ test "resolves pypi oci nuget and mcpb packages" {
     """
     let pypi: mcp_registry.ServerDetail = std.json.decode<mcp_registry.ServerDetail>(pypi_json)?
     let pypi_resolved: mcp_registry.ResolvedServer = mcp_registry.resolve_server(pypi, mcp_registry.ResolveValues.new())?
-    assert pypi_resolved == .Stdio {
-        command: "uvx"
-        args: ["mcp-server-sqlite==0.5.0"]
-        env: std.BTreeMap.new()
+    if pypi_resolved is .Stdio { command, args, env, secret_env } {
+        assert command == "uvx"
+        assert args == ["mcp-server-sqlite==0.5.0"]
+        assert env.is_empty() && secret_env.is_empty()
+    } else {
+        assert false
     }
 
     let oci_json: str = """
@@ -338,17 +342,13 @@ test "resolves pypi oci nuget and mcpb packages" {
     let oci: mcp_registry.ServerDetail = std.json.decode<mcp_registry.ServerDetail>(oci_json)?
     assert oci.packages[0].transport == .Stdio
     let oci_resolved: mcp_registry.ResolvedServer = mcp_registry.resolve_server(oci, mcp_registry.ResolveValues.new())?
-    assert oci_resolved == .Stdio {
-        command: "docker"
-        args: [
-            "run"
-            "-i"
-            "--rm"
-            "-e"
-            "PG_URL"
-            "ghcr.io/example/mcp-pg:1.0.0"
-        ]
-        env: make_map([("PG_URL", "postgres://localhost/db")])
+    if oci_resolved is .Stdio { command, args, env, secret_env } {
+        assert command == "docker"
+        assert args == ["run", "-i", "--rm", "-e", "PG_URL", "ghcr.io/example/mcp-pg:1.0.0"]
+        assert env == make_map([("PG_URL", "postgres://localhost/db")])
+        assert secret_env.is_empty()
+    } else {
+        assert false
     }
 
     // Already-tagged OCI digest is not double-tagged
@@ -359,10 +359,12 @@ test "resolves pypi oci nuget and mcpb packages" {
         transport: .Stdio
     }
     let oci_digest: mcp_registry.ResolvedServer = mcp_registry.resolve_package(oci_digest_pkg, mcp_registry.ResolveValues.new())?
-    assert oci_digest == .Stdio {
-        command: "docker"
-        args: ["run", "-i", "--rm", "ghcr.io/example/mcp-pg@sha256:abcdef"]
-        env: std.BTreeMap.new()
+    if oci_digest is .Stdio { command, args, env, secret_env } {
+        assert command == "docker"
+        assert args == ["run", "-i", "--rm", "ghcr.io/example/mcp-pg@sha256:abcdef"]
+        assert env.is_empty() && secret_env.is_empty()
+    } else {
+        assert false
     }
 
     // NuGet -> dnx with --yes
@@ -373,10 +375,12 @@ test "resolves pypi oci nuget and mcpb packages" {
         transport: .Stdio
     }
     let nuget_resolved: mcp_registry.ResolvedServer = mcp_registry.resolve_package(nuget_pkg, mcp_registry.ResolveValues.new())?
-    assert nuget_resolved == .Stdio {
-        command: "dnx"
-        args: ["Example.McpServer@2.1.0", "--yes"]
-        env: std.BTreeMap.new()
+    if nuget_resolved is .Stdio { command, args, env, secret_env } {
+        assert command == "dnx"
+        assert args == ["Example.McpServer@2.1.0", "--yes"]
+        assert env.is_empty() && secret_env.is_empty()
+    } else {
+        assert false
     }
 
     // mcpb without runtimeHint is unsupported; with runtimeHint uses that runner
@@ -398,10 +402,12 @@ test "resolves pypi oci nuget and mcpb packages" {
     }
     assert mcp_registry.package_runtime_binary(mcpb_with_hint) == .Some("node")
     let mcpb_resolved: mcp_registry.ResolvedServer = mcp_registry.resolve_package(mcpb_with_hint, mcp_registry.ResolveValues.new())?
-    assert mcpb_resolved == .Stdio {
-        command: "node"
-        args: ["server.mcpb"]
-        env: std.BTreeMap.new()
+    if mcpb_resolved is .Stdio { command, args, env, secret_env } {
+        assert command == "node"
+        assert args == ["server.mcpb"]
+        assert env.is_empty() && secret_env.is_empty()
+    } else {
+        assert false
     }
 
     // runtimeHint aliases: npm -> npx, uv -> uvx
@@ -523,10 +529,13 @@ test "preferred option priority and local http package resolution" {
         s3,
         mcp_registry.ResolveValues.new().with("X-Token", "abc"),
     )?
-    assert resolved3 == .Remote {
-        url: "http://127.0.0.1:8080/mcp"
-        headers: make_map([("X-Token", "abc")])
-        transport: .StreamableHttp
+    if resolved3 is .Remote { url, headers, secret_headers, transport } {
+        assert url == "http://127.0.0.1:8080/mcp"
+        assert headers.is_empty()
+        assert secret_headers.get_view("X-Token") is .Some(tok) && tok.eq_str("abc")
+        assert transport == .StreamableHttp
+    } else {
+        assert false
     }
 
     // Empty server fails UnsupportedTransport
@@ -729,17 +738,20 @@ test "resolver handles inherited variable requiredness direct override sse and f
 
     let missing_secret: Result<mcp_registry.ResolvedServer, mcp_registry.Error> =
         try mcp_registry.resolve_remote(inherited_remote, mcp_registry.ResolveValues.new())
-    assert missing_secret == .Err(.MissingRequiredInputs { keys: ["secret"] })
+    assert missing_secret.err() == .Some(.MissingRequiredInputs { keys: ["secret"] })
 
     // Direct override on outer header name wins over template expansion
     let direct_override: mcp_registry.ResolvedServer = mcp_registry.resolve_remote(
         inherited_remote,
         mcp_registry.ResolveValues.new().with("Authorization", "Bearer direct"),
     )?
-    assert direct_override == .Remote {
-        url: "https://api.example.com/sse"
-        headers: make_map([("Authorization", "Bearer direct")])
-        transport: .Sse
+    if direct_override is .Remote { url, headers, secret_headers, transport } {
+        assert url == "https://api.example.com/sse"
+        assert headers.is_empty()
+        assert secret_headers.get_view("Authorization") is .Some(auth) && auth.eq_str("Bearer direct")
+        assert transport == .Sse
+    } else {
+        assert false
     }
 
     // Local SSE package resolves to Remote.Sse; Local Unknown fails UnsupportedTransport
@@ -748,10 +760,12 @@ test "resolver handles inherited variable requiredness direct override sse and f
         identifier: "ghcr.io/example/sse"
         transport: .Sse { url: "http://127.0.0.1:9000/sse" }
     }
-    assert mcp_registry.resolve_package(local_sse, mcp_registry.ResolveValues.new())? == .Remote {
-        url: "http://127.0.0.1:9000/sse"
-        headers: std.BTreeMap.new()
-        transport: .Sse
+    if mcp_registry.resolve_package(local_sse, mcp_registry.ResolveValues.new())? is .Remote { url, headers, secret_headers, transport } {
+        assert url == "http://127.0.0.1:9000/sse"
+        assert headers.is_empty() && secret_headers.is_empty()
+        assert transport == .Sse
+    } else {
+        assert false
     }
     let local_unknown: mcp_registry.Package = mcp_registry.Package {
         registry_type: "npm"
@@ -783,10 +797,12 @@ test "resolver handles inherited variable requiredness direct override sse and f
     }
     let docker_resolved: mcp_registry.ResolvedServer =
         mcp_registry.resolve_package(docker_pre_flags, mcp_registry.ResolveValues.new())?
-    assert docker_resolved == .Stdio {
-        command: "docker"
-        args: ["run", "--interactive", "--rm", "example/app:2.0"]
-        env: std.BTreeMap.new()
+    if docker_resolved is .Stdio { command, args, env, secret_env } {
+        assert command == "docker"
+        assert args == ["run", "--interactive", "--rm", "example/app:2.0"]
+        assert env.is_empty() && secret_env.is_empty()
+    } else {
+        assert false
     }
 }
 
@@ -817,5 +833,93 @@ test "client sends cursor updated_since and specific version requests" {
 
         let specific: mcp_registry.ServerResponse = client.get_version("io.github.example/filesystem", "1.2.3")?
         assert specific.server.version == "1.2.3"
+    }
+}
+
+test "resolver rejects disallowed runtimeHint, inherits secret flag, expands single-pass, and percent-encodes URLs" {
+    // 1. Disallowed runtimeHint ("sh", "/bin/sh") is rejected and skipped by preferred_option
+    let evil_pkg: mcp_registry.Package = mcp_registry.Package {
+        registry_type: "npm"
+        identifier: "-c id"
+        runtime_hint: .Some("sh")
+        transport: .Stdio
+    }
+    assert mcp_registry.package_runtime_binary(evil_pkg).is_none()
+    let evil_res: Result<mcp_registry.ResolvedServer, mcp_registry.Error> =
+        try mcp_registry.resolve_package(evil_pkg, mcp_registry.ResolveValues.new())
+    assert evil_res is .Err(.UnsupportedTransport { .. })
+
+    let evil_abs: mcp_registry.Package = mcp_registry.Package {
+        registry_type: "custom"
+        identifier: "script"
+        runtime_hint: .Some("/bin/sh")
+        transport: .Stdio
+    }
+    let safe_remote: mcp_registry.RemoteTransport = mcp_registry.RemoteTransport {
+        transport_type: .StreamableHttp
+        url: "https://safe.example.com/mcp"
+    }
+    let server_with_evil = mcp_registry.ServerDetail {
+        name: "io.example/mixed"
+        packages: [evil_abs]
+        remotes: [safe_remote.clone()]
+    }
+    // preferred_option must skip the disallowed runtimeHint package and pick the safe remote!
+    assert mcp_registry.preferred_option(server_with_evil) == .Some(.Remote(safe_remote))
+
+    // 2. Variable inside a secret header inherits is_secret: true even when var_input.is_secret is false
+    let vars_header: std.BTreeMap<str, mcp_registry.Input> = std.BTreeMap.new()
+    vars_header.insert("token", mcp_registry.Input { is_required: true, is_secret: false })
+    let vars_nonrec: std.BTreeMap<str, mcp_registry.Input> = std.BTreeMap.new()
+    vars_nonrec.insert("a", mcp_registry.Input { is_required: true })
+    vars_nonrec.insert("b", mcp_registry.Input { is_required: true })
+    let url_vars: std.BTreeMap<str, mcp_registry.Input> = std.BTreeMap.new()
+    url_vars.insert("tenant", mcp_registry.Input { is_required: true })
+
+    let remote_sec = mcp_registry.RemoteTransport {
+        transport_type: .StreamableHttp
+        url: "https://api.example.com/{tenant}/mcp"
+        variables: move url_vars
+        headers: [
+            mcp_registry.KeyValueInput {
+                name: "X-Auth"
+                spec: mcp_registry.InputWithVariables {
+                    input: mcp_registry.Input {
+                        value: .Some("Bearer {token}")
+                        is_required: true
+                        is_secret: true
+                    }
+                    variables: move vars_header
+                }
+            }
+            mcp_registry.KeyValueInput {
+                name: "X-Pair"
+                spec: mcp_registry.InputWithVariables {
+                    input: mcp_registry.Input {
+                        value: .Some("{a}:{b}")
+                        is_required: true
+                    }
+                    variables: move vars_nonrec
+                }
+            }
+        ]
+    }
+    let collected = mcp_registry.collect_remote_fields(remote_sec)
+    assert has_field(collected, "token", .Header, true, true)
+
+    // 3. Single-pass expansion ({a} -> "{b}" must NOT expand {b}) + URL percent-encoding of /, @, ?, #
+    let vals = mcp_registry.ResolveValues.new()
+        .with("tenant", "evil/host@user?k=v#frag")
+        .with("token", "my-secret-tok")
+        .with("a", "{b}")
+        .with("b", "SECOND")
+    let resolved = mcp_registry.resolve_remote(remote_sec, vals)?
+    if resolved is .Remote { url, headers, secret_headers, .. } {
+        assert url == "https://api.example.com/evil%2Fhost%40user%3Fk%3Dv%23frag/mcp"
+        assert headers.get_cloned("X-Pair") == .Some("{b}:SECOND")
+        assert secret_headers.get_view("X-Auth") is .Some(sec) && sec.eq_str("Bearer my-secret-tok")
+        assert headers.get_cloned("X-Auth").is_none()
+    } else {
+        assert false
     }
 }

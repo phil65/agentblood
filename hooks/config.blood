@@ -4,12 +4,13 @@ namespace hooks
 /// Default timeout for a hook command or program, in milliseconds (60 seconds).
 pub const DEFAULT_TIMEOUT_MS: u64 = 60_000
 
-/// Errors returned by hook configuration, filter compilation, and persistence.
+/// Errors returned by hook configuration, filter compilation/evaluation, and persistence.
 @derive(std.Eq)
 pub enum Error {
     InvalidConfig { message: str }
     DuplicateId { id: str }
     FilterSyntax { message: str }
+    FilterEval { message: str }
     Io { message: str }
     Json { message: str }
     NotFound { id: str }
@@ -21,6 +22,7 @@ impl std.Show for Error {
             .InvalidConfig { message } => s.push("invalid hook config: $message")
             .DuplicateId { id } => s.push("duplicate hook id: '$id'")
             .FilterSyntax { message } => s.push("filter syntax error: $message")
+            .FilterEval { message } => s.push("filter eval error: $message")
             .Io { message } => s.push("hook io error: $message")
             .Json { message } => s.push("hook json error: $message")
             .NotFound { id } => s.push("hook not found: '$id'")
@@ -109,7 +111,7 @@ pub struct HooksFile {
 
 /// Validates all hooks in the file and rejects duplicate IDs.
 pub fn HooksFile.validate(file: HooksFile) fails { Error } {
-    let seen: Set<str> = Set.new()
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
     for cfg in file.hooks {
         cfg.validate()?
         if !seen.insert(cfg.id.clone()) {

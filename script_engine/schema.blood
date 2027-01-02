@@ -544,6 +544,18 @@ priv fn validate_string(schema: std.json.Value, s: str, path: str) fails { Error
             }
         }
     }
+    if schema.get_view("pattern") is .Some(v) {
+        if v.to_owned().as_str() is .Some(pat) {
+            let matcher: regex.Matcher = try {
+                regex.Matcher.compile(pat, regex.CompileOptions { budget: .Runtime })?
+            } catch {
+                regex.Refused { why, .. } => fail Error.schema("$path: invalid regex pattern '$pat': $why")
+            }
+            if !regex.is_match(matcher, s) {
+                fail Error.schema("$path: string does not match pattern '$pat'")
+            }
+        }
+    }
 }
 
 priv fn count_chars(s: str) -> u64 {

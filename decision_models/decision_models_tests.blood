@@ -490,3 +490,31 @@ test "env configuration helpers read or fail with missing config" {
         assert so_name == "SYSTEM_ONE_BASE_URL"
     }
 }
+
+test "non-UTF-8 429 and 502 error bodies preserve HTTP status instead of failing as Transport" {
+    let client = decision_models.Client.openrouter("sk-utf8-secret").with_base_url("https://stub.local")
+    let bad_utf8: Vec<u8> = [0xFFu8, 0xFEu8, 'b', 'a', 'd', 0x80u8]
+
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            .Post
+            .Target { target: "/decisions" }
+            429u16
+            http.ClientHeaders.new()
+            bad_utf8.clone()
+        ))
+        let assert .Err(.RateLimited { message: m429 }) = try client.decide(sample_request())
+        assert m429.contains("bad")
+
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            .Post
+            .Target { target: "/decisions" }
+            502u16
+            http.ClientHeaders.new()
+            bad_utf8
+        ))
+        let assert .Err(.Http { status, message: m502, .. }) = try client.decide(sample_request())
+        assert status == 502u16 && m502.contains("bad")
+    }
+}

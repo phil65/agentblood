@@ -3,7 +3,8 @@ namespace agentblood.service
 
 /// Configuration for a named MCP server (either stdio command or remote HTTP endpoint).
 /// Secret environment variables and headers are held in `std.Redacted<str>` and are NEVER
-/// serialized in plaintext when persisted by [[McpServersStore.save]].
+/// serialized in plaintext when persisted by [[McpServersStore.save]] or exposed via [[McpServerConfig.public_json]].
+/// Secret-bearing CLI arguments and URL credentials/query parameters are also redacted in public views and on disk.
 pub struct McpServerConfig {
     pub name: str
     /// For stdio servers: executable command.
@@ -11,15 +12,15 @@ pub struct McpServerConfig {
     /// For stdio servers: arguments passed to `command`.
     pub args: Vec<str> = []
     /// For stdio servers: non-secret environment variables.
-    pub env: std.OrderedMap<str, str> = std.OrderedMap.new()
+    pub env: std.BTreeMap<str, str> = std.BTreeMap.new()
     /// For stdio servers: secret environment variables kept redacted in memory.
-    pub secret_env: std.OrderedMap<str, std.Redacted<str>> = std.OrderedMap.new()
+    pub secret_env: std.BTreeMap<str, std.Redacted<str>> = std.BTreeMap.new()
     /// For HTTP servers: remote endpoint URL.
     pub url: Option<str> = .None
     /// For HTTP servers: non-secret HTTP request headers.
-    pub headers: std.OrderedMap<str, str> = std.OrderedMap.new()
+    pub headers: std.BTreeMap<str, str> = std.BTreeMap.new()
     /// For HTTP servers: secret HTTP request headers kept redacted in memory.
-    pub secret_headers: std.OrderedMap<str, std.Redacted<str>> = std.OrderedMap.new()
+    pub secret_headers: std.BTreeMap<str, std.Redacted<str>> = std.BTreeMap.new()
     /// Names of secret env vars or headers required by this server (persisted without values).
     pub secret_keys: Vec<str> = []
 }
@@ -31,10 +32,10 @@ priv struct StoredMcpServer {
     @std.Json(omit_empty)
     pub command: Option<str> = .None
     pub args: Vec<str> = []
-    pub env: std.OrderedMap<str, str> = std.OrderedMap.new()
+    pub env: std.BTreeMap<str, str> = std.BTreeMap.new()
     @std.Json(omit_empty)
     pub url: Option<str> = .None
-    pub headers: std.OrderedMap<str, str> = std.OrderedMap.new()
+    pub headers: std.BTreeMap<str, str> = std.BTreeMap.new()
     pub secret_keys: Vec<str> = []
 }
 
@@ -75,23 +76,31 @@ pub fn McpServerConfig.validate(cfg: McpServerConfig) fails { Error } {
     }
 }
 
-/// Converts a resolved MCP Registry server into a [[McpServerConfig]], automatically
-/// classifying secret-looking environment variables and headers into `std.Redacted<str>`.
+/// Converts a resolved MCP Registry server into a [[McpServerConfig]], preserving
+/// already-redacted secrets and automatically classifying secret-looking env vars/headers into `std.Redacted<str>`.
 pub fn McpServerConfig.from_registry_resolved(
     name: str,
     resolved: mcp_registry.ResolvedServer,
 ) -> McpServerConfig {
     match resolved {
-        .Stdio { command, args, env } => {
-            let public_env: std.OrderedMap<str, str> = std.OrderedMap.new()
-            let secret_env: std.OrderedMap<str, std.Redacted<str>> = std.OrderedMap.new()
+        .Stdio { command, args, env, secret_env: reg_secrets } => {
+            let public_env: std.BTreeMap<str, str> = std.BTreeMap.new()
+            let secret_env: std.BTreeMap<str, std.Redacted<str>> = std.BTreeMap.new()
             let secret_keys: Vec<str> = []
             for (k, v) in env.entries_cloned() {
                 if looks_secret_key(k) {
                     secret_env.insert(k.clone(), std.Redacted.new(v.clone()))
-                    secret_keys.push(k.clone())
+                    if !secret_keys.contains(k) {
+                        secret_keys.push(k.clone())
+                    }
                 } else {
                     public_env.insert(k.clone(), v.clone())
+                }
+            }
+            for (k, rv) in reg_secrets.entries_cloned() {
+                secret_env.insert(k.clone(), rv.clone())
+                if !secret_keys.contains(k) {
+                    secret_keys.push(k.clone())
                 }
             }
             McpServerConfig {
@@ -103,16 +112,24 @@ pub fn McpServerConfig.from_registry_resolved(
                 secret_keys
             }
         }
-        .Remote { url, headers, .. } => {
-            let public_headers: std.OrderedMap<str, str> = std.OrderedMap.new()
-            let secret_headers: std.OrderedMap<str, std.Redacted<str>> = std.OrderedMap.new()
+        .Remote { url, headers, secret_headers: reg_secrets, .. } => {
+            let public_headers: std.BTreeMap<str, str> = std.BTreeMap.new()
+            let secret_headers: std.BTreeMap<str, std.Redacted<str>> = std.BTreeMap.new()
             let secret_keys: Vec<str> = []
             for (k, v) in headers.entries_cloned() {
                 if looks_secret_key(k) {
                     secret_headers.insert(k.clone(), std.Redacted.new(v.clone()))
-                    secret_keys.push(k.clone())
+                    if !secret_keys.contains(k) {
+                        secret_keys.push(k.clone())
+                    }
                 } else {
                     public_headers.insert(k.clone(), v.clone())
+                }
+            }
+            for (k, rv) in reg_secrets.entries_cloned() {
+                secret_headers.insert(k.clone(), rv.clone())
+                if !secret_keys.contains(k) {
+                    secret_keys.push(k.clone())
                 }
             }
             McpServerConfig {
@@ -126,17 +143,17 @@ pub fn McpServerConfig.from_registry_resolved(
     }
 }
 
-/// Registers all redacted secret values held by `cfg` into `mask`.
+/// Registers all redacted secret values held by `cfg` (including secret CLI args and URL credentials) into `mask`.
 pub fn McpServerConfig.register_secrets(cfg: McpServerConfig, mut mask: SecretMask) {
-    for i in 0..cfg.secret_env.len() {
-        if cfg.secret_env.value_view_at(i) is .Some(v) {
-            mask.add(v.to_owned())
-        }
+    for (_, v) in cfg.secret_env.entries_cloned() {
+        mask.add(v)
     }
-    for i in 0..cfg.secret_headers.len() {
-        if cfg.secret_headers.value_view_at(i) is .Some(v) {
-            mask.add(v.to_owned())
-        }
+    for (_, v) in cfg.secret_headers.entries_cloned() {
+        mask.add(v)
+    }
+    extract_arg_secrets(cfg.args, mut mask)
+    if cfg.url is .Some(u) {
+        extract_url_secrets(u, mut mask)
     }
 }
 
@@ -252,58 +269,44 @@ pub fn McpServersStore.save(store: McpServersStore, path: str) needs { std.sys.F
 }
 
 priv fn sanitize_secrets(move cfg: McpServerConfig) -> McpServerConfig {
-    let public_env: std.OrderedMap<str, str> = std.OrderedMap.new()
+    let public_env: std.BTreeMap<str, str> = std.BTreeMap.new()
     let secret_env = cfg.secret_env.clone()
     let secret_keys = cfg.secret_keys.clone()
-    for i in 0..cfg.env.len() {
-        let .Some(kv) = cfg.env.key_view_at(i) else { continue }
-        let .Some(vv) = cfg.env.value_view_at(i) else { continue }
-        let k = kv.to_owned()
-        let v = vv.to_owned()
+    for (k, v) in cfg.env.entries_cloned() {
         if looks_secret_key(k) || secret_keys.contains(k) {
             if !v.is_empty() {
-                secret_env.insert(k.clone(), std.Redacted.new(move v))
+                secret_env.insert(k.clone(), std.Redacted.new(v.clone()))
             }
             if !secret_keys.contains(k) {
-                secret_keys.push(move k)
+                secret_keys.push(k.clone())
             }
         } else {
-            public_env.insert(move k, move v)
+            public_env.insert(k.clone(), v.clone())
         }
     }
-    let public_headers: std.OrderedMap<str, str> = std.OrderedMap.new()
+    let public_headers: std.BTreeMap<str, str> = std.BTreeMap.new()
     let secret_headers = cfg.secret_headers.clone()
-    for i in 0..cfg.headers.len() {
-        let .Some(kv) = cfg.headers.key_view_at(i) else { continue }
-        let .Some(vv) = cfg.headers.value_view_at(i) else { continue }
-        let k = kv.to_owned()
-        let v = vv.to_owned()
+    for (k, v) in cfg.headers.entries_cloned() {
         if looks_secret_key(k) || secret_keys.contains(k) {
             if !v.is_empty() {
-                secret_headers.insert(k.clone(), std.Redacted.new(move v))
+                secret_headers.insert(k.clone(), std.Redacted.new(v.clone()))
             }
             if !secret_keys.contains(k) {
-                secret_keys.push(move k)
+                secret_keys.push(k.clone())
             }
         } else {
-            public_headers.insert(move k, move v)
+            public_headers.insert(k.clone(), v.clone())
         }
     }
     // Ensure every key in secret_env / secret_headers is listed in secret_keys
-    for i in 0..secret_env.len() {
-        if secret_env.key_view_at(i) is .Some(kv) {
-            let k = kv.to_owned()
-            if !secret_keys.contains(k) {
-                secret_keys.push(move k)
-            }
+    for k in secret_env.keys_cloned() {
+        if !secret_keys.contains(k) {
+            secret_keys.push(k.clone())
         }
     }
-    for i in 0..secret_headers.len() {
-        if secret_headers.key_view_at(i) is .Some(kv) {
-            let k = kv.to_owned()
-            if !secret_keys.contains(k) {
-                secret_keys.push(move k)
-            }
+    for k in secret_headers.keys_cloned() {
+        if !secret_keys.contains(k) {
+            secret_keys.push(k.clone())
         }
     }
     McpServerConfig {
@@ -321,25 +324,215 @@ priv fn sanitize_secrets(move cfg: McpServerConfig) -> McpServerConfig {
 
 priv fn to_stored(cfg: McpServerConfig) -> StoredMcpServer {
     let keys = cfg.secret_keys.clone()
-    for i in 0..cfg.secret_env.len() {
-        if cfg.secret_env.key_view_at(i) is .Some(kv) {
-            let k = kv.to_owned()
-            if !keys.contains(k) { keys.push(move k) }
-        }
+    for k in cfg.secret_env.keys_cloned() {
+        if !keys.contains(k) { keys.push(k.clone()) }
     }
-    for i in 0..cfg.secret_headers.len() {
-        if cfg.secret_headers.key_view_at(i) is .Some(kv) {
-            let k = kv.to_owned()
-            if !keys.contains(k) { keys.push(move k) }
-        }
+    for k in cfg.secret_headers.keys_cloned() {
+        if !keys.contains(k) { keys.push(k.clone()) }
+    }
+    let safe_url: Option<str> = match cfg.url {
+        .Some(u) => .Some(redact_url(u))
+        .None => .None
     }
     StoredMcpServer {
         name: cfg.name.clone()
         command: cfg.command.clone()
-        args: cfg.args.clone()
+        args: redact_cli_args(cfg.args)
         env: cfg.env.clone()
-        url: cfg.url.clone()
+        url: move safe_url
         headers: cfg.headers.clone()
         secret_keys: move keys
+    }
+}
+
+/// Redacts userinfo (`user:pass@host`) and secret-looking query parameter values from a URL.
+pub fn redact_url(url: str) -> str {
+    let (without_frag, frag): (str, Option<str>) = match try std.text.split_once(url, "#") {
+        .Ok(p) => (p.before.clone(), .Some(p.after.clone()))
+        .Err(_) => (url.clone(), .None)
+    }
+    let (base, query_opt): (str, Option<str>) = match try std.text.split_once(without_frag, "?") {
+        .Ok(p) => (p.before.clone(), .Some(p.after.clone()))
+        .Err(_) => (without_frag, .None)
+    }
+
+    // Redact userinfo in `scheme://userinfo@host/path`
+    let safe_base: str = if (try std.text.split_once(base, "://")) is .Ok(sp) {
+        let rest = sp.after
+        let auth_end: u64 = match try rest.find("/") {
+            .Ok(idx) => idx
+            .Err(_) => rest.len()
+        }
+        let authority = rest[0..auth_end]
+        let path_part = rest[auth_end..rest.len()]
+        let last_at: Option<u64> = .None
+        for i in 0..authority.len() {
+            if authority.byte(i) == '@' {
+                last_at = .Some(i)
+            }
+        }
+        if last_at is .Some(at_idx) {
+            let host_part = authority[(at_idx + 1)..authority.len()]
+            "${sp.before}://$REDACTED_MARKER@$host_part$path_part"
+        } else {
+            base
+        }
+    } else {
+        base
+    }
+
+    let out = std.text.Builder.with_capacity(url.len())
+    out.push_str(safe_base)
+    if query_opt is .Some(q) {
+        out.push_str("?")
+        let parts = q.split("&")
+        for i in 0..parts.len() {
+            if i > 0 {
+                out.push_str("&")
+            }
+            let item = parts[i]
+            if (try std.text.split_once(item, "=")) is .Ok(kv) {
+                if looks_secret_key(kv.before) && !kv.after.is_empty() {
+                    out.push_str(kv.before)
+                    out.push_str("=")
+                    out.push_str(REDACTED_MARKER)
+                } else {
+                    out.push_str(item)
+                }
+            } else {
+                out.push_str(item)
+            }
+        }
+    }
+    if frag is .Some(f) {
+        out.push_str("#")
+        out.push_str(f)
+    }
+    out.finish()
+}
+
+/// Redacts secret-bearing CLI flag values (`--api-key VAL`, `--token=VAL`, `-e SECRET=VAL`)
+/// and URLs containing credentials from an argument list.
+pub fn redact_cli_args(args: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(args.len())
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if (arg == "-e" || arg == "--env") && i + 1 < args.len() {
+            out.push(arg.clone())
+            i += 1
+            let next = args[i]
+            if (try std.text.split_once(next, "=")) is .Ok(kv) && looks_secret_key(kv.before) && !kv.after.is_empty() {
+                out.push("${kv.before}=$REDACTED_MARKER")
+            } else {
+                out.push(next.clone())
+            }
+        } else if arg.starts_with("-") {
+            if (try std.text.split_once(arg, "=")) is .Ok(kv) {
+                let flag_name = strip_leading_dashes(kv.before)
+                if looks_secret_key(flag_name) && !kv.after.is_empty() {
+                    out.push("${kv.before}=$REDACTED_MARKER")
+                } else if kv.after.contains("://") {
+                    out.push("${kv.before}=${redact_url(kv.after)}")
+                } else {
+                    out.push(arg.clone())
+                }
+            } else {
+                let flag_name = strip_leading_dashes(arg)
+                out.push(arg.clone())
+                if looks_secret_key(flag_name) && i + 1 < args.len() && !args[i + 1].is_empty() {
+                    i += 1
+                    out.push(REDACTED_MARKER.clone())
+                }
+            }
+        } else if arg.contains("://") {
+            out.push(redact_url(arg))
+        } else {
+            out.push(arg.clone())
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn strip_leading_dashes(flag: str) -> str {
+    let i: u64 = 0
+    while i < flag.len() && flag.byte(i) == '-' {
+        i += 1
+    }
+    flag[i..flag.len()].clone()
+}
+
+priv fn extract_url_secrets(url: str, mut mask: SecretMask) {
+    let without_frag: str = match try std.text.split_once(url, "#") {
+        .Ok(p) => p.before.clone()
+        .Err(_) => url.clone()
+    }
+    let (base, query_opt): (str, Option<str>) = match try std.text.split_once(without_frag, "?") {
+        .Ok(p) => (p.before.clone(), .Some(p.after.clone()))
+        .Err(_) => (without_frag, .None)
+    }
+    if (try std.text.split_once(base, "://")) is .Ok(sp) {
+        let rest = sp.after
+        let auth_end: u64 = match try rest.find("/") {
+            .Ok(idx) => idx
+            .Err(_) => rest.len()
+        }
+        let authority = rest[0..auth_end]
+        let last_at: Option<u64> = .None
+        for i in 0..authority.len() {
+            if authority.byte(i) == '@' {
+                last_at = .Some(i)
+            }
+        }
+        if last_at is .Some(at_idx) {
+            let userinfo = authority[0..at_idx]
+            if (try std.text.split_once(userinfo, ":")) is .Ok(up) {
+                mask.add_str(up.after)
+            } else {
+                mask.add_str(userinfo)
+            }
+        }
+    }
+    if query_opt is .Some(q) {
+        for item in q.split("&") {
+            if (try std.text.split_once(item, "=")) is .Ok(kv) {
+                if looks_secret_key(kv.before) && !kv.after.is_empty() {
+                    mask.add_str(kv.after)
+                }
+            }
+        }
+    }
+}
+
+priv fn extract_arg_secrets(args: Vec<str>, mut mask: SecretMask) {
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if (arg == "-e" || arg == "--env") && i + 1 < args.len() {
+            i += 1
+            let next = args[i]
+            if (try std.text.split_once(next, "=")) is .Ok(kv) && looks_secret_key(kv.before) {
+                mask.add_str(kv.after)
+            }
+        } else if arg.starts_with("-") {
+            if (try std.text.split_once(arg, "=")) is .Ok(kv) {
+                let flag_name = strip_leading_dashes(kv.before)
+                if looks_secret_key(flag_name) {
+                    mask.add_str(kv.after)
+                } else if kv.after.contains("://") {
+                    extract_url_secrets(kv.after, mut mask)
+                }
+            } else {
+                let flag_name = strip_leading_dashes(arg)
+                if looks_secret_key(flag_name) && i + 1 < args.len() {
+                    i += 1
+                    mask.add_str(args[i])
+                }
+            }
+        } else if arg.contains("://") {
+            extract_url_secrets(arg, mut mask)
+        }
+        i += 1
     }
 }

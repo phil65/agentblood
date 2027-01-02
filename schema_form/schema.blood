@@ -306,8 +306,8 @@ priv fn extract_group(mut doc: SchemaDoc, cur_ptr: str, schema: std.json.Value) 
     }
 }
 
-priv fn extract_required_set(schema: std.json.Value) -> Set<str> {
-    let out: Set<str> = Set.new()
+priv fn extract_required_set(schema: std.json.Value) -> std.BTreeSet<str> {
+    let out: std.BTreeSet<str> = std.BTreeSet.new()
     if schema.get_view("required") is .Some(req_view) {
         if req_view is .List { items } {
             for i in 0..items.len() {
@@ -622,10 +622,9 @@ priv fn json_eq(a: std.json.Value, b: std.json.Value) -> bool {
                     if map_a.len() != map_b.len() {
                         return false
                     }
-                    for k in map_a.keys_view() {
-                        let .Some(va_i) = map_a.get_view(k) else { return false }
+                    for (k, va_i) in map_a.entries_cloned() {
                         let .Some(vb_i) = map_b.get_view(k) else { return false }
-                        if !json_eq(va_i.to_owned(), vb_i.to_owned()) {
+                        if !json_eq(va_i, vb_i.to_owned()) {
                             return false
                         }
                     }
@@ -637,8 +636,8 @@ priv fn json_eq(a: std.json.Value, b: std.json.Value) -> bool {
     }
 }
 
-priv fn object_last_map(keys: buf<str>, values: buf<std.json.Value>) -> Map<str, std.json.Value> {
-    let out: Map<str, std.json.Value> = Map.new()
+priv fn object_last_map(keys: buf<str>, values: buf<std.json.Value>) -> std.BTreeMap<str, std.json.Value> {
+    let out: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new()
     let n = std.num.min<u64>(keys.len(), values.len())
     for i in 0..n {
         out.insert(keys.get(i).clone(), values.get(i).clone())

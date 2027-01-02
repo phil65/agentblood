@@ -864,3 +864,76 @@ test "empty scene, single element export, transparent background, and image plac
     let rng = excalidraw.RoughRng.new(0)
     assert approx(rng.next(), 0.0, 1e-9)
 }
+
+test "extreme 1e18 coordinates in hachure and zigzag fills return quickly without hang or OOM" {
+    let huge_poly: Vec<excalidraw.Point> = [
+        excalidraw.Point.new(1.0e18, 1.0e18),
+        excalidraw.Point.new(1.0e18 + 100.0, 1.0e18),
+        excalidraw.Point.new(1.0e18 + 100.0, 1.0e18 + 100.0),
+        excalidraw.Point.new(1.0e18, 1.0e18 + 100.0),
+    ]
+    assert excalidraw.hachure_polygon(huge_poly, 6.0, -41.0, 1, 0.5).is_empty()
+    assert excalidraw.cross_hatch_polygon(huge_poly, 6.0, -41.0, 1, 0.5).is_empty()
+    assert excalidraw.zigzag_polygon(huge_poly, 1.0, 1).is_empty()
+
+    let nan_poly: Vec<excalidraw.Point> = [
+        excalidraw.Point.new(0.0, 0.0),
+        excalidraw.Point.new(std.f64.NAN, 0.0),
+        excalidraw.Point.new(10.0, 10.0),
+    ]
+    assert excalidraw.hachure_polygon(nan_poly, 6.0, -41.0, 1, 0.5).is_empty()
+    assert excalidraw.zigzag_polygon(nan_poly, 1.0, 1).is_empty()
+}
+
+test "svg image export enforces data:image/ scheme allowlist and rejects http/file URLs" {
+    let files: std.BTreeMap<str, excalidraw.BinaryFileData> = std.BTreeMap.new()
+    files.insert("ok", excalidraw.BinaryFileData {
+        id: "ok"
+        mime_type: "image/png"
+        data_url: "DATA:IMAGE/PNG;base64,iVBORw0KGgo="
+    })
+    files.insert("http-bad", excalidraw.BinaryFileData {
+        id: "http-bad"
+        mime_type: "image/png"
+        data_url: "http://169.254.169.254/latest/meta-data"
+    })
+    files.insert("file-bad", excalidraw.BinaryFileData {
+        id: "file-bad"
+        mime_type: "image/png"
+        data_url: "file:///etc/passwd"
+    })
+    let scene = excalidraw.Scene {
+        elements: [
+            excalidraw.Element { id: "i1", kind: .Image { file_id: .Some("ok") }, x: 0.0, y: 0.0, width: 40.0, height: 40.0 }
+            excalidraw.Element { id: "i2", kind: .Image { file_id: .Some("http-bad") }, x: 50.0, y: 0.0, width: 40.0, height: 40.0 }
+            excalidraw.Element { id: "i3", kind: .Image { file_id: .Some("file-bad") }, x: 100.0, y: 0.0, width: 40.0, height: 40.0 }
+        ]
+        files
+    }
+    let out = excalidraw.to_svg(scene)
+    assert out.contains("href=\"DATA:IMAGE/PNG;base64,iVBORw0KGgo=\"")
+    assert !out.contains("169.254.169.254")
+    assert !out.contains("/etc/passwd")
+    assert out.contains("image</text>")
+    assert_valid_xml(out) catch { _ => assert false }
+}
+
+test "frame label headroom is included in scene bounds so topmost frame labels are not clipped" {
+    let frame = excalidraw.Element {
+        id: "fr-top"
+        kind: .Frame { name: .Some("Top Frame") }
+        x: 10.0
+        y: 20.0
+        width: 200.0
+        height: 120.0
+    }
+    let scene = excalidraw.Scene { elements: [frame] }
+    let .Some(sb) = scene.bounds() else {
+        assert false
+        return
+    }
+    // Label renders at y - 20.0; bounds must extend above y = 20.0 to y - 24.0 = -4.0
+    assert sb.min_y <= 0.0
+    assert approx(sb.min_y, -4.0, 1e-6)
+    assert approx(sb.max_y, 140.0, 1e-6)
+}

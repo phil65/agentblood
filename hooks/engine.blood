@@ -68,7 +68,7 @@ pub fn Engine.new() -> Engine {
 
 /// Builds an engine from `configs`, validating all entries and rejecting duplicate IDs.
 pub fn Engine.from_configs(configs: Vec<HookConfig>) -> Engine fails { Error } {
-    let seen: Set<str> = Set.new()
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
     let compiled: Vec<CompiledHook> = Vec.with_capacity(configs.len())
     for cfg in configs {
         if !seen.insert(cfg.id.clone()) {
@@ -91,7 +91,9 @@ pub fn Engine.first_match(e: Engine, input: std.json.Value) -> Option<MatchResul
         if h.config.disabled {
             continue
         }
-        let matched = h.when.eval(input)
+        let .Ok(matched) = try h.when.eval(input) else {
+            continue
+        }
         if !Filter.is_truthy(matched) {
             continue
         }
@@ -207,14 +209,14 @@ pub fn Engine.try_hook(
     }
     let out: Vec<TrialResult> = Vec.with_capacity(inputs.len())
     for input in inputs {
-        let matched = when_filter.eval(input)
+        let matched = when_filter.eval(input)?
         if !Filter.is_truthy(matched) {
             out.push(.DoesNotFire)
             continue
         }
         let with_match = attach_match(input, matched)
         let replaced: Option<std.json.Value> = if set_filter is .Some(sf) {
-            let v = sf.eval(with_match)
+            let v = sf.eval(with_match)?
             if v.is_null() { .None } else { .Some(move v) }
         } else {
             .None
@@ -252,7 +254,9 @@ priv fn outcome_for_hook(
 ) -> HookOutcome {
     if h.set is .Some(set_filter) {
         let with_match = attach_match(input, matched)
-        let replaced = set_filter.eval(with_match)
+        let .Ok(replaced) = try set_filter.eval(with_match) else {
+            return .Continue
+        }
         if replaced.is_null() {
             return .Continue
         }

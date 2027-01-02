@@ -67,9 +67,10 @@ pub fn SecretMask.add_env(mut m: SecretMask, entries: Vec<(str, str)>) {
 }
 
 /// Masks all registered secrets in `text`, replacing occurrences with [[REDACTED_MARKER]].
-/// Preserves valid JSON structure if `text` is a serialized JSON object or array.
+/// Always parses JSON objects, arrays, and strings before checking raw substrings so
+/// Unicode-escaped secrets (e.g. `"abc\u0064ef"`) and numeric JSON secrets cannot bypass redaction.
 pub fn SecretMask.mask_text(m: SecretMask, text: str) -> str {
-    if m.secrets.is_empty() || !contains_any_secret(text, m.secrets) {
+    if m.secrets.is_empty() {
         return text.clone()
     }
     let trimmed = text.trim()
@@ -78,27 +79,59 @@ pub fn SecretMask.mask_text(m: SecretMask, text: str) -> str {
             return REDACTED_MARKER.clone()
         }
     }
-    if trimmed.starts_with("{") || trimmed.starts_with("[") {
+    if trimmed.starts_with("{") || trimmed.starts_with("[") || trimmed.starts_with("\"") {
         let parsed: Option<std.json.Value> = try std.json.Value.parse(trimmed)
         if parsed is .Some(val) {
-            return m.mask_json(val).encode()
+            let changed = false
+            let masked = mask_json_tracked(m, val, mut changed)
+            if changed {
+                return masked.encode()
+            }
+            if !contains_any_secret(text, m.secrets) {
+                return text.clone()
+            }
+            return replace_all_secrets(text, m.secrets)
         }
+    }
+    if !contains_any_secret(text, m.secrets) {
+        return text.clone()
     }
     replace_all_secrets(text, m.secrets)
 }
 
-/// Recursively masks all registered secrets in strings and object keys inside `value`.
+/// Recursively masks all registered secrets in strings, numbers/primitives, and object keys inside `value`.
 pub fn SecretMask.mask_json(m: SecretMask, value: std.json.Value) -> std.json.Value {
     if m.secrets.is_empty() {
         return value.clone()
     }
+    let changed = false
+    mask_json_tracked(m, value, mut changed)
+}
+
+priv fn mask_json_tracked(m: SecretMask, value: std.json.Value, mut changed: bool) -> std.json.Value {
     match value {
-        .Null | .Bool { .. } | .Number { .. } => value.clone()
-        .Str { value: s } => .Str { value: replace_all_secrets(s, m.secrets) }
+        .Null | .Bool { .. } => value.clone()
+        .Number { .. } => {
+            let repr = value.encode()
+            let masked = replace_all_secrets(repr, m.secrets)
+            if masked != repr {
+                changed = true
+                .Str { value: move masked }
+            } else {
+                value.clone()
+            }
+        }
+        .Str { value: s } => {
+            let masked = replace_all_secrets(s, m.secrets)
+            if masked != s {
+                changed = true
+            }
+            .Str { value: move masked }
+        }
         .List { items } => {
             let out: Vec<std.json.Value> = Vec.with_capacity(items.len())
             for i in 0..items.len() {
-                out.push(m.mask_json(items.get(i)))
+                out.push(mask_json_tracked(m, items.get(i), mut changed))
             }
             .List { items: move out.items }
         }
@@ -106,8 +139,12 @@ pub fn SecretMask.mask_json(m: SecretMask, value: std.json.Value) -> std.json.Va
             let n = std.num.min<u64>(keys.len(), values.len())
             let obj = std.json.object()
             for i in 0..n {
-                let k = replace_all_secrets(keys.get(i), m.secrets)
-                let v = m.mask_json(values.get(i))
+                let raw_k = keys.get(i)
+                let k = replace_all_secrets(raw_k, m.secrets)
+                if k != raw_k {
+                    changed = true
+                }
+                let v = mask_json_tracked(m, values.get(i), mut changed)
                 obj.push(k, v)
             }
             obj.finish()

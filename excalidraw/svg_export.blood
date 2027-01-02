@@ -54,11 +54,16 @@ priv fn find_or_add_clip(mut clips: Vec<ClipRect>, target: ClipRect) -> u64 {
     idx
 }
 
+priv fn is_allowed_image_data_url(url: str) -> bool {
+    let prefix = "data:image/"
+    url.len() >= prefix.len() && std.text.eq_ignore_ascii_case(url[0..prefix.len()], prefix)
+}
+
 priv fn write_drawable_svg(
     mut out: std.bytes.Bytes,
     d: Drawable,
     clip_id: Option<u64>,
-    files: Map<str, BinaryFileData>,
+    files: std.BTreeMap<str, BinaryFileData>,
     dark_mode: bool,
 ) {
     let has_rot = std.f64.abs(d.angle) > 1e-9
@@ -131,7 +136,11 @@ priv fn write_drawable_svg(
         out.push_str("</text>")
     } else if d.image is .Some(img) {
         let data_url: Option<str> = if img.file_id is .Some(fid) {
-            if files.get_view(fid) is .Some(bf) { .Some(bf.data_url.clone()) } else { .None }
+            if files.get_view(fid) is .Some(bf) && is_allowed_image_data_url(bf.data_url) {
+                .Some(bf.data_url.clone())
+            } else {
+                .None
+            }
         } else {
             .None
         }
@@ -232,7 +241,7 @@ priv fn export_drawables_svg(
     bounds: Bounds,
     drawables: Vec<Drawable>,
     bg_color: str,
-    files: Map<str, BinaryFileData>,
+    files: std.BTreeMap<str, BinaryFileData>,
     options: SvgOptions,
     dark_mode: bool,
 ) -> str {
@@ -330,6 +339,6 @@ pub fn element_to_svg(element: Element, options: SvgOptions = SvgOptions {}) -> 
     let bounds = element.bounds()
     let drawables = render_element(element)
     let bg = options.background.clone() ?? "#ffffff"
-    let empty_files: Map<str, BinaryFileData> = Map.new()
+    let empty_files: std.BTreeMap<str, BinaryFileData> = std.BTreeMap.new()
     export_drawables_svg(bounds, drawables, bg, empty_files, options, options.dark_mode)
 }

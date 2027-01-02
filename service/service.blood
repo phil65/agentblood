@@ -441,8 +441,8 @@ priv fn parse_pick_request_json(v: std.json.Value) -> PickRequest fails { script
     req
 }
 
-priv fn parse_f64_map(v: std.json.Value) -> Map<str, f64> fails { script_engine.Error } {
-    let out: Map<str, f64> = Map.new()
+priv fn parse_f64_map(v: std.json.Value) -> std.BTreeMap<str, f64> fails { script_engine.Error } {
+    let out: std.BTreeMap<str, f64> = std.BTreeMap.new()
     match v {
         .Object { keys, values } => {
             let n = std.num.min<u64>(keys.len(), values.len())

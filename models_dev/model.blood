@@ -17,7 +17,7 @@ pub struct Provider {
     /// Its documentation URL.
     pub doc: Option<str> = .None
     /// Its models by their ID, sorted by ID.
-    pub models: std.OrderedMap<str, Model> = std.OrderedMap.new()
+    pub models: std.BTreeMap<str, Model> = std.BTreeMap.new()
 }
 
 /// A model as one provider serves it. Limits and prices can differ between providers.
@@ -451,21 +451,16 @@ priv fn decode_model(c: std.json.Cursor) -> Model fails { std.json.Bad } {
     }
 }
 
-priv fn decode_models_map(c: std.json.Cursor) -> std.OrderedMap<str, Model> fails { std.json.Bad } {
-    if c.kind()? is .Null { return std.OrderedMap.new() }
+priv fn decode_models_map(c: std.json.Cursor) -> std.BTreeMap<str, Model> fails { std.json.Bad } {
+    if c.kind()? is .Null { return std.BTreeMap.new() }
     let cur = c
-    let entries: Vec<(str, Model)> = []
+    let out: std.BTreeMap<str, Model> = std.BTreeMap.new()
     while cur.next_field()? is .Some(field) {
         let key = field.key_str()?
         let parsed: Option<Model> = try decode_model(field.value)
         if parsed is .Some(model) {
-            entries.push((move key, move model))
+            out.insert(move key, move model)
         }
-    }
-    entries.sort_by(|a, b| std.text.cmp(a.0, b.0))
-    let out: std.OrderedMap<str, Model> = std.OrderedMap.with_capacity(entries.len())
-    for pair in entries {
-        out.insert(pair.0.clone(), pair.1.clone())
     }
     out
 }
@@ -478,7 +473,7 @@ priv fn decode_provider(c: std.json.Cursor) -> Provider fails { std.json.Bad } {
     let api: Option<str> = .None
     let npm: Option<str> = .None
     let doc: Option<str> = .None
-    let models: std.OrderedMap<str, Model> = std.OrderedMap.new()
+    let models: std.BTreeMap<str, Model> = std.BTreeMap.new()
     while cur.next_field()? is .Some(field) {
         let key = field.key_str()?
         match key {

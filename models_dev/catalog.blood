@@ -3,9 +3,9 @@ namespace models_dev
 
 /// All models of all providers.
 pub struct Catalog {
-    priv providers: std.OrderedMap<str, Provider> = std.OrderedMap.new()
+    priv providers: std.BTreeMap<str, Provider> = std.BTreeMap.new()
     /// The provider that is the maker of a model, by the model's ID.
-    priv makers: Map<str, str> = Map.new()
+    priv makers: std.BTreeMap<str, str> = std.BTreeMap.new()
     priv outdated: bool = false
 }
 
@@ -34,19 +34,16 @@ pub fn Catalog.from_json_bytes(bytes: [u8]) -> Catalog fails { Error } {
     if !cur.at_end() {
         fail Error.Json { message: "trailing data after catalog JSON" }
     }
-    entries.sort_by(|a, b| std.text.cmp(a.0, b.0))
-    let providers: std.OrderedMap<str, Provider> = std.OrderedMap.with_capacity(entries.len())
-    let makers: Map<str, str> = Map.new()
+    let providers: std.BTreeMap<str, Provider> = std.BTreeMap.new()
+    let makers: std.BTreeMap<str, str> = std.BTreeMap.new()
     for pair in entries {
         let pkey = pair.0.clone()
         let provider = pair.1.clone()
-        for i in 0..provider.models.len() {
-            let .Some(mkey_v) = provider.models.key_view_at(i) else { continue }
-            let .Some(model_v) = provider.models.value_view_at(i) else { continue }
-            if model_v.canonical_model_id is .Some(canonical) {
+        for (mkey, model) in provider.models.entries_cloned() {
+            if model.canonical_model_id is .Some(canonical) {
                 if split_once(canonical, "/") is .Some((cp, cm)) {
-                    if cp == pkey && cm == mkey_v.to_owned() {
-                        makers.insert(mkey_v.to_owned(), pkey.clone())
+                    if cp == pkey && cm == mkey {
+                        makers.insert(mkey.clone(), pkey.clone())
                     }
                 }
             }
@@ -63,7 +60,11 @@ pub fn Catalog.is_outdated(c: Catalog) -> bool {
 
 /// The providers, in the order of their IDs.
 pub fn Catalog.providers(c: Catalog) -> Vec<Provider> {
-    c.providers.values()
+    let out: Vec<Provider> = []
+    for (_, p) in c.providers.entries_cloned() {
+        out.push(p.clone())
+    }
+    out
 }
 
 /// A provider by its ID.
@@ -78,14 +79,21 @@ pub fn Catalog.model(c: Catalog, provider: str, id: str) -> Option<Model> {
 }
 
 /// Every model of every provider, in provider-ID and model-ID order.
+/// Each returned `Provider` carries provider metadata with an empty `models` map to avoid O(N^2) cloning.
 pub fn Catalog.models(c: Catalog) -> Vec<(Provider, Model)> {
     let out: Vec<(Provider, Model)> = []
-    for i in 0..c.providers.len() {
-        let .Some(pv) = c.providers.value_view_at(i) else { continue }
-        let p = pv.to_owned()
-        for k in 0..p.models.len() {
-            let .Some(mv) = p.models.value_view_at(k) else { continue }
-            out.push((p.clone(), mv.to_owned()))
+    for (_, p) in c.providers.entries_cloned() {
+        let header = Provider {
+            id: p.id.clone()
+            name: p.name.clone()
+            env: p.env.clone()
+            api: p.api.clone()
+            npm: p.npm.clone()
+            doc: p.doc.clone()
+            models: std.BTreeMap.new()
+        }
+        for (_, m) in p.models.entries_cloned() {
+            out.push((header.clone(), m.clone()))
         }
     }
     out
@@ -100,7 +108,7 @@ pub fn Catalog.find(c: Catalog, id: str) -> Option<Model> {
             return .Some(m)
         }
     }
-    let .Some(maker) = c.makers.lookup(id) else { return .None }
+    let .Some(maker) = c.makers.get_cloned(id) else { return .None }
     c.model(maker, id)
 }
 
@@ -113,8 +121,7 @@ pub fn Catalog.find_by_name(c: Catalog, name: str) -> Option<Model> {
     }
     let found: Option<Model> = .None
     let count: u64 = 0
-    for mid in c.makers.keys_view() {
-        let .Some(provider) = c.makers.lookup(mid) else { continue }
+    for (mid, provider) in c.makers.entries_cloned() {
         let .Some(model) = c.model(provider, mid) else { continue }
         let before: Option<str> = try std.text.strip_suffix(model.name, trimmed)
         if before is .Some(prefix) {

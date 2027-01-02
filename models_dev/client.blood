@@ -96,8 +96,15 @@ pub fn Client.load(c: Client) -> Catalog needs { http.Client, std.sys.Fs, std.sy
 }
 
 /// Cache file path: ETag in the first line, then the JSON body.
+/// Custom URLs get a SHA-256 suffix so different endpoints never share cached data or ETags.
 priv fn copy_path(c: Client) -> str {
-    std.path.join(c.cache_dir, "models-dev.txt")
+    if c.url == URL {
+        std.path.join(c.cache_dir, "models-dev.txt")
+    } else {
+        let digest = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(c.url)))
+        let suffix = digest[0..16]
+        std.path.join(c.cache_dir, "models-dev-$suffix.txt")
+    }
 }
 
 priv fn read_cache(c: Client) -> Option<(str, Catalog)> needs { std.sys.Fs } {

@@ -346,14 +346,15 @@ priv fn send_json<T: std.Json>(config: Config, path: str, body: Option<str>) -> 
             fail Error.Transport { message: redact_text(config.api_key, err.describe()) }
     }
 
+    if !resp.is_ok() {
+        let err_data = std.text.from_utf8_lossy(resp.bytes())
+        fail parse_http_error(config.api_key, resp.status, err_data)
+    }
+
     let data: str = try {
         resp.text()?
     } catch {
         err => fail Error.Transport { message: redact_text(config.api_key, err.describe()) }
-    }
-
-    if !resp.is_ok() {
-        fail parse_http_error(config.api_key, resp.status, data)
     }
 
     try {

@@ -131,9 +131,16 @@ pub fn Filter.compile(source: str) -> Filter fails { Error } {
     Filter { source: source.clone(), nodes: move parser.nodes, root }
 }
 
-/// Evaluates the compiled filter against `input`.
-pub fn Filter.eval(f: Filter, input: std.json.Value) -> std.json.Value {
-    eval_node(f.nodes, f.root, input)
+/// Maximum number of evaluator steps allowed per [[Filter.eval]] call.
+pub const MAX_EVAL_STEPS: u64 = 10_000
+
+/// Maximum estimated byte size of any intermediate or resulting JSON value during [[Filter.eval]].
+pub const MAX_VALUE_BYTES: u64 = 1_048_576
+
+/// Evaluates the compiled filter against `input`, enforcing step and value-size budgets.
+pub fn Filter.eval(f: Filter, input: std.json.Value) -> std.json.Value fails { Error } {
+    let budget = EvalBudget {}
+    eval_node(f.nodes, f.root, input, mut budget)?
 }
 
 // ---------------------------------------------------------------------------
@@ -683,7 +690,61 @@ priv fn Parser.parse_call1(mut p: Parser, kind: Builtin1) -> u64 fails { Error }
 // Evaluator
 // ---------------------------------------------------------------------------
 
-priv fn eval_node(nodes: Vec<ExprNode>, idx: u64, input: std.json.Value) -> std.json.Value {
+@derive(std.Copy)
+priv struct EvalBudget {
+    pub steps: u64 = 0
+}
+
+priv fn charge_step(mut budget: EvalBudget) fails { Error } {
+    budget.steps += 1
+    if budget.steps > MAX_EVAL_STEPS {
+        fail Error.FilterEval { message: "filter evaluation exceeded $MAX_EVAL_STEPS steps" }
+    }
+}
+
+priv fn estimate_value_bytes(v: std.json.Value, limit: u64) -> u64 {
+    match v {
+        .Null => 4
+        .Bool { .. } => 5
+        .Number { .. } => 16
+        .Str { value } => value.len() + 2
+        .List { items } => {
+            let total: u64 = 2
+            for i in 0..items.len() {
+                total += 1 + estimate_value_bytes(items.get(i), limit)
+                if total > limit {
+                    return total
+                }
+            }
+            total
+        }
+        .Object { keys, values } => {
+            let total: u64 = 2
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                total += keys.get(i).len() + 4 + estimate_value_bytes(values.get(i), limit)
+                if total > limit {
+                    return total
+                }
+            }
+            total
+        }
+    }
+}
+
+priv fn check_value_size(v: std.json.Value) fails { Error } {
+    if estimate_value_bytes(v, MAX_VALUE_BYTES) > MAX_VALUE_BYTES {
+        fail Error.FilterEval { message: "filter value size exceeded $MAX_VALUE_BYTES bytes" }
+    }
+}
+
+priv fn eval_node(
+    nodes: Vec<ExprNode>,
+    idx: u64,
+    input: std.json.Value,
+    mut budget: EvalBudget,
+) -> std.json.Value fails { Error } {
+    charge_step(mut budget)?
     match nodes[idx] {
         .Identity => input.clone()
         .Null => .Null
@@ -692,54 +753,72 @@ priv fn eval_node(nodes: Vec<ExprNode>, idx: u64, input: std.json.Value) -> std.
         .Float { value } => std.json.Value.from_f64(value)
         .Str { value } => .Str { value: value.clone() }
         .Field { target, name } => {
-            let obj = eval_node(nodes, target, input)
+            let obj = eval_node(nodes, target, input, mut budget)?
             get_field(obj, name)
         }
         .Index { target, index } => {
-            let container = eval_node(nodes, target, input)
-            let idx_val = eval_node(nodes, index, input)
+            let container = eval_node(nodes, target, input, mut budget)?
+            let idx_val = eval_node(nodes, index, input, mut budget)?
             get_index(container, idx_val)
         }
-        .Optional { target } => eval_node(nodes, target, input)
+        .Optional { target } => eval_node(nodes, target, input, mut budget)?
         .Not { target } => {
-            let v = eval_node(nodes, target, input)
+            let v = eval_node(nodes, target, input, mut budget)?
             .Bool { value: !Filter.is_truthy(v) }
         }
         .Neg { target } => {
-            let v = eval_node(nodes, target, input)
+            let v = eval_node(nodes, target, input, mut budget)?
             if v.as_i64() is .Some(n) {
-                std.json.Value.from_i64(-n)
+                match try n.checked_neg() {
+                    .Ok(neg) => std.json.Value.from_i64(neg)
+                    .Err(_) => std.json.Value.from_f64(-(n.to_f64()))
+                }
             } else if v.as_f64() is .Some(f) {
                 std.json.Value.from_f64(-f)
             } else {
                 .Null
             }
         }
-        .Binary { op, left, right } => eval_binary(nodes, op, left, right, input)
+        .Binary { op, left, right } => eval_binary(nodes, op, left, right, input, mut budget)?
         .Call0 { kind } => eval_builtin0(kind, input)
         .Call1 { kind, arg } => {
-            let arg_val = eval_node(nodes, arg, input)
+            let arg_val = eval_node(nodes, arg, input, mut budget)?
             eval_builtin1(kind, input, arg_val)
         }
         .Array { items } => {
             let out: Vec<std.json.Value> = Vec.with_capacity(items.len())
+            let acc_bytes: u64 = 2
             for item_idx in items {
-                out.push(eval_node(nodes, item_idx, input))
+                let item_val = eval_node(nodes, item_idx, input, mut budget)?
+                acc_bytes += 1 + estimate_value_bytes(item_val, MAX_VALUE_BYTES)
+                if acc_bytes > MAX_VALUE_BYTES {
+                    fail Error.FilterEval { message: "filter value size exceeded $MAX_VALUE_BYTES bytes" }
+                }
+                out.push(move item_val)
             }
             .List { items: move out.items }
         }
         .Object { entries } => {
             let obj = std.json.object()
+            let acc_bytes: u64 = 2
             for entry in entries {
                 match entry {
                     .Static { key, value } => {
-                        let v = eval_node(nodes, value, input)
+                        let v = eval_node(nodes, value, input, mut budget)?
+                        acc_bytes += key.len() + 4 + estimate_value_bytes(v, MAX_VALUE_BYTES)
+                        if acc_bytes > MAX_VALUE_BYTES {
+                            fail Error.FilterEval { message: "filter value size exceeded $MAX_VALUE_BYTES bytes" }
+                        }
                         obj.push(key, v)
                     }
                     .Dynamic { key_expr, value } => {
-                        let kv = eval_node(nodes, key_expr, input)
+                        let kv = eval_node(nodes, key_expr, input, mut budget)?
                         if kv.as_str() is .Some(k) {
-                            let v = eval_node(nodes, value, input)
+                            let v = eval_node(nodes, value, input, mut budget)?
+                            acc_bytes += k.len() + 4 + estimate_value_bytes(v, MAX_VALUE_BYTES)
+                            if acc_bytes > MAX_VALUE_BYTES {
+                                fail Error.FilterEval { message: "filter value size exceeded $MAX_VALUE_BYTES bytes" }
+                            }
                             obj.push(k, v)
                         }
                     }
@@ -748,8 +827,10 @@ priv fn eval_node(nodes: Vec<ExprNode>, idx: u64, input: std.json.Value) -> std.
             obj.finish()
         }
         .Assign { steps, rhs, plus_assign } => {
-            let rhs_val = eval_node(nodes, rhs, input)
-            apply_assign(nodes, input, steps, 0, rhs_val, plus_assign, input)
+            let rhs_val = eval_node(nodes, rhs, input, mut budget)?
+            let assigned = apply_assign(nodes, input, steps, 0, rhs_val, plus_assign, input, mut budget)?
+            check_value_size(assigned)?
+            assigned
         }
     }
 }
@@ -760,72 +841,73 @@ priv fn eval_binary(
     left: u64,
     right: u64,
     input: std.json.Value,
-) -> std.json.Value {
+    mut budget: EvalBudget,
+) -> std.json.Value fails { Error } {
     match op {
         .Pipe => {
-            let mid = eval_node(nodes, left, input)
-            eval_node(nodes, right, mid)
+            let mid = eval_node(nodes, left, input, mut budget)?
+            eval_node(nodes, right, mid, mut budget)?
         }
         .Alt => {
-            let lv = eval_node(nodes, left, input)
-            if Filter.is_truthy(lv) { lv } else { eval_node(nodes, right, input) }
+            let lv = eval_node(nodes, left, input, mut budget)?
+            if Filter.is_truthy(lv) { lv } else { eval_node(nodes, right, input, mut budget)? }
         }
         .Or => {
-            let lv = eval_node(nodes, left, input)
+            let lv = eval_node(nodes, left, input, mut budget)?
             if Filter.is_truthy(lv) {
                 return .Bool { value: true }
             }
-            let rv = eval_node(nodes, right, input)
+            let rv = eval_node(nodes, right, input, mut budget)?
             .Bool { value: Filter.is_truthy(rv) }
         }
         .And => {
-            let lv = eval_node(nodes, left, input)
+            let lv = eval_node(nodes, left, input, mut budget)?
             if !Filter.is_truthy(lv) {
                 return .Bool { value: false }
             }
-            let rv = eval_node(nodes, right, input)
+            let rv = eval_node(nodes, right, input, mut budget)?
             .Bool { value: Filter.is_truthy(rv) }
         }
         .Eq => {
-            let lv = eval_node(nodes, left, input)
-            let rv = eval_node(nodes, right, input)
+            let lv = eval_node(nodes, left, input, mut budget)?
+            let rv = eval_node(nodes, right, input, mut budget)?
             .Bool { value: json_eq(lv, rv) }
         }
         .Ne => {
-            let lv = eval_node(nodes, left, input)
-            let rv = eval_node(nodes, right, input)
+            let lv = eval_node(nodes, left, input, mut budget)?
+            let rv = eval_node(nodes, right, input, mut budget)?
             .Bool { value: !json_eq(lv, rv) }
         }
         .Lt => {
-            let lv = eval_node(nodes, left, input)
-            let rv = eval_node(nodes, right, input)
+            let lv = eval_node(nodes, left, input, mut budget)?
+            let rv = eval_node(nodes, right, input, mut budget)?
             .Bool { value: json_cmp(lv, rv) is .Some(.Less) }
         }
         .Le => {
-            let lv = eval_node(nodes, left, input)
-            let rv = eval_node(nodes, right, input)
+            let lv = eval_node(nodes, left, input, mut budget)?
+            let rv = eval_node(nodes, right, input, mut budget)?
             let c = json_cmp(lv, rv)
             .Bool { value: c is .Some(.Less) || c is .Some(.Equal) }
         }
         .Gt => {
-            let lv = eval_node(nodes, left, input)
-            let rv = eval_node(nodes, right, input)
+            let lv = eval_node(nodes, left, input, mut budget)?
+            let rv = eval_node(nodes, right, input, mut budget)?
             .Bool { value: json_cmp(lv, rv) is .Some(.Greater) }
         }
         .Ge => {
-            let lv = eval_node(nodes, left, input)
-            let rv = eval_node(nodes, right, input)
+            let lv = eval_node(nodes, left, input, mut budget)?
+            let rv = eval_node(nodes, right, input, mut budget)?
             let c = json_cmp(lv, rv)
             .Bool { value: c is .Some(.Greater) || c is .Some(.Equal) }
         }
         .Add => {
-            let lv = eval_node(nodes, left, input)
-            let rv = eval_node(nodes, right, input)
-            json_add(lv, rv)
+            let lv = eval_node(nodes, left, input, mut budget)?
+            let rv = eval_node(nodes, right, input, mut budget)?
+            json_add(lv, rv)?
         }
         .Sub => {
-            let lv = eval_node(nodes, left, input)
-            let rv = eval_node(nodes, right, input)
+            let lv = eval_node(nodes, left, input, mut budget)?
+            let rv = eval_node(nodes, right, input, mut budget)?
             json_sub(lv, rv)
         }
     }
@@ -1019,36 +1101,76 @@ priv fn json_cmp(a: std.json.Value, b: std.json.Value) -> Option<Ordering> {
     }
 }
 
-priv fn json_add(a: std.json.Value, b: std.json.Value) -> std.json.Value {
+priv fn json_add(a: std.json.Value, b: std.json.Value) -> std.json.Value fails { Error } {
     match (a, b) {
         (.Null, other) => other.clone()
         (other, .Null) => other.clone()
-        (.Str { value: x }, .Str { value: y }) => .Str { value: "$x$y" }
+        (.Str { value: x }, .Str { value: y }) => {
+            if x.len() > MAX_VALUE_BYTES || y.len() > MAX_VALUE_BYTES - x.len() {
+                fail Error.FilterEval { message: "filter string concatenation exceeded $MAX_VALUE_BYTES bytes" }
+            }
+            .Str { value: "$x$y" }
+        }
         (.Number { .. }, .Number { .. }) => {
             if a.as_i64() is .Some(x) && b.as_i64() is .Some(y) {
-                return std.json.Value.from_i64(x + y)
+                return match try x.checked_add(y) {
+                    .Ok(sum) => std.json.Value.from_i64(sum)
+                    .Err(_) => std.json.Value.from_f64(x.to_f64() + y.to_f64())
+                }
             }
             let .Some(x) = a.as_f64() else { return .Null }
             let .Some(y) = b.as_f64() else { return .Null }
             std.json.Value.from_f64(x + y)
         }
         (.List { items: xs }, .List { items: ys }) => {
+            let a_bytes = estimate_value_bytes(a, MAX_VALUE_BYTES)
+            let b_bytes = estimate_value_bytes(b, MAX_VALUE_BYTES)
+            if a_bytes > MAX_VALUE_BYTES || b_bytes > MAX_VALUE_BYTES - a_bytes {
+                fail Error.FilterEval { message: "filter array concatenation exceeded $MAX_VALUE_BYTES bytes" }
+            }
             let out: Vec<std.json.Value> = Vec.with_capacity(xs.len() + ys.len())
             for i in 0..xs.len() { out.push(xs.get(i).clone()) }
             for j in 0..ys.len() { out.push(ys.get(j).clone()) }
             .List { items: move out.items }
         }
         (.Object { keys: xk, values: xv }, .Object { keys: yk, values: yv }) => {
-            let merged: std.OrderedMap<str, std.json.Value> = std.OrderedMap.new()
+            let a_bytes = estimate_value_bytes(a, MAX_VALUE_BYTES)
+            let b_bytes = estimate_value_bytes(b, MAX_VALUE_BYTES)
+            if a_bytes > MAX_VALUE_BYTES || b_bytes > MAX_VALUE_BYTES - a_bytes {
+                fail Error.FilterEval { message: "filter object merge exceeded $MAX_VALUE_BYTES bytes" }
+            }
+            let key_slot: std.BTreeMap<str, u64> = std.BTreeMap.new()
+            let merged_keys: Vec<str> = []
+            let merged_vals: Vec<std.json.Value> = []
             let xn = std.num.min<u64>(xk.len(), xv.len())
-            for i in 0..xn { merged.insert(xk.get(i).clone(), xv.get(i).clone()) }
+            for i in 0..xn {
+                let k = xk.get(i).clone()
+                let v = xv.get(i).clone()
+                if key_slot.get_cloned(k) is .Some(slot) {
+                    merged_vals[slot] = move v
+                } else {
+                    let slot = merged_keys.len()
+                    key_slot.insert(k.clone(), slot)
+                    merged_keys.push(move k)
+                    merged_vals.push(move v)
+                }
+            }
             let yn = std.num.min<u64>(yk.len(), yv.len())
-            for j in 0..yn { merged.insert(yk.get(j).clone(), yv.get(j).clone()) }
+            for j in 0..yn {
+                let k = yk.get(j).clone()
+                let v = yv.get(j).clone()
+                if key_slot.get_cloned(k) is .Some(slot) {
+                    merged_vals[slot] = move v
+                } else {
+                    let slot = merged_keys.len()
+                    key_slot.insert(k.clone(), slot)
+                    merged_keys.push(move k)
+                    merged_vals.push(move v)
+                }
+            }
             let obj = std.json.object()
-            for i in 0..merged.len() {
-                let .Some(k) = merged.key_view_at(i) else { continue }
-                let .Some(v) = merged.value_view_at(i) else { continue }
-                obj.push(k.to_owned(), v.to_owned())
+            for i in 0..merged_keys.len() {
+                obj.push(merged_keys[i], merged_vals[i])
             }
             obj.finish()
         }
@@ -1058,7 +1180,10 @@ priv fn json_add(a: std.json.Value, b: std.json.Value) -> std.json.Value {
 
 priv fn json_sub(a: std.json.Value, b: std.json.Value) -> std.json.Value {
     if a.as_i64() is .Some(x) && b.as_i64() is .Some(y) {
-        return std.json.Value.from_i64(x - y)
+        return match try x.checked_sub(y) {
+            .Ok(diff) => std.json.Value.from_i64(diff)
+            .Err(_) => std.json.Value.from_f64(x.to_f64() - y.to_f64())
+        }
     }
     if a.as_f64() is .Some(x) && b.as_f64() is .Some(y) {
         return std.json.Value.from_f64(x - y)
@@ -1074,21 +1199,23 @@ priv fn apply_assign(
     rhs: std.json.Value,
     plus_assign: bool,
     root_input: std.json.Value,
-) -> std.json.Value {
+    mut budget: EvalBudget,
+) -> std.json.Value fails { Error } {
+    charge_step(mut budget)?
     if depth >= steps.len() {
-        return if plus_assign { json_add(target, rhs) } else { rhs.clone() }
+        return if plus_assign { json_add(target, rhs)? } else { rhs.clone() }
     }
     match steps[depth] {
         .Field { name } => {
             let cur_child = get_field(target, name)
-            let new_child = apply_assign(nodes, cur_child, steps, depth + 1, rhs, plus_assign, root_input)
+            let new_child = apply_assign(nodes, cur_child, steps, depth + 1, rhs, plus_assign, root_input, mut budget)?
             set_object_field(target, name, move new_child)
         }
         .Index { expr } => {
-            let idx_val = eval_node(nodes, expr, root_input)
+            let idx_val = eval_node(nodes, expr, root_input, mut budget)?
             if idx_val.as_str() is .Some(key) {
                 let cur_child = get_field(target, key)
-                let new_child = apply_assign(nodes, cur_child, steps, depth + 1, rhs, plus_assign, root_input)
+                let new_child = apply_assign(nodes, cur_child, steps, depth + 1, rhs, plus_assign, root_input, mut budget)?
                 return set_object_field(target, key, move new_child)
             }
             let .Some(raw_idx) = idx_val.as_i64() else { return target.clone() }
@@ -1100,7 +1227,7 @@ priv fn apply_assign(
                         return target.clone()
                     }
                     let u = resolved.to_u64()
-                    let new_child = apply_assign(nodes, items.get(u), steps, depth + 1, rhs, plus_assign, root_input)
+                    let new_child = apply_assign(nodes, items.get(u), steps, depth + 1, rhs, plus_assign, root_input, mut budget)?
                     let out: Vec<std.json.Value> = Vec.with_capacity(items.len())
                     for i in 0..items.len() {
                         if i == u {

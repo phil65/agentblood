@@ -239,13 +239,14 @@ test "providers and models iterate in sorted ID order" {
     let all = catalog.models()
     assert all.len() == 7
     assert all[0].0.id == "anthropic" && all[0].1.id == "claude-a"
+    assert all[0].0.models.is_empty()
     assert all[1].1.id == "claude-b" && all[2].1.id == "claude-opus-5-5"
 }
 
 test "unknown shapes, modalities, and statuses do not break parsing" {
     let catalog = load_sample()?
     let .Some(odd) = catalog.provider("odd") else { assert false; return }
-    assert odd.models.keys() == ["new"]
+    assert odd.models.keys_cloned() == ["new"]
     let .Some(new_m) = odd.models.get_cloned("new") else { assert false; return }
     assert new_m.modalities.input.len() == 2
     assert new_m.modalities.input[0] == .Text
@@ -420,5 +421,40 @@ test "Client.load without a cache reports status, json, http, and 304 errors" {
         http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Any, 304u16, http.ClientHeaders.new(), []))
         let r304: Result<models_dev.Catalog, models_dev.Error> = try client.load()
         assert r304.err() == .Some(.Status { status: 304u16 })
+    }
+}
+
+test "Client.load isolates disk cache and ETags across custom URLs" {
+    provide {
+        std.sys.MemFs()
+        std.sys.Clock.Fixed
+        http.Client.Stub(http.ClientStubConfig.empty())
+    } {
+        let json_a = r#"{"provA":{"id":"provA","name":"Prov A","models":{"m-a":{"id":"m-a","name":"Model A","canonical_model_id":"provA/m-a"}}}}"#
+        let json_b = r#"{"provB":{"id":"provB","name":"Prov B","models":{"m-b":{"id":"m-b","name":"Model B","canonical_model_id":"provB/m-b"}}}}"#
+        let h_a = http.ClientHeaders.new()
+        h_a.set("ETag", "\"etag-a\"")?
+        let h_b = http.ClientHeaders.new()
+        h_b.set("ETag", "\"etag-b\"")?
+
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Target { target: "/a.json" }, 200u16, move h_a, std.bytes.of_str(json_a)))
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Target { target: "/b.json" }, 200u16, move h_b, std.bytes.of_str(json_b)))
+
+        let client_a = models_dev.Client.new("/shared-cache").with_url("https://mirror-a.example/a.json")
+        let client_b = models_dev.Client.new("/shared-cache").with_url("https://mirror-b.example/b.json")
+
+        let cat_a = client_a.load()?
+        assert cat_a.find("m-a").is_some() && cat_a.find("m-b").is_none()
+
+        // Second URL in the same cache_dir must NOT receive mirror-a's cached catalog or ETag!
+        let cat_b = client_b.load()?
+        assert cat_b.find("m-b").is_some() && cat_b.find("m-a").is_none()
+        assert http.ClientStubCtrl.request_count() == 2
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs[1].headers.get("If-None-Match").is_none()
+
+        // Distinct cache files were written in /shared-cache
+        let files = std.sys.Fs.list("/shared-cache")?
+        assert files.len() == 2
     }
 }

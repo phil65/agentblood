@@ -444,12 +444,15 @@ pub fn Element.turn(e: Element) -> (f64, Point) {
     }
 }
 
-/// Axis-aligned bounding box of `e`, accounting for rotation.
+/// Vertical headroom reserved above a `Frame` element for its rendered label.
+priv const FRAME_LABEL_HEADROOM: f64 = 24.0
+
+/// Axis-aligned bounding box of `e`, accounting for rotation and frame label headroom.
 pub fn Element.bounds(e: Element) -> Bounds {
     let w = e.width
     let h = e.height
     let center = Point { x: e.x + w / 2.0, y: e.y + h / 2.0 }
-    if e.angle != 0.0 {
+    let base = if e.angle != 0.0 {
         let corners = [
             Point.new(e.x, e.y).rotate(e.angle, center),
             Point.new(e.x + w, e.y).rotate(e.angle, center),
@@ -460,6 +463,27 @@ pub fn Element.bounds(e: Element) -> Bounds {
     } else {
         Bounds.new(e.x, e.y, e.x + w, e.y + h)
     }
+    if e.kind is .Frame { name } {
+        let label = name ?? "Frame"
+        let label_w = text_width(label, 14.0)
+        let lx0 = e.x
+        let ly0 = e.y - FRAME_LABEL_HEADROOM
+        let lx1 = e.x + label_w
+        let ly1 = e.y
+        let label_bounds = if e.angle != 0.0 {
+            let lcorners = [
+                Point.new(lx0, ly0).rotate(e.angle, center),
+                Point.new(lx1, ly0).rotate(e.angle, center),
+                Point.new(lx1, ly1).rotate(e.angle, center),
+                Point.new(lx0, ly1).rotate(e.angle, center),
+            ]
+            Bounds.from_points(lcorners) ?? Bounds.new(lx0, ly0, lx1, ly1)
+        } else {
+            Bounds.new(lx0, ly0, lx1, ly1)
+        }
+        return base.union(label_bounds)
+    }
+    base
 }
 
 /// Scene-level editor and view state.
@@ -477,7 +501,7 @@ pub struct AppState {
 pub struct Scene {
     pub elements: Vec<Element> = []
     pub app_state: AppState = AppState {}
-    pub files: Map<str, BinaryFileData> = Map.new()
+    pub files: std.BTreeMap<str, BinaryFileData> = std.BTreeMap.new()
 }
 
 pub fn Scene.new() -> Scene {
@@ -767,7 +791,7 @@ pub fn Scene.from_json(text: str) -> Scene fails { Error } {
         AppState {}
     }
 
-    let files: Map<str, BinaryFileData> = Map.new()
+    let files: std.BTreeMap<str, BinaryFileData> = std.BTreeMap.new()
     if root.get("files") is .Some(fn_node) && fn_node.is_object() {
         let fit = fn_node.fields()
         loop {

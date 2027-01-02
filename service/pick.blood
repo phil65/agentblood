@@ -7,9 +7,9 @@ pub struct PickRequest {
     /// Measure to optimize (highest wins). Prefix with `-` for lowest (e.g. `"-price"`).
     pub best: str
     /// Lower limits by measure name, or `"quota"` for minimum remaining quota percentage.
-    pub min: Map<str, f64> = Map.new()
+    pub min: std.BTreeMap<str, f64> = std.BTreeMap.new()
     /// Upper limits by measure name (e.g. `{"price": 5.0}`).
-    pub max: Map<str, f64> = Map.new()
+    pub max: std.BTreeMap<str, f64> = std.BTreeMap.new()
     /// Required input modalities (e.g. `[.Image, .Video]`).
     pub accepts: Vec<models_dev.Modality> = []
     /// Restrict to these agent IDs (empty = all agents).
@@ -145,7 +145,7 @@ pub fn pick_detailed(req: PickRequest, candidates: Vec<Candidate>) -> PickResult
 
     // Deduplicate identical (agent_id, model_id)
     let deduped: Vec<Candidate> = []
-    let seen_pairs: Set<str> = Set.new()
+    let seen_pairs: std.BTreeSet<str> = std.BTreeSet.new()
     for sc in scored {
         let key = "${sc.candidate.agent_id}\n${sc.candidate.model_id}"
         if seen_pairs.insert(move key) {
@@ -166,8 +166,8 @@ pub fn pick_detailed(req: PickRequest, candidates: Vec<Candidate>) -> PickResult
     }
 }
 
-priv fn check_min_limits(c: Candidate, min_limits: Map<str, f64>) -> Option<str> {
-    for (k, floor) in min_limits.entries() {
+priv fn check_min_limits(c: Candidate, min_limits: std.BTreeMap<str, f64>) -> Option<str> {
+    for (k, floor) in min_limits.entries_cloned() {
         if comparable_name(k) == "quota" {
             let .Some(q) = c.quota else { return .Some("quota unknown") }
             if q < floor {
@@ -183,8 +183,8 @@ priv fn check_min_limits(c: Candidate, min_limits: Map<str, f64>) -> Option<str>
     .None
 }
 
-priv fn check_max_limits(c: Candidate, max_limits: Map<str, f64>) -> Option<str> {
-    for (k, ceil) in max_limits.entries() {
+priv fn check_max_limits(c: Candidate, max_limits: std.BTreeMap<str, f64>) -> Option<str> {
+    for (k, ceil) in max_limits.entries_cloned() {
         if comparable_name(k) == "quota" {
             let .Some(q) = c.quota else { return .Some("quota unknown") }
             if q > ceil {
@@ -229,7 +229,7 @@ priv fn compare_scored(a: ScoredCandidate, b: ScoredCandidate, lowest: bool) -> 
 
 priv fn select_diverse(ranked: Vec<Candidate>, limit: u64, same_vendor: bool) -> Vec<Candidate> {
     let out: Vec<Candidate> = []
-    let seen_keys: Set<str> = Set.new()
+    let seen_keys: std.BTreeSet<str> = std.BTreeSet.new()
     for c in ranked {
         if out.len() >= limit {
             break

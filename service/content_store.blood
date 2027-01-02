@@ -104,23 +104,67 @@ pub fn ContentStore.entries(store: ContentStore, id: SnapshotId) -> Vec<Entry> n
 
 /// Restores `dir` to match snapshot `id`, writing or deleting ONLY entries that differ.
 /// Files whose current SHA-256 already matches the snapshot are left untouched.
+/// Validates destination safety, every manifest entry path, and every referenced blob's existence,
+/// SHA-256 digest, and byte length BEFORE performing any filesystem mutation.
 pub fn ContentStore.restore(
     store: ContentStore,
     id: SnapshotId,
     dir: str,
 ) -> RestoreStats needs { std.sys.Fs } fails { Error } {
+    validate_restore_dir(dir)?
     let target_entries = store.entries(id)?
+
+    // Preflight: validate every manifest entry path and verify every blob's existence, size, and SHA-256
+    // BEFORE creating, pruning, or writing anything in `dir`.
+    let target_map: std.BTreeMap<str, EntryKind> = std.BTreeMap.new()
+    let verified_blobs: std.BTreeMap<str, Vec<u8>> = std.BTreeMap.new()
+    for entry in target_entries {
+        validate_entry_path(entry.path)?
+        if target_map.contains(entry.path) {
+            fail Error.InvalidInput { message: "duplicate manifest entry '${entry.path}'" }
+        }
+        if entry.kind is .File { size, hash } {
+            if !is_valid_sha256(hash) {
+                fail Error.Io { message: "invalid blob hash '$hash' for '${entry.path}'" }
+            }
+            if verified_blobs.get_view(hash) is .Some(cached) {
+                if cached.len() != size {
+                    fail Error.Io {
+                        message: "corrupted blob '$hash' for '${entry.path}': expected $size bytes, got ${cached.len()}"
+                    }
+                }
+            } else {
+                let blob_path = std.path.join(store.blobs_dir, hash)
+                let blob_bytes: Vec<u8> = try {
+                    std.sys.Fs.read(blob_path)?
+                } catch {
+                    std.sys.IoError { kind, .. } => fail Error.Io {
+                        message: "missing blob '$hash' for '${entry.path}': $kind"
+                    }
+                }
+                if blob_bytes.len() != size {
+                    fail Error.Io {
+                        message: "corrupted blob '$hash' for '${entry.path}': expected $size bytes, got ${blob_bytes.len()}"
+                    }
+                }
+                if sha256_hex(blob_bytes.view_of()) != hash {
+                    fail Error.Io {
+                        message: "corrupted blob '$hash' for '${entry.path}': SHA-256 mismatch"
+                    }
+                }
+                verified_blobs.insert(hash.clone(), move blob_bytes)
+            }
+        }
+        target_map.insert(entry.path.clone(), entry.kind.clone())
+    }
+
+    // Preflight passed 100%; now apply the incremental restore.
     try {
         std.sys.Fs.make_dir_all(dir)?
     } catch {
         std.sys.IoError { kind, .. } => fail Error.Io {
             message: "failed to ensure directory '$dir': $kind"
         }
-    }
-
-    let target_map: std.OrderedMap<str, EntryKind> = std.OrderedMap.with_capacity(target_entries.len())
-    for entry in target_entries {
-        target_map.insert(entry.path.clone(), entry.kind.clone())
     }
 
     let stats = RestoreStats {}
@@ -147,9 +191,6 @@ pub fn ContentStore.restore(
                 }
             }
             .File { hash, .. } => {
-                if !is_valid_sha256(hash) {
-                    fail Error.Io { message: "invalid blob hash '$hash' for '${entry.path}'" }
-                }
                 if is_file(full_path) {
                     let current_bytes: Vec<u8> = try {
                         std.sys.Fs.read(full_path)?
@@ -163,13 +204,8 @@ pub fn ContentStore.restore(
                         continue
                     }
                 }
-                let blob_path = std.path.join(store.blobs_dir, hash)
-                let blob_bytes: Vec<u8> = try {
-                    std.sys.Fs.read(blob_path)?
-                } catch {
-                    std.sys.IoError { kind, .. } => fail Error.Io {
-                        message: "missing blob '$hash' for '${entry.path}': $kind"
-                    }
+                let .Some(blob_bytes) = verified_blobs.get_cloned(hash) else {
+                    fail Error.Io { message: "missing verified blob '$hash' for '${entry.path}'" }
                 }
                 if (try std.path.parent(full_path)) is .Ok(parent) && !parent.is_empty() {
                     try {
@@ -248,7 +284,7 @@ priv fn collect_dir(
 priv fn prune_current(
     root_dir: str,
     rel_prefix: str,
-    target_map: std.OrderedMap<str, EntryKind>,
+    target_map: std.BTreeMap<str, EntryKind>,
     mut stats: RestoreStats,
 ) needs { std.sys.Fs } fails { Error } {
     let cur_dir = if rel_prefix.is_empty() { root_dir.clone() } else { std.path.join(root_dir, rel_prefix) }
@@ -327,6 +363,49 @@ priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
     false
 }
 
+priv fn validate_restore_dir(dir: str) fails { Error } {
+    let trimmed = dir.trim()
+    if trimmed.is_empty() {
+        fail Error.InvalidInput { message: "restore destination directory must not be empty" }
+    }
+    for i in 0..dir.len() {
+        if dir.byte(i) == 0u8 {
+            fail Error.InvalidInput { message: "restore destination directory contains NUL byte" }
+        }
+    }
+    let only_slashes = for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b != '/' && b != '\\' {
+            break false
+        }
+    } else {
+        true
+    }
+    if only_slashes {
+        fail Error.InvalidInput { message: "refusing to restore snapshot into filesystem root '$dir'" }
+    }
+}
+
+priv fn validate_entry_path(path: str) fails { Error } {
+    if path.is_empty() {
+        fail Error.InvalidInput { message: "snapshot manifest contains an empty path" }
+    }
+    if path.starts_with("/") || path.ends_with("/") {
+        fail Error.InvalidInput { message: "invalid manifest path '$path': must be relative without leading or trailing '/'" }
+    }
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == 0u8 || b == '\\' {
+            fail Error.InvalidInput { message: "invalid manifest path '$path': contains forbidden byte" }
+        }
+    }
+    for seg in path.split("/") {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            fail Error.InvalidInput { message: "invalid manifest path '$path': forbidden segment '$seg'" }
+        }
+    }
+}
+
 priv fn sha256_hex(bytes: [u8]) -> str {
     std.enc.hex_32(std.crypto.sha256(bytes))
 }
@@ -337,7 +416,7 @@ priv fn is_valid_sha256(hash: str) -> bool {
     }
     for i in 0..64 {
         let b = hash.byte(i)
-        let is_hex = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        let is_hex = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
         if !is_hex {
             return false
         }

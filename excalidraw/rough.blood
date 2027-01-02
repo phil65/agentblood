@@ -3,7 +3,10 @@ namespace excalidraw
 
 priv const MAX_ELLIPSE_STEPS: f64 = 200.0
 priv const MAX_FILL_LINES: f64 = 500.0
-priv const MAX_ZIGZAG_STEPS: f64 = 10_000.0
+priv const MAX_HACHURE_LINES: u64 = 4096
+priv const MAX_ZIGZAG_STEPS: f64 = 4096.0
+priv const MAX_ZIGZAG_STEPS_CAP: u64 = 4096
+priv const MAX_FILL_COORD: f64 = 1_000_000.0
 priv const MAX_FILL_CROSSINGS: f64 = 200_000.0
 priv const DEFAULT_PROPORTIONAL_RADIUS: f64 = 0.25
 priv const DEFAULT_ADAPTIVE_RADIUS: f64 = 32.0
@@ -635,6 +638,19 @@ priv fn sort_f64(mut xs: Vec<f64>) {
     }
 }
 
+priv fn has_valid_fill_coords(poly: [Point]) -> bool {
+    for p in poly {
+        if !std.f64.is_finite(p.x)
+            || !std.f64.is_finite(p.y)
+            || std.f64.abs(p.x) > MAX_FILL_COORD
+            || std.f64.abs(p.y) > MAX_FILL_COORD
+        {
+            return false
+        }
+    }
+    true
+}
+
 /// Generates parallel scanline hachure strokes clipped to `poly` at `angle_deg` degrees.
 pub fn hachure_polygon(
     poly: [Point],
@@ -644,7 +660,13 @@ pub fn hachure_polygon(
     jitter: f64,
 ) -> Vec<Path> {
     let out: Vec<Path> = []
-    if poly.len() < 3 || gap <= 0.0 || std.f64.is_nan(gap) {
+    if poly.len() < 3
+        || !std.f64.is_finite(gap)
+        || gap <= 0.0
+        || !std.f64.is_finite(angle_deg)
+        || !std.f64.is_finite(jitter)
+        || !has_valid_fill_coords(poly)
+    {
         return out
     }
     let rad = angle_deg * std.f64.PI / 180.0
@@ -661,11 +683,25 @@ pub fn hachure_polygon(
         pts.push(Point.new(rx, ry))
     }
 
-    let step = compute_fill_gap(gap, vmax - vmin, pts.len())
+    let extent = vmax - vmin
+    if !std.f64.is_finite(extent) || extent <= 0.0 {
+        return out
+    }
+    let step = compute_fill_gap(gap, extent, pts.len())
+    if !std.f64.is_finite(step) || step <= 0.0 {
+        return out
+    }
+    let raw_lines = std.f64.ceil(extent / step)
+    if !std.f64.is_finite(raw_lines) || raw_lines <= 0.0 {
+        return out
+    }
+    let line_count: u64 = std.num.min<u64>(raw_lines.to_u64(), MAX_HACHURE_LINES)
+    let eff_step = extent / line_count.to_f64()
+
     let rng = HachureRng.new(seed)
-    let v = vmin + step * 0.5
     let n = pts.len()
-    while v < vmax {
+    for line_idx in 0..line_count {
+        let v = vmin + (line_idx.to_f64() + 0.5) * eff_step
         let jv = v + rng.range(-jitter, jitter)
         let xs: Vec<f64> = []
         for i in 0..n {
@@ -691,7 +727,6 @@ pub fn hachure_polygon(
             }
             k += 2
         }
-        v += step
     }
     out
 }
@@ -716,20 +751,38 @@ pub fn cross_hatch_polygon(
 @overflow(wrap)
 pub fn zigzag_polygon(poly: [Point], roughness: f64, seed: i64) -> Vec<Path> {
     let out: Vec<Path> = []
-    if poly.len() < 3 {
+    if poly.len() < 3 || !std.f64.is_finite(roughness) || !has_valid_fill_coords(poly) {
         return out
     }
     let .Some(b) = Bounds.from_points(poly) else { return out }
     let rng = HachureRng.new(seed + 200)
     let w = b.width()
     let h = b.height()
-    let base_gap = compute_fill_gap(7.0 + roughness * 3.0, h, poly.len())
+    if !std.f64.is_finite(w) || !std.f64.is_finite(h) || w <= 0.0 || h <= 0.0 {
+        return out
+    }
+    let safe_rough = std.f64.max(roughness, 0.0)
+    let base_gap = compute_fill_gap(7.0 + safe_rough * 3.0, h, poly.len())
     let gap = std.f64.max(base_gap, std.f64.max(w / MAX_ZIGZAG_STEPS, std.f64.sqrt((w / MAX_ZIGZAG_STEPS) * h)))
-    let y = b.min_y + gap * 0.5
+    if !std.f64.is_finite(gap) || gap <= 0.0 {
+        return out
+    }
+    let raw_rows = std.f64.ceil(h / gap)
+    if !std.f64.is_finite(raw_rows) || raw_rows <= 0.0 {
+        return out
+    }
+    let row_count: u64 = std.num.min<u64>(raw_rows.to_u64(), MAX_HACHURE_LINES)
+    let eff_row_gap = h / row_count.to_f64()
+
     let flip = false
     let n = poly.len()
-    while y < b.max_y {
-        let jy = y + rng.range(-roughness, roughness)
+    let total_steps: u64 = 0
+    for row_idx in 0..row_count {
+        if total_steps >= MAX_ZIGZAG_STEPS_CAP {
+            break
+        }
+        let y = b.min_y + (row_idx.to_f64() + 0.5) * eff_row_gap
+        let jy = y + rng.range(-safe_rough, safe_rough)
         let xs: Vec<f64> = []
         for i in 0..n {
             let a = poly[i]
@@ -744,23 +797,30 @@ pub fn zigzag_polygon(poly: [Point], roughness: f64, seed: i64) -> Vec<Path> {
         while k + 1 < xs.len() {
             let x0 = xs[k]
             let x1 = xs[k + 1]
-            if x1 - x0 >= 2.0 {
+            let span = x1 - x0
+            if span >= 2.0 && total_steps < MAX_ZIGZAG_STEPS_CAP {
+                let raw_steps = std.f64.ceil(span / gap)
+                let rem = MAX_ZIGZAG_STEPS_CAP - total_steps
+                let seg_steps: u64 = if std.f64.is_finite(raw_steps) && raw_steps >= 1.0 {
+                    std.num.min<u64>(raw_steps.to_u64(), rem)
+                } else {
+                    1u64
+                }
+                let dx = span / seg_steps.to_f64()
                 let line = Path.new()
                 line.move_to(x0, jy)
-                let xx = x0
-                while xx < x1 {
-                    let nx = std.f64.min(xx + gap, x1)
+                for step_idx in 0..seg_steps {
+                    let nx = std.f64.min(x0 + (step_idx + 1).to_f64() * dx, x1)
                     let mid = jy + if flip { -gap / 2.0 } else { gap / 2.0 }
                     line.line_to(nx, mid)
                     line.line_to(nx, jy)
-                    xx = nx
                 }
+                total_steps += seg_steps
                 out.push(move line)
             }
             k += 2
         }
         flip = !flip
-        y += gap
     }
     out
 }

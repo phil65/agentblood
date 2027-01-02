@@ -603,3 +603,12 @@ test "parse_program_info handles CRLF line endings and Error implements Show" {
     assert "$err" == "boom"
 }
 
+test "validate enforces JSON Schema string pattern and rejects invalid regex" {
+    let slug_schema = j("{\"type\": \"string\", \"pattern\": \"^[a-z0-9-]+$\"}")?
+    let _ = script_engine.validate(slug_schema, j("\"agent-blood-42\"")?)?
+    assert_err_kind(try script_engine.validate(slug_schema, j("\"Invalid_Slug!\"")?), .Schema, "pattern")
+
+    let invalid_re_schema = j("{\"type\": \"string\", \"pattern\": \"[unclosed\"}")?
+    assert_err_kind(try script_engine.validate(invalid_re_schema, j("\"abc\"")?), .Schema, "invalid regex")
+}
+

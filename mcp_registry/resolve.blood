@@ -28,10 +28,10 @@ pub struct ConfigField {
 }
 
 /// User-supplied values for resolving a [[Package]], [[RemoteTransport]], or [[ServerDetail]].
-@derive(std.Eq)
+/// Stored as `std.Redacted<str>` so debug/show/JSON formatting never leaks secrets.
 pub struct ResolveValues {
     /// Keyed by [[ConfigField.key]] (env var name, header name, variable name, or argument key).
-    pub values: std.BTreeMap<str, str> = std.BTreeMap.new()
+    pub values: std.BTreeMap<str, std.Redacted<str>> = std.BTreeMap.new()
 }
 
 /// Creates an empty [[ResolveValues]] map.
@@ -41,34 +41,48 @@ pub fn ResolveValues.new() -> ResolveValues {
 
 /// Returns `rv` with `(key, value)` inserted.
 pub fn ResolveValues.with(move rv: ResolveValues, key: str, value: str) -> ResolveValues {
-    rv.values.insert(key.clone(), value.clone())
+    rv.values.insert(key.clone(), std.Redacted.new(value.clone()))
+    rv
+}
+
+/// Returns `rv` with a redacted `(key, secret)` inserted.
+pub fn ResolveValues.with_secret(move rv: ResolveValues, key: str, move secret: std.Redacted<str>) -> ResolveValues {
+    rv.values.insert(key.clone(), move secret)
     rv
 }
 
 /// Inserts `(key, value)` into `rv` in place.
 pub fn ResolveValues.set(mut rv: ResolveValues, key: str, value: str) {
-    rv.values.insert(key.clone(), value.clone())
+    rv.values.insert(key.clone(), std.Redacted.new(value.clone()))
+}
+
+/// Inserts a redacted `(key, secret)` into `rv` in place.
+pub fn ResolveValues.set_secret(mut rv: ResolveValues, key: str, move secret: std.Redacted<str>) {
+    rv.values.insert(key.clone(), move secret)
 }
 
 /// Looks up `key`, returning `.None` if absent or empty.
 pub fn ResolveValues.get(rv: ResolveValues, key: str) -> Option<str> {
-    let .Some(val) = rv.values.get_cloned(key) else { return .None }
-    if val.is_empty() { .None } else { .Some(val) }
+    let .Some(val_v) = rv.values.get_view(key) else { return .None }
+    let val = val_v.expose().to_owned()
+    if val.is_empty() { .None } else { .Some(move val) }
 }
 
 /// Concrete launch configuration produced from a registry server entry.
-@derive(std.Eq)
+/// Secret environment variables and HTTP headers are stored in `std.Redacted<str>`.
 pub enum ResolvedServer {
     /// Local command-line MCP server speaking stdio JSON-RPC.
     Stdio {
         command: str
         args: Vec<str>
         env: std.BTreeMap<str, str>
+        secret_env: std.BTreeMap<str, std.Redacted<str>> = std.BTreeMap.new()
     }
     /// Remote HTTP / SSE MCP server endpoint.
     Remote {
         url: str
         headers: std.BTreeMap<str, str>
+        secret_headers: std.BTreeMap<str, std.Redacted<str>> = std.BTreeMap.new()
         transport: RemoteTransportKind
     }
 }
@@ -96,16 +110,29 @@ pub fn ServerOption.required_runtime(option: ServerOption) -> Option<str> {
     }
 }
 
-/// Determines the executable runner name for a [[Package]], if supported.
+priv fn is_allowed_runtime_runner(runner: str) -> bool {
+    match runner {
+        "npx" | "uvx" | "docker" | "dnx" | "node" | "python" | "python3"
+        | "bunx" | "pnpm" | "yarn" | "uv" | "cargo" | "go" | "dotnet" => true
+        _ => false
+    }
+}
+
+/// Determines the executable runner name for a [[Package]], if supported and allowlisted.
+/// Rejects arbitrary or unknown `runtimeHint` executables (such as `sh` or `/bin/sh`).
 pub fn package_runtime_binary(pkg: Package) -> Option<str> {
     if pkg.runtime_hint is .Some(raw_hint) {
         let hint: str = raw_hint.trim()
         if !hint.is_empty() {
-            return .Some(match hint {
+            let mapped: str = match hint {
                 "npm" => "npx"
                 "uv" => "uvx"
                 _ => hint.clone()
-            })
+            }
+            if is_allowed_runtime_runner(mapped) {
+                return .Some(mapped)
+            }
+            return .None
         }
     }
     match std.text.ascii_lower_str(pkg.registry_type) {
@@ -210,24 +237,26 @@ pub fn resolve_package(pkg: Package, values: ResolveValues) -> ResolvedServer fa
     let missing: Vec<str> = []
     match pkg.transport {
         .StreamableHttp { url, headers } => {
-            let resolved_headers: std.BTreeMap<str, str> = resolve_kv_list(headers, values, mut missing)
+            let (resolved_headers, secret_headers) = resolve_kv_list(headers, values, mut missing)
             if !missing.is_empty() {
                 fail .MissingRequiredInputs { keys: missing }
             }
             return .Remote {
                 url: url.clone()
                 headers: resolved_headers
+                secret_headers
                 transport: .StreamableHttp
             }
         }
         .Sse { url, headers } => {
-            let resolved_headers: std.BTreeMap<str, str> = resolve_kv_list(headers, values, mut missing)
+            let (resolved_headers, secret_headers) = resolve_kv_list(headers, values, mut missing)
             if !missing.is_empty() {
                 fail .MissingRequiredInputs { keys: missing }
             }
             return .Remote {
                 url: url.clone()
                 headers: resolved_headers
+                secret_headers
                 transport: .Sse
             }
         }
@@ -237,11 +266,11 @@ pub fn resolve_package(pkg: Package, values: ResolveValues) -> ResolvedServer fa
 
     let .Some(runner) = package_runtime_binary(pkg) else {
         fail .UnsupportedTransport {
-            detail: "Cannot determine runtime command for registryType `${pkg.registry_type}` (`${pkg.identifier}`)"
+            detail: "Unsupported or disallowed runtime command for registryType `${pkg.registry_type}` (`${pkg.identifier}`)"
         }
     }
 
-    let env: std.BTreeMap<str, str> = resolve_kv_list(pkg.environment_variables, values, mut missing)
+    let (env, secret_env) = resolve_kv_list(pkg.environment_variables, values, mut missing)
     let runtime_args: Vec<str> = resolve_arguments(pkg.runtime_arguments, 0, values, mut missing)
     let package_args: Vec<str> = resolve_arguments(
         pkg.package_arguments,
@@ -277,7 +306,14 @@ pub fn resolve_package(pkg: Package, values: ResolveValues) -> ResolvedServer fa
             if !runtime_args.contains("--rm") {
                 args.push("--rm")
             }
+            let env_keys: std.BTreeSet<str> = std.BTreeSet.new()
             for key in env.keys_cloned() {
+                let _ = env_keys.insert(key.clone())
+            }
+            for key in secret_env.keys_cloned() {
+                let _ = env_keys.insert(key.clone())
+            }
+            for key in env_keys.to_vec_cloned() {
                 args.push("-e")
                 args.push(key.clone())
             }
@@ -304,20 +340,22 @@ pub fn resolve_package(pkg: Package, values: ResolveValues) -> ResolvedServer fa
         command: runner
         args
         env
+        secret_env
     }
 }
 
 /// Resolves a [[RemoteTransport]] into a [[ResolvedServer.Remote]].
 pub fn resolve_remote(remote: RemoteTransport, values: ResolveValues) -> ResolvedServer fails { Error } {
     let missing: Vec<str> = []
-    let url: str = expand_template_variables(remote.url, remote.variables, values, mut missing)
-    let headers: std.BTreeMap<str, str> = resolve_kv_list(remote.headers, values, mut missing)
+    let url: str = expand_template_variables(remote.url, remote.variables, values, mut missing, true)
+    let (headers, secret_headers) = resolve_kv_list(remote.headers, values, mut missing)
     if !missing.is_empty() {
         fail .MissingRequiredInputs { keys: missing }
     }
     .Remote {
         url
         headers
+        secret_headers
         transport: remote.transport_type.clone()
     }
 }
@@ -402,6 +440,7 @@ priv fn push_input_with_vars(
             if spec.input.is_required && var_input.default.is_none() {
                 field.is_required = true
             }
+            field.is_secret = var_input.is_secret || spec.input.is_secret
             out.push(move field)
         }
         return
@@ -425,32 +464,71 @@ priv fn dedup_fields(move fields: Vec<ConfigField>) -> Vec<ConfigField> {
     out
 }
 
+/// Expands `{var}` placeholders in a single pass so substituted values are never re-scanned.
+/// When `encode_url` is `true`, substituted values are percent-encoded as RFC 3986 URI components.
 priv fn expand_template_variables(
     template: str,
     variables: std.BTreeMap<str, Input>,
     values: ResolveValues,
     mut missing: Vec<str>,
+    encode_url: bool,
 ) -> str {
-    let out: str = template.clone()
-    for (var_name, var_input) in variables.entries_cloned() {
-        let placeholder: str = "{$var_name}"
-        if !out.contains(placeholder) {
-            continue
+    let out = std.text.Builder.with_capacity(template.len())
+    let len = template.len()
+    let i: u64 = 0
+    let lit_start: u64 = 0
+    while i < len {
+        if template.byte(i) == '{' {
+            let close: Option<u64> = .None
+            let j: u64 = i + 1
+            while j < len {
+                let bj = template.byte(j)
+                if bj == '}' {
+                    close = .Some(j)
+                    break
+                }
+                if bj == '{' {
+                    break
+                }
+                j += 1
+            }
+            if close is .Some(end_idx) && end_idx > i + 1 {
+                let var_name: str = template[(i + 1)..end_idx].clone()
+                if variables.get_cloned(var_name) is .Some(var_input) {
+                    if i > lit_start {
+                        out.push_str(template[lit_start..i])
+                    }
+                    let resolved: Option<str> = if values.get(var_name) is .Some(v) {
+                        .Some(v)
+                    } else if var_input.value is .Some(v) {
+                        .Some(v.clone())
+                    } else {
+                        var_input.default.clone()
+                    }
+                    if resolved is .Some(val) {
+                        if encode_url {
+                            out.push_str(std.enc.percent_encode(val, .Component))
+                        } else {
+                            out.push_str(val)
+                        }
+                    } else {
+                        if var_input.is_required {
+                            push_unique(mut missing, var_name)
+                        }
+                        out.push_str(template[i..(end_idx + 1)])
+                    }
+                    i = end_idx + 1
+                    lit_start = i
+                    continue
+                }
+            }
         }
-        let resolved: Option<str> = if values.get(var_name) is .Some(v) {
-            .Some(v)
-        } else if var_input.value is .Some(v) {
-            .Some(v.clone())
-        } else {
-            var_input.default.clone()
-        }
-        if resolved is .Some(val) {
-            out = out.replace(placeholder, val)
-        } else if var_input.is_required {
-            push_unique(mut missing, var_name)
-        }
+        i += 1
     }
-    out
+    if lit_start < len {
+        out.push_str(template[lit_start..len])
+    }
+    out.finish()
 }
 
 priv fn resolve_input_with_vars(
@@ -475,7 +553,7 @@ priv fn resolve_input_with_vars(
             vars.insert(var_name.clone(), move v)
         }
         let before_missing: u64 = missing.len()
-        let expanded: str = expand_template_variables(template, vars, values, mut missing)
+        let expanded: str = expand_template_variables(template, vars, values, mut missing, false)
         if missing.len() > before_missing {
             return .None
         }
@@ -490,18 +568,35 @@ priv fn resolve_input_with_vars(
     .None
 }
 
+priv fn is_secret_kv_input(spec: InputWithVariables) -> bool {
+    if spec.input.is_secret {
+        return true
+    }
+    for (_, var_input) in spec.variables.entries_cloned() {
+        if var_input.is_secret {
+            return true
+        }
+    }
+    false
+}
+
 priv fn resolve_kv_list(
     items: Vec<KeyValueInput>,
     values: ResolveValues,
     mut missing: Vec<str>,
-) -> std.BTreeMap<str, str> {
-    let out: std.BTreeMap<str, str> = std.BTreeMap.new()
+) -> (std.BTreeMap<str, str>, std.BTreeMap<str, std.Redacted<str>>) {
+    let public_map: std.BTreeMap<str, str> = std.BTreeMap.new()
+    let secret_map: std.BTreeMap<str, std.Redacted<str>> = std.BTreeMap.new()
     for item in items {
         if resolve_input_with_vars(item.name, item.spec, values, mut missing) is .Some(resolved) {
-            out.insert(item.name.clone(), resolved)
+            if is_secret_kv_input(item.spec) {
+                secret_map.insert(item.name.clone(), std.Redacted.new(move resolved))
+            } else {
+                public_map.insert(item.name.clone(), move resolved)
+            }
         }
     }
-    out
+    (public_map, secret_map)
 }
 
 /// `first_index` continues the numbering of [[collect_package_fields]], which counts runtime

@@ -12,14 +12,14 @@ priv struct ValidationError {
 /// Pre-validated JSON Schema with pre-compiled regular expressions.
 priv struct SchemaValidator {
     pub root: std.json.Value
-    pub patterns: Map<str, regex.Matcher>
+    pub patterns: std.BTreeMap<str, regex.Matcher>
 }
 
 /// Compiles and pre-validates a JSON Schema.
 /// Returns `.None` when the schema is invalid (e.g. broken regex) or has unresolved/external `$ref`s.
 priv fn compile_validator(schema: std.json.Value) -> Option<SchemaValidator> {
-    let patterns: Map<str, regex.Matcher> = Map.new()
-    let visited: Set<str> = Set.new()
+    let patterns: std.BTreeMap<str, regex.Matcher> = std.BTreeMap.new()
+    let visited: std.BTreeSet<str> = std.BTreeSet.new()
     if !precheck_schema(schema, "", schema, mut patterns, mut visited) {
         return .None
     }
@@ -30,8 +30,8 @@ priv fn precheck_schema(
     root: std.json.Value,
     ptr: str,
     schema: std.json.Value,
-    mut patterns: Map<str, regex.Matcher>,
-    mut visited: Set<str>,
+    mut patterns: std.BTreeMap<str, regex.Matcher>,
+    mut visited: std.BTreeSet<str>,
 ) -> bool {
     if visited.contains(ptr) {
         return true
@@ -123,7 +123,7 @@ priv fn precheck_schema(
     true
 }
 
-priv fn compile_pattern(pat: str, mut patterns: Map<str, regex.Matcher>) -> bool {
+priv fn compile_pattern(pat: str, mut patterns: std.BTreeMap<str, regex.Matcher>) -> bool {
     if patterns.contains(pat) {
         return true
     }
@@ -141,8 +141,24 @@ priv fn compile_pattern(pat: str, mut patterns: Map<str, regex.Matcher>) -> bool
     }
 }
 
+/// Validates a raw JSON `value` directly against JSON Schema `schema` without dropping undeclared properties.
+pub fn validate_value(schema: std.json.Value, value: std.json.Value) -> Vec<Problem> {
+    let .Some(v) = compile_validator(schema) else {
+        return [Problem { path: "", label: "", message: "Invalid JSON Schema." }]
+    }
+    let errs = validate_compiled(v, value)
+    [
+        Problem {
+            path: err.instance_path.clone()
+            label: err.instance_path.clone()
+            message: err.message.clone()
+        }
+        for err in errs
+    ]
+}
+
 /// Validates `value` against the compiled schema, returning all validation errors.
-priv fn validate_value(v: SchemaValidator, value: std.json.Value) -> Vec<ValidationError> {
+priv fn validate_compiled(v: SchemaValidator, value: std.json.Value) -> Vec<ValidationError> {
     let errors: Vec<ValidationError> = Vec.new()
     let active: Vec<str> = Vec.new()
     validate_node(v, "", v.root, "", value, mut active, mut errors)
@@ -607,9 +623,7 @@ priv fn validate_object(
     let add_props_opt = schema.get_view("additionalProperties").map { move x => x.to_owned() }
     let prop_names_opt = schema.get_view("propertyNames").map { move x => x.to_owned() }
 
-    for k in obj.keys_view() {
-        let .Some(val_view) = obj.get_view(k) else { continue }
-        let val = val_view.to_owned()
+    for (k, val) in obj.entries_cloned() {
         let esc = escape_pointer(k)
         let child_path = "$instance_path/$esc"
         let matched = false

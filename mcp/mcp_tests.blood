@@ -595,3 +595,58 @@ test "cli parse_args handles flags and errors" {
     assert agentblood.mcp.parse_args(["--agents"]).is_err()
     assert agentblood.mcp.parse_args(["--unknown"]).is_err()
 }
+
+test "failed persistence leaves live hooks and mcp_servers state unmutated" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        // Place a regular file at `/blocked` so saving under `/blocked/*.json` fails with IoError!
+        std.sys.write_text("/blocked", "not a directory")?
+
+        let svc = sample_service()?
+        let _ = svc.set_hook(hooks.HookConfig {
+            id: "existing-hook"
+            when: "."
+            program: .Some("audit")
+        })?
+        let _ = svc.set_mcp_server(agentblood.service.McpServerConfig {
+            name: "existing-srv"
+            command: .Some("npx")
+            args: ["-y", "srv"]
+        })?
+
+        let server = agentblood.mcp.new_server()
+        let core = mcp.StdioCore.new()
+        let state = agentblood.mcp.State.new(
+            move svc,
+            .Some("/blocked/hooks.json"),
+            "",
+            .Some("/blocked/mcp_servers.json"),
+        )
+        let _ = init_session(mut core, mut server, mut state)?
+
+        // 1. Failing set_hook (add) must NOT mutate live hooks
+        let add_hook_args = "{\"hook\":{\"id\":\"new-hook\",\"when\":\".\",\"program\":\"audit\"}}"
+        let (e1, _) = call_tool(mut core, mut server, mut state, 70, "set_hook", add_hook_args)?
+        assert e1
+        assert state.service.list_hooks().len() == 1
+        assert state.service.list_hooks()[0].id == "existing-hook"
+
+        // 2. Failing set_hook (remove) must NOT remove existing-hook from live state
+        let (e2, _) = call_tool(mut core, mut server, mut state, 71, "set_hook", "{\"remove\":\"existing-hook\"}")?
+        assert e2
+        assert state.service.list_hooks().len() == 1
+        assert state.service.list_hooks()[0].id == "existing-hook"
+
+        // 3. Failing mcp_servers (set) must NOT add new-srv to live state
+        let add_srv_args = "{\"action\":\"set\",\"server\":{\"name\":\"new-srv\",\"command\":\"npx\",\"args\":[\"-y\",\"x\"]}}"
+        let (e3, _) = call_tool(mut core, mut server, mut state, 72, "mcp_servers", add_srv_args)?
+        assert e3
+        assert state.service.list_mcp_servers().len() == 1
+        assert state.service.list_mcp_servers()[0].name == "existing-srv"
+
+        // 4. Failing mcp_servers (remove) must NOT remove existing-srv from live state
+        let (e4, _) = call_tool(mut core, mut server, mut state, 73, "mcp_servers", "{\"action\":\"remove\",\"name\":\"existing-srv\"}")?
+        assert e4
+        assert state.service.list_mcp_servers().len() == 1
+        assert state.service.list_mcp_servers()[0].name == "existing-srv"
+    }
+}

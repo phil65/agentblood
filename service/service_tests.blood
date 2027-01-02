@@ -188,7 +188,7 @@ test "model summary enrichment and pick ranking diversity modalities and quota" 
     assert p_no_ant[0].vendor == "openai"
 
     // min.quota = 50 excludes claude (15.0)
-    let min_q: Map<str, f64> = Map.new()
+    let min_q: std.BTreeMap<str, f64> = std.BTreeMap.new()
     min_q.insert("quota", 50.0)
     let p_quota = agentblood.service.pick(
         agentblood.service.PickRequest { best: "coding_agent", min: min_q },
@@ -481,7 +481,7 @@ test "pick validation max price agents filter and same_vendor" {
     assert same_v[0].vendor == "anthropic" && same_v[1].vendor == "anthropic"
 
     // max.price = 20 excludes opus ($45) leaving gpt-5 ($10)
-    let max_p: Map<str, f64> = Map.new()
+    let max_p: std.BTreeMap<str, f64> = std.BTreeMap.new()
     max_p.insert("price", 20.0)
     let under_budget = agentblood.service.pick(
         agentblood.service.PickRequest { best: "coding_agent", max: max_p },
@@ -507,4 +507,162 @@ test "pick validation max price agents filter and same_vendor" {
         url: .Some("https://example.com")
     }
     assert (try bad_mcp.validate()).is_err()
+}
+
+test "content store rejects path traversal, root restore, and missing or corrupt blobs without touching destination" {
+    provide { std.sys.MemFs() } {
+        let store = agentblood.service.ContentStore.open("/store")?
+        let work = "/work"
+        std.sys.Fs.make_dir_all(work)?
+        std.sys.write_text("$work/keep.txt", "precious original")?
+        std.sys.write_text("$work/extra.txt", "must stay untouched on failed restore")?
+
+        let snap = store.keep(work)?
+
+        // 1. Refuse restoring into `/` or empty path
+        let root_res: Result<agentblood.service.RestoreStats, agentblood.service.Error> = try store.restore(snap, "/")
+        assert root_res is .Err(.InvalidInput { .. })
+        let empty_res: Result<agentblood.service.RestoreStats, agentblood.service.Error> = try store.restore(snap, "   ")
+        assert empty_res is .Err(.InvalidInput { .. })
+
+        // 2. Manifest path traversal (`../../escape`) is rejected before any mutation
+        let payload = std.bytes.of_str("pwned")
+        let blob_hash = std.enc.hex_32(std.crypto.sha256(payload.view_of()))
+        std.sys.Fs.write("/store/blobs/$blob_hash", payload)?
+        let evil_entries: Vec<agentblood.service.Entry> = [
+            agentblood.service.Entry {
+                path: "../../escape"
+                kind: .File { size: payload.len(), hash: blob_hash.clone() }
+            }
+        ]
+        let evil_manifest = std.bytes.of_str(std.json.encode(evil_entries))
+        let evil_id = agentblood.service.SnapshotId {
+            hash: std.enc.hex_32(std.crypto.sha256(evil_manifest.view_of()))
+        }
+        std.sys.Fs.write("/store/lists/${evil_id.hash}", evil_manifest)?
+
+        let trav_res: Result<agentblood.service.RestoreStats, agentblood.service.Error> = try store.restore(evil_id, work)
+        assert trav_res is .Err(.InvalidInput { .. })
+        // Destination directory must remain completely untouched (not pruned!)
+        assert std.sys.Fs.read_text("$work/keep.txt")? == "precious original"
+        assert std.sys.Fs.read_text("$work/extra.txt")? == "must stay untouched on failed restore"
+        assert (try std.sys.Fs.stat("/escape")).is_err()
+
+        // 3. Corrupted blob (hash mismatch) fails preflight without pruning destination
+        std.sys.write_text("$work/extra2.txt", "still here")?
+        let keep_bytes = std.bytes.of_str("precious original")
+        let keep_hash = std.enc.hex_32(std.crypto.sha256(keep_bytes.view_of()))
+        std.sys.write_text("/store/blobs/$keep_hash", "TAMPERED ORIGINAL")?
+        let corrupt_res: Result<agentblood.service.RestoreStats, agentblood.service.Error> = try store.restore(snap, work)
+        assert corrupt_res is .Err(.Io { .. })
+        assert std.sys.Fs.read_text("$work/extra2.txt")? == "still here"
+
+        // 4. Missing blob fails preflight without pruning destination
+        std.sys.Fs.remove("/store/blobs/$keep_hash")?
+        let missing_res: Result<agentblood.service.RestoreStats, agentblood.service.Error> = try store.restore(snap, work)
+        assert missing_res is .Err(.Io { .. })
+        assert std.sys.Fs.read_text("$work/extra2.txt")? == "still here"
+    }
+}
+
+test "secret mask catches unicode-escaped JSON strings and numeric JSON secrets" {
+    let mask = agentblood.service.SecretMask.new()
+    mask.add_str("abcdef")
+    mask.add_str("123456")
+
+    // Unicode-escaped JSON string `"abc\u0064ef"` decodes to `"abcdef"` and must be masked
+    let escaped_json = "{\"tok\":\"abc\\u0064ef\",\"safe\":\"hello\"}"
+    let masked_escaped = mask.mask_text(escaped_json)
+    assert !masked_escaped.contains("abcdef")
+    assert !masked_escaped.contains("\\u0064")
+    assert masked_escaped.contains("[REDACTED]")
+    let parsed_escaped = std.json.Value.parse(masked_escaped)?
+    assert parsed_escaped.get_view("tok") is .Some(tv) && tv.to_owned().as_str() == .Some("[REDACTED]")
+    assert parsed_escaped.get_view("safe") is .Some(sv) && sv.to_owned().as_str() == .Some("hello")
+
+    // Numeric JSON secret `{"pin": 123456}` must be masked in both mask_json and mask_text
+    let num_val = std.json.Value.parse("{\"pin\": 123456, \"count\": 7}")?
+    let masked_num = mask.mask_json(num_val)
+    assert masked_num.get_view("pin") is .Some(pv) && pv.to_owned().as_str() == .Some("[REDACTED]")
+    assert masked_num.get_view("count") is .Some(cv) && cv.to_owned().as_i64() == .Some(7)
+
+    let masked_num_text = mask.mask_text("{\"pin\": 123456}")
+    assert !masked_num_text.contains("123456")
+    assert masked_num_text.contains("\"[REDACTED]\"")
+}
+
+test "mcp servers redact secret CLI args and URL credentials in public views and persistence" {
+    provide { std.sys.MemFs() } {
+        let stdio_cfg = agentblood.service.McpServerConfig {
+            name: "cli-srv"
+            command: .Some("npx")
+            args: [
+                "-y", "tool",
+                "--api-key", "supersecret123",
+                "--token=supersecret456",
+                "-e", "DB_PASSWORD=supersecret789",
+                "--port", "8080",
+            ]
+        }
+        let http_cfg = agentblood.service.McpServerConfig {
+            name: "http-srv"
+            url: .Some("https://alice:passsecret99@host.example/mcp?token=supersecret123&mode=fast")
+        }
+
+        let pub_stdio = stdio_cfg.public_json().encode()
+        assert !pub_stdio.contains("supersecret123")
+        assert !pub_stdio.contains("supersecret456")
+        assert !pub_stdio.contains("supersecret789")
+        assert pub_stdio.contains("[REDACTED]")
+        assert pub_stdio.contains("8080")
+
+        let pub_http = http_cfg.public_json().encode()
+        assert !pub_http.contains("passsecret99")
+        assert !pub_http.contains("supersecret123")
+        assert pub_http.contains("mode=fast")
+        assert pub_http.contains("[REDACTED]")
+
+        let store = agentblood.service.McpServersStore.new()
+        let _ = store.set(stdio_cfg.clone())?
+        let _ = store.set(http_cfg.clone())?
+        store.save("/cfg/mcp.json")?
+        let disk = std.sys.Fs.read_text("/cfg/mcp.json")?
+        assert !disk.contains("supersecret123")
+        assert !disk.contains("supersecret456")
+        assert !disk.contains("supersecret789")
+        assert !disk.contains("passsecret99")
+
+        // register_secrets also picks up CLI & URL secrets for output masking
+        let mask = agentblood.service.SecretMask.new()
+        stdio_cfg.register_secrets(mut mask)
+        http_cfg.register_secrets(mut mask)
+        assert mask.mask_text("leaked supersecret123 and passsecret99") == "leaked [REDACTED] and [REDACTED]"
+    }
+}
+
+test "question tracker rejects extra properties under additionalProperties false" {
+    let strict_schema = std.json.Value.parse("""
+    {
+      "type": "object",
+      "required": ["name"],
+      "additionalProperties": false,
+      "properties": {
+        "name": { "type": "string", "minLength": 1 }
+      }
+    }
+    """.trim())?
+
+    provide { std.sys.Clock.Fixed } {
+        let tracker = agentblood.service.QuestionTracker.new()
+        let q = tracker.ask("claude", "Provide name only", strict_schema)
+
+        // Extra property must be rejected by additionalProperties: false!
+        let with_extra = std.json.Value.parse("{\"name\": \"alice\", \"admin\": true}")?
+        let bad_res: Result<std.json.Value, agentblood.service.Error> = try tracker.answer(q, with_extra)
+        assert bad_res is .Err(.Validation { .. })
+
+        // Valid answer without extra properties succeeds
+        let ok_ans = tracker.answer(q, std.json.Value.parse("{\"name\": \"alice\"}")?)?
+        assert ok_ans.get_view("name") is .Some(nv) && nv.to_owned().as_str() == .Some("alice")
+    }
 }

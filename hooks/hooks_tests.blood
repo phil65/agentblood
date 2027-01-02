@@ -9,62 +9,62 @@ test "filter identity field access optional and indexing" {
     let input = json("{\"a\":{\"b\":{\"c\":42}},\"items\":[\"x\",\"y\",\"z\"]}")?
 
     let f_id = hooks.Filter.compile(".")?
-    assert f_id.eval(input) == input
+    assert f_id.eval(input)? == input
 
     let f_nested = hooks.Filter.compile(".a.b.c")?
-    assert f_nested.eval(input) == std.json.Value.from_i64(42)
+    assert f_nested.eval(input)? == std.json.Value.from_i64(42)
 
     let f_missing = hooks.Filter.compile(".a.missing.deep")?
-    assert f_missing.eval(input).is_null()
+    assert f_missing.eval(input)?.is_null()
 
     let f_opt = hooks.Filter.compile(".a.missing?.deep?")?
-    assert f_opt.eval(input).is_null()
+    assert f_opt.eval(input)?.is_null()
 
     let f_idx0 = hooks.Filter.compile(".items[0]")?
-    assert f_idx0.eval(input) == .Str { value: "x" }
+    assert f_idx0.eval(input)? == .Str { value: "x" }
 
     let f_idx_neg = hooks.Filter.compile(".items[-1]")?
-    assert f_idx_neg.eval(input) == .Str { value: "z" }
+    assert f_idx_neg.eval(input)? == .Str { value: "z" }
 
     let f_root_idx = hooks.Filter.compile(".[1]")?
-    assert f_root_idx.eval(json("[10, 20, 30]")?) == std.json.Value.from_i64(20)
+    assert f_root_idx.eval(json("[10, 20, 30]")?)? == std.json.Value.from_i64(20)
 }
 
 test "filter comparisons logical ops alternative and predicates" {
     let input = json("{\"method\":\"session/prompt\",\"count\":5,\"name\":\"claude-opus\",\"tags\":[\"fast\",\"code\"],\"meta\":{\"k\":\"v\"},\"flag\":false}")?
 
-    assert hooks.Filter.is_truthy(hooks.Filter.compile(".method == \"session/prompt\" and .count >= 5")?.eval(input))
-    assert !hooks.Filter.is_truthy(hooks.Filter.compile(".count < 5 or .flag")?.eval(input))
-    assert hooks.Filter.is_truthy(hooks.Filter.compile("not .flag")?.eval(input))
-    assert hooks.Filter.is_truthy(hooks.Filter.compile(".flag | not")?.eval(input))
-    assert hooks.Filter.compile(".missing // \"fallback\"")?.eval(input) == .Str { value: "fallback" }
-    assert hooks.Filter.compile(".count // 99")?.eval(input) == std.json.Value.from_i64(5)
+    assert hooks.Filter.is_truthy(hooks.Filter.compile(".method == \"session/prompt\" and .count >= 5")?.eval(input)?)
+    assert !hooks.Filter.is_truthy(hooks.Filter.compile(".count < 5 or .flag")?.eval(input)?)
+    assert hooks.Filter.is_truthy(hooks.Filter.compile("not .flag")?.eval(input)?)
+    assert hooks.Filter.is_truthy(hooks.Filter.compile(".flag | not")?.eval(input)?)
+    assert hooks.Filter.compile(".missing // \"fallback\"")?.eval(input)? == .Str { value: "fallback" }
+    assert hooks.Filter.compile(".count // 99")?.eval(input)? == std.json.Value.from_i64(5)
 
-    assert hooks.Filter.is_truthy(hooks.Filter.compile(".name | contains(\"opus\")")?.eval(input))
-    assert hooks.Filter.is_truthy(hooks.Filter.compile(".name | startswith(\"claude\")")?.eval(input))
-    assert hooks.Filter.is_truthy(hooks.Filter.compile(".name | endswith(\"opus\")")?.eval(input))
-    assert hooks.Filter.is_truthy(hooks.Filter.compile(".meta | has(\"k\")")?.eval(input))
-    assert !hooks.Filter.is_truthy(hooks.Filter.compile(".meta | has(\"nope\")")?.eval(input))
-    assert hooks.Filter.compile(".tags | length")?.eval(input) == std.json.Value.from_u64(2)
-    assert hooks.Filter.compile(".name | type")?.eval(input) == .Str { value: "string" }
-    assert hooks.Filter.compile(".tags | type")?.eval(input) == .Str { value: "array" }
-    assert hooks.Filter.compile(".meta | type")?.eval(input) == .Str { value: "object" }
-    assert hooks.Filter.compile(".missing | type")?.eval(input) == .Str { value: "null" }
+    assert hooks.Filter.is_truthy(hooks.Filter.compile(".name | contains(\"opus\")")?.eval(input)?)
+    assert hooks.Filter.is_truthy(hooks.Filter.compile(".name | startswith(\"claude\")")?.eval(input)?)
+    assert hooks.Filter.is_truthy(hooks.Filter.compile(".name | endswith(\"opus\")")?.eval(input)?)
+    assert hooks.Filter.is_truthy(hooks.Filter.compile(".meta | has(\"k\")")?.eval(input)?)
+    assert !hooks.Filter.is_truthy(hooks.Filter.compile(".meta | has(\"nope\")")?.eval(input)?)
+    assert hooks.Filter.compile(".tags | length")?.eval(input)? == std.json.Value.from_u64(2)
+    assert hooks.Filter.compile(".name | type")?.eval(input)? == .Str { value: "string" }
+    assert hooks.Filter.compile(".tags | type")?.eval(input)? == .Str { value: "array" }
+    assert hooks.Filter.compile(".meta | type")?.eval(input)? == .Str { value: "object" }
+    assert hooks.Filter.compile(".missing | type")?.eval(input)? == .Str { value: "null" }
 }
 
 test "filter pipes object construction and field update transforms" {
     let input = json("{\"message\":{\"method\":\"session/prompt\",\"params\":{\"model\":\"old\",\"prompt\":[{\"text\":\"hi\"}]}}}")?
 
     let f_set = hooks.Filter.compile(".message | .params.model = \"new-model\"")?
-    let out = f_set.eval(input)
+    let out = f_set.eval(input)?
     assert out.get_view("params") is .Some(p) && p.to_owned().get_view("model") is .Some(m) && m.to_owned().as_str() == .Some("new-model")
 
     let f_append = hooks.Filter.compile(".message | .params.prompt += [{\"text\":\"brief\"}]")?
-    let out2 = f_append.eval(input)
-    assert hooks.Filter.compile(".params.prompt | length")?.eval(out2) == std.json.Value.from_u64(2)
+    let out2 = f_append.eval(input)?
+    assert hooks.Filter.compile(".params.prompt | length")?.eval(out2)? == std.json.Value.from_u64(2)
 
     let f_obj = hooks.Filter.compile(".message | {m: .method, ok: true}")?
-    let built = f_obj.eval(input)
+    let built = f_obj.eval(input)?
     assert built.get_view("m") is .Some(mv) && mv.to_owned().as_str() == .Some("session/prompt")
     assert built.get_view("ok") is .Some(okv) && okv.to_owned().as_bool() == .Some(true)
 }
@@ -138,7 +138,7 @@ test "engine first_match disabled hooks set_hook remove_hook and try_hook" {
     let m1 = engine.first_match(prompt_msg)
     assert m1 is .Some(res) && res.hook_id == "rewrite"
     if engine.evaluate(prompt_msg) is .Replace(new_msg) {
-        assert hooks.Filter.compile(".params.tag")?.eval(new_msg) == .Str { value: "hooked" }
+        assert hooks.Filter.compile(".params.tag")?.eval(new_msg)? == .Str { value: "hooked" }
     } else {
         assert false
     }
@@ -259,12 +259,12 @@ test "hooks file persistence under MemFs" {
 
 test "filter arithmetic shorthand objects array contains and engine duplicate rejection" {
     let input = json("{\"a\":10,\"b\":3,\"tags\":[\"rust\",\"blood\"],\"nested\":{\"x\":1,\"y\":2}}")?
-    assert hooks.Filter.compile(".a + .b - 5")?.eval(input) == std.json.Value.from_i64(8)
-    assert hooks.Filter.compile("-42")?.eval(input) == std.json.Value.from_i64(-42)
-    assert hooks.Filter.is_truthy(hooks.Filter.compile(".tags | contains([\"blood\"])")?.eval(input))
-    assert hooks.Filter.is_truthy(hooks.Filter.compile(".nested | contains({\"x\": 1})")?.eval(input))
+    assert hooks.Filter.compile(".a + .b - 5")?.eval(input)? == std.json.Value.from_i64(8)
+    assert hooks.Filter.compile("-42")?.eval(input)? == std.json.Value.from_i64(-42)
+    assert hooks.Filter.is_truthy(hooks.Filter.compile(".tags | contains([\"blood\"])")?.eval(input)?)
+    assert hooks.Filter.is_truthy(hooks.Filter.compile(".nested | contains({\"x\": 1})")?.eval(input)?)
 
-    let shorthand = hooks.Filter.compile("{a, sum: (.a + .b)}")?.eval(input)
+    let shorthand = hooks.Filter.compile("{a, sum: (.a + .b)}")?.eval(input)?
     assert shorthand.get_view("a") is .Some(av) && av.to_owned().as_i64() == .Some(10)
     assert shorthand.get_view("sum") is .Some(sv) && sv.to_owned().as_i64() == .Some(13)
 
@@ -281,4 +281,40 @@ test "filter arithmetic shorthand objects array contains and engine duplicate re
     recent.add(json("{\"agent\":{\"id\":\"claude\"},\"session\":{\"id\":\"s2\"},\"v\":3}")?)
     assert recent.messages_filtered(.Some("claude"), .None).len() == 2
     assert recent.messages_filtered(.Some("claude"), .Some("s1")).len() == 1
+}
+
+test "filter evaluation budget stops exponential string and array expansion cleanly" {
+    // 22 doublings of a 4-byte string would be 16 MiB > MAX_VALUE_BYTES (1 MiB)
+    let stages: Vec<str> = [". + ." for _ in 0..22]
+    let bomb = hooks.Filter.compile(std.text.join(stages, " | "))?
+    let res: Result<std.json.Value, hooks.Error> = try bomb.eval(.Str { value: "abcd" })
+    assert res is .Err(.FilterEval { .. })
+
+    let arr_stages: Vec<str> = ["[., .]" for _ in 0..22]
+    let arr_bomb = hooks.Filter.compile(std.text.join(arr_stages, " | "))?
+    let arr_res: Result<std.json.Value, hooks.Error> = try arr_bomb.eval(.Str { value: "x" })
+    assert arr_res is .Err(.FilterEval { .. })
+}
+
+test "filter arithmetic does not trap on i64.MIN or i64.MAX overflow" {
+    let min_val = std.json.Value.from_i64(std.i64.MIN)
+    let max_val = std.json.Value.from_i64(std.i64.MAX)
+
+    // -i64.MIN promotes cleanly to f64 without trapping
+    let neg_min = hooks.Filter.compile("-.")?.eval(min_val)?
+    assert neg_min.as_f64() is .Some(f1) && f1 > 0.0
+
+    // i64.MAX + 1 promotes cleanly to f64 without trapping
+    let max_plus = hooks.Filter.compile(". + 1")?.eval(max_val)?
+    assert max_plus.as_f64() is .Some(f2) && f2 > 0.0
+
+    // i64.MIN - 1 promotes cleanly to f64 without trapping
+    let min_minus = hooks.Filter.compile(". - 1")?.eval(min_val)?
+    assert min_minus.as_f64() is .Some(f3) && f3 < 0.0
+
+    // Object merge preserves right-hand override and order
+    let merged = hooks.Filter.compile("{\"a\": 1, \"b\": 2} + {\"b\": 9, \"c\": 3}")?.eval(.Null)?
+    assert merged.get_view("a") is .Some(va) && va.to_owned().as_i64() == .Some(1)
+    assert merged.get_view("b") is .Some(vb) && vb.to_owned().as_i64() == .Some(9)
+    assert merged.get_view("c") is .Some(vc) && vc.to_owned().as_i64() == .Some(3)
 }

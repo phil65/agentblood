@@ -92,7 +92,13 @@ pub fn Client.load(c: Client) -> Scores needs { http.Client, std.sys.Fs, std.sys
 }
 
 priv fn copy_path(c: Client) -> str {
-    std.path.join(c.cache_dir, "model-benchmarks.json")
+    if c.url == URL {
+        std.path.join(c.cache_dir, "model-benchmarks.json")
+    } else {
+        let digest = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(c.url)))
+        let suffix = digest[0..16]
+        std.path.join(c.cache_dir, "model-benchmarks-$suffix.json")
+    }
 }
 
 priv fn read_cache(c: Client) -> Option<Scores> needs { std.sys.Fs } {
