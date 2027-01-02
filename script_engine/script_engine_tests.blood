@@ -1,0 +1,605 @@
+/// Unit tests for `script_engine`: metadata/schema parsing, `validate_and_fill`,
+/// `discover` under `MemFs`, JSON <-> Lua conversion, sandboxed execution, budgets,
+/// custom `Host` functions, and `show`/`log`/`print` tracing.
+namespace script_engine.tests
+
+priv fn j(text: str) -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(text)?
+}
+
+priv fn assert_err_kind<T>(res: Result<T, script_engine.Error>, expected: script_engine.Error.Kind, substr: str) {
+    match res {
+        .Ok(_) => assert false,
+        .Err(e) => {
+            assert e.kind == expected
+            if !substr.is_empty() {
+                assert e.message.contains(substr)
+            }
+        },
+    }
+}
+
+priv layer MockHost(): script_engine.Host {
+    fn functions() -> Vec<str> {
+        ["ask_agent", "decide", "tool", "fail_tool", "quota_hit"]
+    }
+
+    fn call(name: str, args: [std.json.Value]) -> std.json.Value fails { script_engine.Error } {
+        if name == "ask_agent" {
+            if args.len() == 0 {
+                fail script_engine.Error.host("ask_agent requires a request object")
+            }
+            let agent: str = if args[0].get_view("agent") is .Some(v) {
+                v.to_owned().as_str() ?? "default"
+            } else {
+                "default"
+            }
+            let prompt: str = if args[0].get_view("prompt") is .Some(v) {
+                v.to_owned().as_str() ?? ""
+            } else {
+                ""
+            }
+            let obj = std.json.object()
+            obj.push("agent", .Str { value: agent.clone() })
+            obj.push("text", .Str { value: "[$agent] $prompt" })
+            obj.push("ok", .Bool { value: true })
+            return obj.finish()
+        }
+        if name == "decide" {
+            if args.len() == 0 {
+                fail script_engine.Error.host("decide requires a label")
+            }
+            let score: f64 = if args.len() >= 2 {
+                args[1].as_f64() ?? 0.5
+            } else {
+                0.5
+            }
+            let obj = std.json.object()
+            obj.push("accepted", .Bool { value: score >= 0.5 })
+            obj.push("confidence", std.json.Value.from_f64(score))
+            return obj.finish()
+        }
+        if name == "tool" {
+            if args.len() < 2 {
+                fail script_engine.Error.host("tool requires name and payload")
+            }
+            let tool_name = args[0].as_str() ?? ""
+            let obj = std.json.object()
+            obj.push("tool", .Str { value: tool_name })
+            obj.push("echo", args[1].clone())
+            return obj.finish()
+        }
+        if name == "fail_tool" {
+            fail script_engine.Error.host("downstream tool unavailable")
+        }
+        if name == "quota_hit" {
+            fail script_engine.Error.limit("host quota exhausted")
+        }
+        fail script_engine.Error.host("unknown host function '$name'")
+    }
+}
+
+// ============================================================================
+// JSON <-> Lua value roundtrip tests
+// ============================================================================
+
+test "JSON to Lua and back preserves primitives, arrays, objects, and nesting" {
+    let cases: Vec<str> = [
+        "null"
+        "true"
+        "false"
+        "0"
+        "42"
+        "-12345"
+        "3.25"
+        "-0.5"
+        "\"\""
+        "\"hello world\""
+        "\"café 🚀\""
+        "[1,2,3]"
+        "[\"a\",\"b\",\"c\"]"
+        "{}"
+        "{\"a\":1,\"b\":true,\"c\":\"hi\",\"d\":[10,20]}"
+        "{\"nested\":{\"items\":[{\"id\":1,\"ok\":true},{\"id\":2,\"ok\":false}]}}"
+    ]
+    for raw in cases {
+        let original = j(raw)?
+        let lua_val = script_engine.to_lua(original)
+        let roundtripped = script_engine.from_lua(lua_val)?
+        assert roundtripped.encode() == original.encode()
+    }
+}
+
+test "from_lua reconstructs out-of-order 1-based tables as arrays and sparse tables as objects" {
+    // Out-of-order keys 3, 1, 2 still form dense 1..=3 sequence.
+    let dense = lua.Value.Table([
+        lua.Entry { key: lua.Value.from_i64(3), value: lua.Value.from_str("c") },
+        lua.Entry { key: lua.Value.from_i64(1), value: lua.Value.from_str("a") },
+        lua.Entry { key: lua.Value.from_i64(2), value: lua.Value.from_str("b") },
+    ])
+    assert script_engine.from_lua(dense)?.encode() == "[\"a\",\"b\",\"c\"]"
+
+    // Sparse keys 1 and 3 become a JSON object rather than dropping/shifting keys.
+    let sparse = lua.Value.Table([
+        lua.Entry { key: lua.Value.from_i64(1), value: lua.Value.from_str("a") },
+        lua.Entry { key: lua.Value.from_i64(3), value: lua.Value.from_str("c") },
+    ])
+    assert script_engine.from_lua(sparse)?.encode() == "{\"1\":\"a\",\"3\":\"c\"}"
+
+    // -0.0 normalizes cleanly to integer 0.
+    assert script_engine.from_lua(.Num(-0.0))?.encode() == "0"
+}
+
+test "from_lua rejects non-finite numbers, invalid UTF-8, and Lua functions" {
+    assert_err_kind(try script_engine.from_lua(.Num(std.f64.NAN)), .Conversion, "non-finite")
+    assert_err_kind(try script_engine.from_lua(.Num(std.f64.INFINITY)), .Conversion, "non-finite")
+    assert_err_kind(try script_engine.from_lua(.Num(std.f64.NEG_INFINITY)), .Conversion, "non-finite")
+    assert_err_kind(try script_engine.from_lua(.Str([0xffu8, 0xfeu8])), .Conversion, "UTF-8")
+    assert_err_kind(try script_engine.from_lua(.Function), .Conversion, "function")
+}
+
+// ============================================================================
+// Metadata & schema parsing tests (saved.blood)
+// ============================================================================
+
+test "parse_program_info parses single-line and multi-line header directives without running code" {
+    let source = std.text.join([
+        "#!/usr/bin/env lua"
+        "-- ordinary comment ignored"
+        "--- @meta { \"description\": \"Review commits\", \"on\": [\"prompt\", \"hook\"] }"
+        "--- @input {"
+        "---   \"type\": \"object\","
+        "---   \"properties\": {"
+        "---     \"task\": { \"type\": \"string\", \"minLength\": 1 },"
+        "---     \"rounds\": { \"type\": \"integer\", \"minimum\": 1, \"default\": 3 }"
+        "---   },"
+        "---   \"required\": [\"task\"]"
+        "--- }"
+        "--- @options { \"type\": \"object\", \"properties\": { \"agent\": { \"type\": \"string\", \"default\": \"claude\" } } }"
+        "--- @gives { \"type\": \"object\", \"properties\": { \"ok\": { \"type\": \"boolean\" } } }"
+        "--- @param ignored_luals_tag any"
+        "while true do error('must never run during parsing') end"
+    ], "\n")
+    let info = script_engine.parse_program_info("review", "scripts/review.lua", source)?
+    assert info.name == "review"
+    assert info.path == "scripts/review.lua"
+    assert info.description == "Review commits"
+    assert info.triggers == ["prompt", "hook"]
+    assert info.input.is_some()
+    assert info.options.is_some()
+    assert info.gives.is_some()
+    assert info.source_hash.len() == 64
+    assert info.source_hash == script_engine.source_hash(source)
+}
+
+test "parse_program_info supports about alias, scalar trigger, and @description/@on shorthands" {
+    let src_alias = "--- @meta { \"about\": \"Route reviews\", \"on\": \"prompt\" }\nreturn args"
+    let info1 = script_engine.parse_program_info("route", "route.lua", src_alias)?
+    assert info1.description == "Route reviews"
+    assert info1.triggers == ["prompt"]
+
+    let src_short = "--- @description Quick triage\n--- @on prompt, hook\nreturn true"
+    let info2 = script_engine.parse_program_info("triage", "triage.lua", src_short)?
+    assert info2.description == "Quick triage"
+    assert info2.triggers == ["prompt", "hook"]
+}
+
+test "parse_program_info rejects bad metadata JSON, invalid schemas, invalid defaults, and Lua syntax errors" {
+    let bad_json = "--- @meta { not valid json }\nreturn 1"
+    assert_err_kind(try script_engine.parse_program_info("a", "a.lua", bad_json), .Metadata, "invalid JSON")
+
+    let bad_on = "--- @meta { \"description\": \"x\", \"on\": 42 }\nreturn 1"
+    assert_err_kind(try script_engine.parse_program_info("b", "b.lua", bad_on), .Metadata, "@meta.on")
+
+    let dup_meta = "--- @meta { \"description\": \"one\" }\n--- @meta { \"description\": \"two\" }\nreturn 1"
+    assert_err_kind(try script_engine.parse_program_info("c", "c.lua", dup_meta), .Metadata, "duplicate @meta")
+
+    let bad_schema = "--- @input { \"type\": \"bogus_type\" }\nreturn 1"
+    assert_err_kind(try script_engine.parse_program_info("d", "d.lua", bad_schema), .Schema, "unknown schema type")
+
+    let bad_default = "--- @options { \"type\": \"object\", \"properties\": { \"n\": { \"type\": \"integer\", \"default\": \"oops\" } } }\nreturn 1"
+    assert_err_kind(try script_engine.parse_program_info("e", "e.lua", bad_default), .Schema, "expected type 'integer'")
+
+    let bad_lua = "--- @meta { \"description\": \"broken lua\" }\nfunction broken( end"
+    assert_err_kind(try script_engine.parse_program_info("f", "f.lua", bad_lua), .Syntax, "")
+}
+
+// ============================================================================
+// validate_and_fill and JSON Schema tests
+// ============================================================================
+
+test "validate_and_fill fills top-level, nested object, and array defaults then validates" {
+    let schema = j(std.text.join([
+        "{"
+        "  \"type\": \"object\","
+        "  \"properties\": {"
+        "    \"task\": { \"type\": \"string\", \"minLength\": 1 },"
+        "    \"rounds\": { \"type\": \"integer\", \"minimum\": 1, \"maximum\": 10, \"default\": 3 },"
+        "    \"nested\": {"
+        "      \"type\": \"object\","
+        "      \"default\": {},"
+        "      \"properties\": {"
+        "        \"verbose\": { \"type\": \"boolean\", \"default\": true },"
+        "        \"tag\": { \"type\": \"string\", \"default\": \"auto\" }"
+        "      }"
+        "    }"
+        "  },"
+        "  \"required\": [\"task\", \"rounds\"],"
+        "  \"additionalProperties\": false"
+        "}"
+    ], "\n"))?
+
+    let filled = script_engine.validate_and_fill(schema, j("{\"task\": \"check bugs\"}")?)?
+    assert filled.get("task")?.as_str() == .Some("check bugs")
+    assert filled.get("rounds")?.as_i64() == .Some(3)
+    assert filled.get("nested")?.get("verbose")?.as_bool() == .Some(true)
+    assert filled.get("nested")?.get("tag")?.as_str() == .Some("auto")
+
+    // Explicit caller value wins over default.
+    let explicit = script_engine.validate_and_fill(
+        schema,
+        j("{\"task\": \"fix\", \"rounds\": 7, \"nested\": {\"verbose\": false}}")?,
+    )?
+    assert explicit.get("rounds")?.as_i64() == .Some(7)
+    assert explicit.get("nested")?.get("verbose")?.as_bool() == .Some(false)
+    assert explicit.get("nested")?.get("tag")?.as_str() == .Some("auto")
+}
+
+test "validate_and_fill rejects schema violations with clear paths" {
+    let schema = j(std.text.join([
+        "{"
+        "  \"type\": \"object\","
+        "  \"properties\": {"
+        "    \"name\": { \"type\": \"string\", \"minLength\": 2, \"maxLength\": 5 },"
+        "    \"count\": { \"type\": \"integer\", \"exclusiveMinimum\": 0, \"multipleOf\": 2 },"
+        "    \"mode\": { \"enum\": [\"fast\", \"safe\"] },"
+        "    \"tags\": { \"type\": \"array\", \"items\": { \"type\": \"string\" }, \"minItems\": 1, \"uniqueItems\": true }"
+        "  },"
+        "  \"required\": [\"name\"],"
+        "  \"additionalProperties\": false"
+        "}"
+    ], "\n"))?
+
+    // Missing required field
+    assert_err_kind(try script_engine.validate_and_fill(schema, j("{}")?), .Schema, "missing required property")
+    // Wrong type
+    assert_err_kind(try script_engine.validate_and_fill(schema, j("{\"name\": 123}")?), .Schema, "expected type 'string'")
+    // String minLength / maxLength (UTF-8 char count: "éé" has 2 chars, 4 bytes)
+    let _ = script_engine.validate_and_fill(schema, j("{\"name\": \"éé\"}")?)?
+    assert_err_kind(try script_engine.validate_and_fill(schema, j("{\"name\": \"a\"}")?), .Schema, "minLength")
+    assert_err_kind(try script_engine.validate_and_fill(schema, j("{\"name\": \"abcdef\"}")?), .Schema, "maxLength")
+    // Number exclusiveMinimum & multipleOf & integer
+    assert_err_kind(try script_engine.validate_and_fill(schema, j("{\"name\": \"ok\", \"count\": 0}")?), .Schema, "greater than")
+    assert_err_kind(try script_engine.validate_and_fill(schema, j("{\"name\": \"ok\", \"count\": 3}")?), .Schema, "multiple of")
+    assert_err_kind(try script_engine.validate_and_fill(schema, j("{\"name\": \"ok\", \"count\": 2.5}")?), .Schema, "expected type 'integer'")
+    // Enum
+    assert_err_kind(try script_engine.validate_and_fill(schema, j("{\"name\": \"ok\", \"mode\": \"turbo\"}")?), .Schema, "not in enum")
+    // Array uniqueItems / minItems / item type
+    assert_err_kind(try script_engine.validate_and_fill(schema, j("{\"name\": \"ok\", \"tags\": []}")?), .Schema, "minItems")
+    assert_err_kind(try script_engine.validate_and_fill(schema, j("{\"name\": \"ok\", \"tags\": [\"a\", \"a\"]}")?), .Schema, "duplicate array item")
+    assert_err_kind(try script_engine.validate_and_fill(schema, j("{\"name\": \"ok\", \"tags\": [1]}")?), .Schema, "expected type 'string'")
+    // additionalProperties: false
+    assert_err_kind(try script_engine.validate_and_fill(schema, j("{\"name\": \"ok\", \"extra\": true}")?), .Schema, "additional property")
+}
+
+test "JSON Schema combinators allOf, anyOf, oneOf, not, const, and union types work" {
+    let union_schema = j("{\"type\": [\"string\", \"null\"]}")?
+    let _ = script_engine.validate(union_schema, j("\"hi\"")?)?
+    let _ = script_engine.validate(union_schema, j("null")?)?
+    assert_err_kind(try script_engine.validate(union_schema, j("42")?), .Schema, "expected type in")
+
+    let combo = j(std.text.join([
+        "{"
+        "  \"allOf\": [{\"type\": \"integer\"}, {\"minimum\": 1}],"
+        "  \"oneOf\": [{\"maximum\": 5}, {\"minimum\": 10}],"
+        "  \"not\": {\"const\": 3}"
+        "}"
+    ], "\n"))?
+    let _ = script_engine.validate(combo, j("2")?)?
+    let _ = script_engine.validate(combo, j("12")?)?
+    assert_err_kind(try script_engine.validate(combo, j("3")?), .Schema, "forbidden 'not'")
+    assert_err_kind(try script_engine.validate(combo, j("7")?), .Schema, "oneOf")
+}
+
+// ============================================================================
+// Directory discovery under MemFs (discover + run_program)
+// ============================================================================
+
+test "discover lists .lua files under MemFs, sorts them, and isolates per-file errors" {
+    provide { std.sys.MemFs() } {
+        // Missing directory returns empty list rather than failing.
+        assert script_engine.discover("/missing").len() == 0
+
+        std.sys.Fs.make_dir_all("/scripts/subdir")?
+        std.sys.write_text(
+            "/scripts/notes.txt",
+            "ignored non-lua file",
+        )?
+        std.sys.write_text(
+            "/scripts/zeta.lua",
+            "--- @meta { \"description\": \"Multiply input\", \"on\": [\"hook\"] }\n--- @input { \"type\": \"object\", \"properties\": { \"n\": { \"type\": \"integer\", \"default\": 5 } } }\n--- @options { \"type\": \"object\", \"properties\": { \"factor\": { \"type\": \"integer\", \"default\": 4 } } }\nreturn { result = args.n * set.factor }",
+        )?
+        std.sys.write_text(
+            "/scripts/broken.lua",
+            "--- @meta { bad json }\nreturn 1",
+        )?
+        std.sys.write_text(
+            "/scripts/alpha.lua",
+            "--- @meta { \"description\": \"Echo\", \"on\": [\"prompt\"] }\nreturn { echoed = args }",
+        )?
+
+        let found = script_engine.discover("/scripts")
+        assert found.len() == 3
+        // Sorted alphabetically by filename: alpha, broken, zeta.
+        assert found[0].name() == "alpha" && found[0].is_valid()
+        assert found[1].name() == "broken" && !found[1].is_valid()
+        assert found[2].name() == "zeta" && found[2].is_valid()
+
+        if found[1].error() is .Some(err) {
+            assert err.kind == .Metadata
+        } else {
+            assert false
+        }
+
+        // Run valid discovered program with defaults filled for both @input and @options.
+        provide { script_engine.Host.Null } {
+            let res = script_engine.run_program(found[2], script_engine.RunOptions { args: j("{}")? })?
+            assert res.value.get("result")?.as_i64() == .Some(20)
+
+            // Overriding options works too.
+            let res2 = script_engine.run_program(
+                found[2],
+                script_engine.RunOptions { args: j("{\"n\": 6}")? },
+                j("{\"factor\": 7}")?,
+            )?
+            assert res2.value.get("result")?.as_i64() == .Some(42)
+
+            // Running an invalid discovered program surfaces its error.
+            assert_err_kind(try script_engine.run_program(found[1]), .Metadata, "invalid JSON")
+        }
+    }
+}
+
+// ============================================================================
+// Sandboxed execution, budgets, host calls, show/log tracing, and errors
+// ============================================================================
+
+test "eval runs pure sandboxed Lua with args and blocks unsafe globals" {
+    let out = script_engine.eval(
+        "local sum = 0; for _, v in ipairs(args.nums) do sum = sum + v end; return { sum = sum, label = string.upper(args.label) }",
+        j("{\"nums\": [10, 20, 12], \"label\": \"ok\"}")?,
+    )?
+    assert out.get("sum")?.as_i64() == .Some(42)
+    assert out.get("label")?.as_str() == .Some("OK")
+
+    // Verify sandbox hides io/os/debug/package/dofile/loadfile/load/loadstring.
+    let sandbox_ok = script_engine.eval(
+        "return io == nil and os == nil and debug == nil and package == nil and dofile == nil and loadfile == nil and load == nil and loadstring == nil",
+    )?
+    assert sandbox_ok.as_bool() == .Some(true)
+}
+
+test "instruction budget stops infinite loops even inside pcall" {
+    provide { script_engine.Host.Null } {
+        let res = try script_engine.run(
+            "while true do end",
+            script_engine.RunOptions { max_steps: 500 },
+        )
+        assert_err_kind(res, .Limit, "step")
+
+        // Limit errors cannot be swallowed by Lua pcall.
+        let res_pcall = try script_engine.run(
+            "local ok = pcall(function() while true do end end); return ok",
+            script_engine.RunOptions { max_steps: 500 },
+        )
+        assert_err_kind(res_pcall, .Limit, "step")
+    }
+}
+
+test "run dispatches host functions, captures show/log/print/Call/Result/Error trace events" {
+    let script = std.text.join([
+        "log('starting', args.task)"
+        "print('hello from print')"
+        "show('status', { step = 1, active = true })"
+        "show('plain progress')"
+        "local reply = ask_agent({ agent = 'claude', prompt = args.task })"
+        "local verdict = decide('ship', 0.9)"
+        "local ok, err = pcall(fail_tool)"
+        "local echoed = tool('grep', { pattern = 'TODO' })"
+        "return {"
+        "  reply = reply.text,"
+        "  accepted = verdict.accepted,"
+        "  caught_ok = ok,"
+        "  caught_err = err,"
+        "  tool_name = echoed.tool,"
+        "  cwd = cwd,"
+        "}"
+    ], "\n")
+
+    provide { MockHost() } {
+        let res = script_engine.run(
+            script,
+            script_engine.RunOptions {
+                args: j("{\"task\": \"audit\"}")?,
+                globals: [("cwd", .Str { value: "/repo" })],
+                trace: true,
+            },
+        )?
+
+        // Verify returned JSON value.
+        assert res.value.get("reply")?.as_str() == .Some("[claude] audit")
+        assert res.value.get("accepted")?.as_bool() == .Some(true)
+        assert res.value.get("caught_ok")?.as_bool() == .Some(false)
+        assert (res.value.get("caught_err")?.as_str() ?? "").contains("downstream tool unavailable")
+        assert res.value.get("tool_name")?.as_str() == .Some("grep")
+        assert res.value.get("cwd")?.as_str() == .Some("/repo")
+
+        // Verify logs captured both log() and print() in order.
+        assert res.logs == ["starting audit", "hello from print"]
+
+        // Verify chronological trace events:
+        // 0: Log("starting audit")
+        // 1: Log("hello from print")
+        // 2: Show("status", {step:1, active:true})
+        // 3: Show("", "plain progress")
+        // 4: Call(1, "ask_agent", ...)
+        // 5: Result(1, ok=true, ...)
+        // 6: Call(2, "decide", ...)
+        // 7: Result(2, ok=true, ...)
+        // 8: Call(3, "fail_tool", [])
+        // 9: Result(3, ok=false, "downstream tool unavailable")
+        // 10: Error("downstream tool unavailable")
+        // 11: Call(4, "tool", ...)
+        // 12: Result(4, ok=true, ...)
+        assert res.trace.len() == 13
+        assert res.trace[0] == .Log { message: "starting audit" }
+        assert res.trace[1] == .Log { message: "hello from print" }
+        assert res.trace[2] == .Show {
+            title: "status",
+            data: j("{\"step\": 1, \"active\": true}")?,
+        }
+        assert res.trace[3] == .Show {
+            title: "",
+            data: .Str { value: "plain progress" },
+        }
+        if res.trace[4] is .Call { id, name, args } {
+            assert id == 1 && name == "ask_agent" && args.len() == 1
+        } else {
+            assert false
+        }
+        if res.trace[5] is .Result { id, ok, .. } {
+            assert id == 1 && ok
+        } else {
+            assert false
+        }
+        if res.trace[8] is .Call { id, name, .. } {
+            assert id == 3 && name == "fail_tool"
+        } else {
+            assert false
+        }
+        if res.trace[9] is .Result { id, ok, value } {
+            assert id == 3 && !ok && value.as_str() == .Some("downstream tool unavailable")
+        } else {
+            assert false
+        }
+        assert res.trace[10] == .Error { message: "downstream tool unavailable" }
+        if res.trace[11] is .Call { id, name, .. } {
+            assert id == 4 && name == "tool"
+        } else {
+            assert false
+        }
+        if res.trace[12] is .Result { id, ok, .. } {
+            assert id == 4 && ok
+        } else {
+            assert false
+        }
+    }
+}
+
+test "trace=false omits trace events while keeping logs, and runtime/host/limit errors map cleanly" {
+    provide { MockHost() } {
+        let res = script_engine.run(
+            "log('kept'); show('hidden', 1); return ask_agent({ agent = 'a', prompt = 'hi' }).text",
+            script_engine.RunOptions { trace: false },
+        )?
+        assert res.value.as_str() == .Some("[a] hi")
+        assert res.logs == ["kept"]
+        assert res.trace.len() == 0
+
+        // Uncaught Lua syntax error
+        assert_err_kind(try script_engine.run("return (1 +"), .Syntax, "")
+        // Uncaught Lua runtime error
+        assert_err_kind(try script_engine.run("error('script exploded')"), .Runtime, "script exploded")
+        // Uncaught host error
+        assert_err_kind(try script_engine.run("fail_tool()"), .Host, "downstream tool unavailable")
+        // Host Limit error cannot be caught by pcall
+        assert_err_kind(
+            try script_engine.run("local ok = pcall(quota_hit); return ok"),
+            .Limit,
+            "host quota exhausted",
+        )
+    }
+}
+
+test "seeded runs produce deterministic math.random values" {
+    provide { script_engine.Host.Null } {
+        let a = script_engine.run("return math.random(1, 1000000)", script_engine.RunOptions { seed: .Some(12345) })?
+        let b = script_engine.run("return math.random(1, 1000000)", script_engine.RunOptions { seed: .Some(12345) })?
+        assert a.value == b.value
+    }
+}
+
+test "table budget exhaustion, script conversion errors, multi-arg log, and 0-arg show" {
+    provide { MockHost() } {
+        // Table budget exhaustion fails with Error.Kind.Limit.
+        let tbl_res = try script_engine.run(
+            "local t = {}; for i = 1, 50 do t[i] = {} end; return t",
+            script_engine.RunOptions { max_tables: 8 },
+        )
+        assert_err_kind(tbl_res, .Limit, "table")
+
+        // Returning a Lua function or NaN fails with Error.Kind.Conversion.
+        assert_err_kind(try script_engine.run("return function() end"), .Conversion, "function")
+        assert_err_kind(try script_engine.run("return 0/0"), .Conversion, "non-finite")
+
+        // 0-arg show and mixed-type multi-arg log format cleanly.
+        let res = script_engine.run(
+            "show(); log('count', 3, true, nil, { a = 1 }); return 'done'",
+        )?
+        assert res.value.as_str() == .Some("done")
+        assert res.logs == ["count 3 true nil {\"a\":1}"]
+        assert res.trace.len() == 2
+        assert res.trace[0] == .Show { title: "", data: .Null }
+        assert res.trace[1] == .Log { message: "count 3 true nil {\"a\":1}" }
+    }
+}
+
+test "validate_and_fill handles top-level default, array item defaults, additionalProperties schema, and boolean schemas" {
+    // Top-level null gets top-level default.
+    let top_schema = j("{\"type\": \"string\", \"default\": \"fallback\"}")?
+    assert script_engine.validate_and_fill(top_schema, .Null)?.as_str() == .Some("fallback")
+
+    // Array items fill defaults inside each element object.
+    let arr_schema = j(std.text.join([
+        "{"
+        "  \"type\": \"array\","
+        "  \"items\": {"
+        "    \"type\": \"object\","
+        "    \"properties\": {"
+        "      \"name\": { \"type\": \"string\" },"
+        "      \"retries\": { \"type\": \"integer\", \"default\": 2 }"
+        "    },"
+        "    \"required\": [\"name\"]"
+        "  }"
+        "}"
+    ], "\n"))?
+    let filled_arr = script_engine.validate_and_fill(arr_schema, j("[{\"name\": \"a\"}, {\"name\": \"b\", \"retries\": 5}]")?)?
+    assert filled_arr.at(0)?.get("retries")?.as_i64() == .Some(2)
+    assert filled_arr.at(1)?.get("retries")?.as_i64() == .Some(5)
+
+    // additionalProperties as a sub-schema and minProperties/maxProperties.
+    let map_schema = j("{\"type\": \"object\", \"minProperties\": 1, \"maxProperties\": 2, \"additionalProperties\": {\"type\": \"integer\"}}")?
+    let _ = script_engine.validate(map_schema, j("{\"a\": 1, \"b\": 2}")?)?
+    assert_err_kind(try script_engine.validate(map_schema, j("{}")?), .Schema, "minProperties")
+    assert_err_kind(try script_engine.validate(map_schema, j("{\"a\": 1, \"b\": 2, \"c\": 3}")?), .Schema, "maxProperties")
+    assert_err_kind(try script_engine.validate(map_schema, j("{\"a\": \"nope\"}")?), .Schema, "expected type 'integer'")
+
+    // Boolean schemas true / false and anyOf.
+    let _ = script_engine.validate(.Bool { value: true }, j("123")?)?
+    assert_err_kind(try script_engine.validate(.Bool { value: false }, j("123")?), .Schema, "false schema")
+    let any_schema = j("{\"anyOf\": [{\"type\": \"string\"}, {\"type\": \"boolean\"}]}")?
+    let _ = script_engine.validate(any_schema, j("true")?)?
+    assert_err_kind(try script_engine.validate(any_schema, j("42")?), .Schema, "anyOf")
+}
+
+test "parse_program_info handles CRLF line endings and Error implements Show" {
+    let crlf = "--- @meta { \"description\": \"Windows file\", \"on\": [\"prompt\"] }\r\n--- @gives { \"type\": \"boolean\" }\r\nreturn true\r\n"
+    let info = script_engine.parse_program_info("win", "win.lua", crlf)?
+    assert info.description == "Windows file"
+    assert info.triggers == ["prompt"]
+    assert info.gives.is_some()
+
+    let err = script_engine.Error.runtime("boom")
+    assert "$err" == "boom"
+}
+

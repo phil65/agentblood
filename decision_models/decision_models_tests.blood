@@ -1,0 +1,492 @@
+/// Comprehensive unit tests for `decision_models`: JSON roundtrips, unknown extension
+/// preservation, request/response validation, helper accessors, HTTP error/429 handling,
+/// secret redaction, and `Client`/`Decisions` behavior against `http.Client.Stub`.
+namespace decision_models.tests
+
+priv fn sample_request() -> decision_models.Request {
+    decision_models.Request.new("Charged twice")
+        .with_question("refund", decision_models.Question.noul("Wants money back?"))
+}
+
+priv fn stub_json_route(method: http.Method, target: str, status: u16, body: str) -> http.StubRoute {
+    http.StubRoute.text(method, .Target { target: target.clone() }, status, body)
+}
+
+priv fn seen_json_body(req: http.ClientRequest) -> std.json.Value fails { std.json.Bad } {
+    match req.body {
+        .Json { data } => std.json.Value.parse(data)?
+        .Text { data } => std.json.Value.parse(data)?
+        .Bytes { data } => std.json.Value.parse(std.text.from_utf8_lossy(data))?
+        .Empty => .Null
+    }
+}
+
+test "judgments and default model roundtrip" {
+    let reply_json = """
+        {"id":"gen-dec-1","model":"typesafe/jev-1.14","provider":"TypeSafe","answers":{"risk":{"type":"noul","noul":0.0412,"confidence":0.9588,"new_field":true},"department":{"type":"choice","choice":"billing","probabilities":{"billing":0.9821,"technical_support":0.0142,"sales":0.0037},"confidence":0.9821},"urgency":{"type":"score","score":1.84,"probabilities":{"0":0.01,"1":0.14,"2":0.85},"confidence":0.85},"issues":{"type":"multi_choice","choices":["charge","refund"],"probabilities":{"charge":1.0,"refund":0.9022,"delivery":0.0},"confidence":0.9022},"damage_area":{"type":"box","box":{"top":0.42,"bottom":0.68,"left":0.15,"right":0.48},"confidence":0.941},"flagged":{"type":"refusal"},"future":{"type":"future","result":{"new":true}}},"usage":{"input_tokens":128,"output_tokens":0,"cost":0.0000384,"input_tokens_details":{"cached_tokens":0}}}
+    """.trim()
+
+    let wire_json = """
+        {"state":["Photo",{"type":"image_url","image_url":{"url":"data:image/jpeg;base64,AAAA"}}],"questions":{"risk":{"type":"predicate","criteria":{"true":"bad","false":"good"}},"department":{"type":"choice","criteria":{"billing":"money","sales":null}},"urgency":{"type":"score","criteria":["low","medium","high"]},"issues":{"type":"multi_choice","criteria":{"charge":"Double","refund":"Wants refund"}},"damage_area":{"type":"box","instructions":"Locate the dent."},"flagged":{"type":"noul","instructions":{"test":"yes"}},"future":{"type":"future","other":[1]}},"session_id":"abc","provider":{"options":{}},"trace":{"a":1},"user":"u1"}
+    """.trim()
+
+    let req: decision_models.Request = std.json.decode<decision_models.Request>(wire_json)?
+    assert req.questions.get("future")? is .Unknown(_)
+    let meta = std.json.Value.parse("{\"private\":1}")?
+    req = req.with_extra("_meta", move meta)
+
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.add_route(stub_json_route(.Post, "/api/v1/decisions", 200u16, reply_json))
+        let client = decision_models.Client.openrouter("token")
+            .with_base_url("https://stub.local/api/v1///")
+        let response = client.decide(req)?
+
+        let seen = http.ClientStubCtrl.requests()
+        assert seen.len() == 1
+        assert seen[0].method == .Post
+        assert seen[0].url == "https://stub.local/api/v1/decisions"
+        assert seen[0].headers.get("authorization") == .Some("Bearer token")
+
+        let sent = seen_json_body(seen[0])?
+        assert sent.get_view("model") is .Some(m) && m.to_owned().as_str() == .Some("~typesafe/jev-latest")
+        assert sent.get_view("_meta").is_none()
+        assert sent.get_view("session_id") is .Some(sid) && sid.to_owned().as_str() == .Some("abc")
+        assert sent.get_view("user") is .Some(u) && u.to_owned().as_str() == .Some("u1")
+        // Unknown question preserved on the wire
+        let sent_req = std.json.decode<decision_models.Request>(sent.encode())?
+        assert sent_req.questions.get("future")? is .Unknown(u) && u.kind == "future"
+
+        // Full response roundtrip
+        let reencoded = std.json.encode(response)
+        let reparsed = std.json.decode<decision_models.Response>(reencoded)?
+        assert reparsed == response
+
+        assert response.answers.get("risk")? is .Noul { .. }
+        assert response.answers.get("department")? is .Choice { .. }
+        assert response.answers.get("urgency")? is .Score { .. }
+        assert response.answers.get("issues")? is .MultiChoice { .. }
+        assert response.answers.get("damage_area")? is .Box { .. }
+        assert response.answers.get("flagged")? is .Refusal { .. }
+        assert response.answers.get("future")? is .Unknown(u) && u.kind == "future"
+        assert response.usage is .Some(usage) && usage.input_tokens == .Some(128) && usage.extra.contains("input_tokens_details")
+    }
+}
+
+test "values nulls assets and all extraction variants" {
+    let wire_json = """
+        {"model":"mixed","assets":{"scan":{"type":"image","format":"png","data_base64":"AAAA"}},"reference_date":"2026-09-02","questions":{"name":{"type":"extract_text","instructions":"Customer"},"total":{"type":"extract_number","criteria":{"unit":"USD","decimals":2}},"due":{"type":"extract_date","criteria":{"null_threshold":0.3}},"start":{"type":"extract_time"},"end":{"type":"extract_datetime"},"delay":{"type":"extract_duration","criteria":{"unit":"day","integer":true}},"people":{"type":"multi_extract_text"},"numbers":{"type":"multi_extract_number"},"dates":{"type":"multi_extract_date"},"paid":{"type":"extract_estimate","criteria":{"min":0.0,"max":90.0,"step":1.0,"scale":"linear"}},"next":{"type":"extract_forecast","criteria":{"min":"2026-01-01","max":"2027-01-01","step":"month","horizon":2,"interval":"month"}}}}
+    """.trim()
+
+    let reply_json = """
+        {"model":"mixed","truncated":false,"state_text":"...","answers":{"name":{"type":"extract_text","value":null,"guess":"Dana","p_null":0.83,"new":1},"total":{"type":"extract_number","value":1080.0,"span":[20,25],"p_null":0.01},"due":{"type":"extract_date","value":"2026-10-02"},"start":{"type":"extract_time","value":"07:00"},"end":{"type":"extract_datetime","value":"2026-10-02T18:00"},"delay":{"type":"extract_duration","value":2.0,"unit":"day"},"people":{"type":"multi_extract_text","value":["Dana","Priya"],"spans":[[0,4],null]},"numbers":{"type":"multi_extract_number","value":[1.0,2.0]},"dates":{"type":"multi_extract_date","value":null},"paid":{"type":"extract_estimate","value":12.0,"p10":3.0,"p90":30.0,"quantiles":[1.0,5.0]},"next":{"type":"extract_forecast","value":["2026-09-02","2026-10-02"],"steps":[{"value":"2026-09-02"},{"value":"2026-10-02"}]}}}
+    """.trim()
+
+    let req = std.json.decode<decision_models.Request>(wire_json)?
+    for q in req.questions.values() {
+        assert !(q is .Unknown(_))
+    }
+
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.add_route(stub_json_route(.Post, "/decisions", 200u16, reply_json))
+        let res = decision_models.Client.openrouter("key")
+            .with_base_url("https://stub.local")
+            .with_default_model("other")
+            .decide(req)?
+
+        let seen = http.ClientStubCtrl.requests()
+        assert seen.len() == 1
+        let sent_req = std.json.decode<decision_models.Request>(seen_json_body(seen[0])?.encode())?
+        assert sent_req == req
+
+        let reencoded = std.json.encode(res)
+        // Explicit `"value":null` must be serialized for null extractions
+        assert reencoded.contains("\"value\":null")
+        let reparsed = std.json.decode<decision_models.Response>(reencoded)?
+        assert reparsed == res
+
+        let name_ans = res.answers.get("name")?
+        assert name_ans is .ExtractText(ex) && ex.value.is_none() && ex.guess == .Some("Dana") && ex.evidence.extra.contains("new")
+        let total_ans = res.answers.get("total")?
+        assert total_ans is .ExtractNumber(ex) && ex.value == .Some(1080.0) && ex.span == .Some(decision_models.Span.new(20, 25))
+        assert res.answers.get("due")? is .ExtractDate(_)
+        assert res.answers.get("start")? is .ExtractTime(_)
+        assert res.answers.get("end")? is .ExtractDatetime(_)
+        assert res.answers.get("delay")? is .ExtractDuration(_)
+        let people_ans = res.answers.get("people")?
+        assert people_ans is .MultiExtractText(ex) && ex.spans == .Some([.Some(decision_models.Span.new(0, 4)), .None])
+        assert res.answers.get("numbers")? is .MultiExtractNumber(_)
+        assert res.answers.get("dates")? is .MultiExtractDate(ex) && ex.value.is_none()
+        assert res.answers.get("paid")? is .ExtractEstimate(_)
+        assert res.answers.get("next")? is .ExtractForecast(f) && f.steps is .Some(steps) && steps.len() == 2
+    }
+}
+
+test "missing value field in extraction fails decode" {
+    let missing_extract = "{\"type\":\"extract_text\",\"guess\":\"Dana\"}"
+    assert (try std.json.decode<decision_models.Answer>(missing_extract)).is_err()
+
+    let missing_list = "{\"type\":\"multi_extract_text\",\"guess\":[\"Dana\"]}"
+    assert (try std.json.decode<decision_models.Answer>(missing_list)).is_err()
+
+    let missing_dist = "{\"type\":\"extract_estimate\",\"mean\":5.0}"
+    assert (try std.json.decode<decision_models.Answer>(missing_dist)).is_err()
+
+    let missing_forecast = "{\"type\":\"extract_forecast\",\"steps\":[{\"value\":1.0}]}"
+    assert (try std.json.decode<decision_models.Answer>(missing_forecast)).is_err()
+}
+
+test "system one base urls optional auth and media rejection" {
+    let reply = "{\"model\":\"resolved\",\"answers\":{\"refund\":{\"type\":\"noul\",\"noul\":0.6}},\"usage\":{\"input_tokens\":4}}"
+
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.add_route(stub_json_route(.Post, "/v1/systemone", 200u16, reply))
+
+        let client = decision_models.Client.system_one("https://local.test/", "clm-latest")
+        assert client.models()?.is_none()
+
+        let result = client.decide(sample_request())?
+        assert result.model == "resolved"
+        assert result.usage is .Some(u) && u.cost.is_none()
+
+        let authed = decision_models.Client.system_one("https://local.test/v1/", "m").with_api_key("auth")
+        let _ = authed.decide(sample_request().with_model("other"))?
+
+        let seen = http.ClientStubCtrl.requests()
+        assert seen.len() == 2
+        assert seen[0].url == "https://local.test/v1/systemone"
+        assert seen[0].headers.get("authorization").is_none()
+        let body0 = seen_json_body(seen[0])?
+        assert body0.get_view("model") is .Some(m0) && m0.to_owned().as_str() == .Some("clm-latest")
+
+        assert seen[1].url == "https://local.test/v1/systemone"
+        assert seen[1].headers.get("authorization") == .Some("Bearer auth")
+        let body1 = seen_json_body(seen[1])?
+        assert body1.get_view("model") is .Some(m1) && m1.to_owned().as_str() == .Some("other")
+
+        // Inline media parts rejected
+        let media_state = std.json.Value.parse("[{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,AA\"}}]")?
+        let media_req = decision_models.Request.from_value(move media_state)
+            .with_question("q", decision_models.Question.noul("is red?"))
+        let assert .Err(.InvalidRequest { .. }) = try client.decide(media_req)
+
+        // Asset attachments rejected
+        let asset_req = sample_request().with_asset("scan", decision_models.Asset { kind: .Some(.Image), format: .Png, data_base64: "AAAA" })
+        let assert .Err(.InvalidRequest { .. }) = try client.decide(asset_req)
+    }
+}
+
+test "discovery merges models without a key" {
+    let both = "{\"id\":\"both\",\"architecture\":{\"input_modalities\":[\"image\"]},\"endpoints\":[\"/api/v1/decisions\",\"/api/alpha/extractions\"]}"
+    let page1 = "{\"data\":[{\"id\":\"j\"},$both]}"
+    let page2 = "{\"data\":[$both,{\"id\":\"v\"}]}"
+
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.add_route(stub_json_route(.Get, "/models?output_modalities=decisions", 200u16, page1))
+        http.ClientStubCtrl.add_route(stub_json_route(.Get, "/models?endpoints=/api/alpha/extractions", 200u16, page2))
+
+        let .Some(models) = decision_models.Client.openrouter("").with_base_url("https://stub.local").models()? else {
+            assert false
+            return
+        }
+
+        let seen = http.ClientStubCtrl.requests()
+        assert seen.len() == 2
+        assert seen[0].method == .Get && seen[0].url == "https://stub.local/models?output_modalities=decisions"
+        assert seen[1].method == .Get && seen[1].url == "https://stub.local/models?endpoints=/api/alpha/extractions"
+        assert seen[0].headers.get("authorization").is_none()
+
+        assert models.len() == 3
+        assert models[0].id == "j" && models[0].judgments && !models[0].values
+        assert models[1].id == "both" && models[1].judgments && models[1].values && models[1].input_modalities == ["image"]
+        assert models[2].id == "v" && !models[2].judgments && models[2].values
+    }
+}
+
+test "failures 429 accepted question types and echoed credential redaction" {
+    let secret = "sk-test-123"
+    let client = decision_models.Client.openrouter(secret).with_base_url("https://stub.local")
+
+    // Redacted Show never reveals API key
+    assert !std.text.show(client).contains(secret)
+    assert !std.text.show(client.config).contains(secret)
+
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        // Empty questions -> InvalidRequest
+        let assert .Err(.InvalidRequest { .. }) = try client.decide(decision_models.Request.empty())
+
+        // Missing key -> MissingConfig
+        let assert .Err(.MissingConfig { name }) = try decision_models.Client.openrouter("").decide(sample_request())
+        assert name == "OPENROUTER_API_KEY"
+
+        // HTTP 400 with accepted_question_types
+        http.ClientStubCtrl.add_route(stub_json_route(
+            .Post,
+            "/decisions",
+            400u16,
+            "{\"error\":{\"message\":\"accepts noul only\",\"metadata\":{\"accepted_question_types\":[\"noul\"]}}}",
+        ))
+        let assert .Err(.Http { status, message, accepted_question_types }) = try client.decide(sample_request())
+        assert status == 400u16 && message == "accepts noul only" && accepted_question_types == ["noul"]
+
+        // HTTP 429 -> RateLimited
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.add_route(stub_json_route(
+            .Post,
+            "/decisions",
+            429u16,
+            "{\"error\":{\"message\":\"retry later\"}}",
+        ))
+        let assert .Err(.RateLimited { message: rate_msg }) = try client.decide(sample_request())
+        assert rate_msg == "retry later"
+
+        // HTTP 403 echoing secret in message and accepted_question_types -> redacted everywhere
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.add_route(stub_json_route(
+            .Post,
+            "/v1/systemone",
+            403u16,
+            "{\"error\":{\"message\":\"Bearer $secret\",\"metadata\":{\"accepted_question_types\":[\"$secret\"]}}}",
+        ))
+        let sys_client = decision_models.Client.system_one("https://stub.local", "model").with_api_key(secret)
+        assert !std.text.show(sys_client).contains(secret)
+        let assert .Err(err_403) = try sys_client.decide(sample_request())
+        assert !std.text.show(err_403).contains(secret)
+        assert err_403 is .Http { status: 403u16, message: msg_403, accepted_question_types: types_403 }
+            && msg_403 == "Bearer [redacted]" && types_403 == ["[redacted]"]
+
+        // Malformed response (missing required `answers` field) -> InvalidResponse
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.add_route(stub_json_route(.Post, "/decisions", 200u16, "{\"model\":\"test\"}"))
+        let assert .Err(.InvalidResponse { .. }) = try client.decide(sample_request())
+
+        // Transport failure -> Transport with secret redacted
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.add_route(http.StubRoute.err(
+            .Post,
+            .Target { target: "/decisions" },
+            .Transport { detail: "connection reset with $secret" },
+        ))
+        let assert .Err(transport_err) = try client.decide(sample_request())
+        assert transport_err is .Transport { message: t_msg } && !t_msg.contains(secret) && t_msg.contains("[redacted]")
+        assert !std.text.show(transport_err).contains(secret)
+    }
+}
+
+test "answer helpers and safety semantics" {
+    let noul_hi = decision_models.Answer.Noul { noul: 0.82, confidence: .Some(0.95) }
+    assert noul_hi.probability() == .Some(0.82)
+    assert noul_hi.as_bool() == .Some(true)
+    assert noul_hi.as_bool(0.9) == .Some(false)
+    assert noul_hi.confidence() == .Some(0.95)
+    assert !noul_hi.is_refusal() && !noul_hi.is_unknown()
+
+    let refusal = decision_models.Answer.Refusal {}
+    assert refusal.is_refusal()
+    assert refusal.as_bool().is_none()
+    assert refusal.probability().is_none()
+    assert refusal.best_choice().is_none()
+
+    let unknown = decision_models.Answer.Unknown(decision_models.Unknown.new("custom"))
+    assert unknown.is_unknown()
+    assert unknown.as_bool().is_none()
+    assert unknown.type_name() == "custom"
+
+    let probs: std.OrderedMap<str, f64> = std.OrderedMap.new()
+    probs.insert("a", 0.3)
+    probs.insert("b", 0.9)
+    let multi = decision_models.Answer.MultiChoice {
+        choices: ["a", "b"]
+        probabilities: .Some(move probs)
+        confidence: .Some(0.9)
+    }
+    assert multi.best_choice() == .Some("b")
+    assert multi.choices() == .Some(["a", "b"])
+
+    let choice = decision_models.Answer.Choice { choice: "billing" }
+    assert choice.best_choice() == .Some("billing")
+    assert choice.choices() == .Some(["billing"])
+
+    let score = decision_models.Answer.Score { score: 2.5, confidence: .Some(0.8) }
+    assert score.score() == .Some(2.5)
+    assert score.confidence() == .Some(0.8)
+
+    let box_area = decision_models.Region { top: 0.1, bottom: 0.5, left: 0.2, right: 0.8 }
+    let boxed = decision_models.Answer.Box { bounds: box_area }
+    assert boxed.bounds() == .Some(box_area)
+
+    let text_ans = decision_models.Answer.ExtractText(decision_models.Extraction { value: .Some("Alice") })
+    assert text_ans.as_text() == .Some("Alice")
+    assert text_ans.as_number().is_none()
+
+    let num_ans = decision_models.Answer.ExtractNumber(decision_models.Extraction { value: .Some(42.5) })
+    assert num_ans.as_number() == .Some(42.5)
+    assert num_ans.as_text().is_none()
+}
+
+test "question convenience constructors roundtrip" {
+    let req = decision_models.Request.new("Sample ticket")
+        .with_model("custom/model")
+        .with_question("n", decision_models.Question.noul("Is urgent?"))
+        .with_question("p", decision_models.Question.predicate("Contains PII?"))
+        .with_question("c", decision_models.Question.choice("Queue?", [("billing", "Payments"), ("ops", "Infra")]))
+        .with_question("mc", decision_models.Question.multi_choice("Tags?", [("bug", "Defect"), ("ux", "Design")]))
+        .with_question("s", decision_models.Question.score("Severity?", ["low", "medium", "high"]))
+        .with_question("b", decision_models.Question.box("Find signature"))
+        .with_question("t", decision_models.Question.extract_text("Name"))
+        .with_question("num", decision_models.Question.extract_number("Total"))
+        .with_question("d", decision_models.Question.extract_date("Due date"))
+        .with_question("tm", decision_models.Question.extract_time("Start"))
+        .with_question("dt", decision_models.Question.extract_datetime("Updated"))
+        .with_question("dur", decision_models.Question.extract_duration("Delay"))
+        .with_question("mt", decision_models.Question.multi_extract_text("People"))
+        .with_question("mn", decision_models.Question.multi_extract_number("Amounts"))
+        .with_question("md", decision_models.Question.multi_extract_date("Dates"))
+
+    let encoded = std.json.encode(req)
+    let decoded = std.json.decode<decision_models.Request>(encoded)?
+    assert decoded == req
+    assert decoded.questions.len() == 15
+    assert decoded.questions.get("c")?.type_name() == "choice"
+    assert decoded.questions.get("dur")?.type_name() == "extract_duration"
+}
+
+test "decisions service layer delegates to http client" {
+    let reply = "{\"model\":\"typesafe/jev-1.14\",\"answers\":{\"refund\":{\"type\":\"noul\",\"noul\":0.91}}}"
+    let models_reply = "{\"data\":[{\"id\":\"typesafe/jev-1.14\",\"name\":\"Jev\",\"context_length\":32768,\"pricing\":{\"prompt\":\"0.000001\"}}]}"
+    let cfg = decision_models.Config.openrouter("svc-key").with_base_url("https://svc.local")
+
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.add_route(stub_json_route(.Post, "/decisions", 200u16, reply))
+        http.ClientStubCtrl.add_route(stub_json_route(.Get, "/models?output_modalities=decisions", 200u16, models_reply))
+        http.ClientStubCtrl.add_route(stub_json_route(.Get, "/models?endpoints=/api/alpha/extractions", 200u16, "{\"data\":[]}"))
+        provide { decision_models.Decisions.Http(cfg) } {
+            let resp = decision_models.Decisions.decide(sample_request())?
+            assert resp.answers.get("refund")?.as_bool() == .Some(true)
+            assert resp.answers.get("refund")?.probability() == .Some(0.91)
+            let .Some(models) = decision_models.Decisions.models()? else {
+                assert false
+                return
+            }
+            assert models.len() == 1 && models[0].id == "typesafe/jev-1.14" && models[0].name == .Some("Jev") && models[0].context_length == .Some(32768) && models[0].pricing.contains("prompt")
+        }
+    }
+}
+
+test "criteria settings intervals formats and request builders roundtrip" {
+    let provider: std.OrderedMap<str, std.json.Value> = std.OrderedMap.new()
+    provider.insert("order", std.json.Value.parse("[\"TypeSafe\"]")?)
+    let trace: std.OrderedMap<str, std.json.Value> = std.OrderedMap.new()
+    trace.insert("span_id", .Str { value: "sp-1" })
+
+    let est_cfg = decision_models.EstimateSettings {
+        value: decision_models.ValueSettings { unit: .Some("days"), null_threshold: .Some(0.25) }
+        min: .Number(0.0)
+        max: .Number(365.0)
+        step: .Some(.Year)
+        scale: .Some(.Log)
+    }
+    let fc_cfg = decision_models.ForecastSettings {
+        range: decision_models.EstimateSettings {
+            min: .Date("2027-01-01")
+            max: .Date("2028-01-01")
+            step: .Some(.Month)
+            scale: .Some(.Linear)
+        }
+        horizon: 4u32
+        interval: .Quarter
+    }
+
+    let choice_map: std.OrderedMap<str, std.json.Value> = std.OrderedMap.new()
+    choice_map.insert("yes", .Null)
+    choice_map.insert("no", .Str { value: "Decline" })
+
+    let req = decision_models.Request.new("Full builder test")
+        .with_model("liquid/d1.2")
+        .with_reference_date("2027-01-02")
+        .with_session_id("sess-9")
+        .with_user("user-7")
+        .with_provider(move provider)
+        .with_trace(move trace)
+        .with_asset("doc", decision_models.Asset { kind: .Some(.Document), format: .Pdf, data_base64: "JVBERg==" })
+        .with_asset("photo", decision_models.Asset { kind: .Some(.Image), format: .Webp, data_base64: "UklGRg==" })
+        .with_question("nv", decision_models.Question.noul_value(std.json.Value.parse("{\"rule\":\"strict\"}")?))
+        .with_question("cv", decision_models.Question.choice_values(.None, move choice_map))
+        .with_question("sv", decision_models.Question.score_values(.None, [.Str { value: "low" }, .Str { value: "high" }]))
+        .with_question("est", decision_models.Question.extract_estimate(.Some("ETA"), move est_cfg))
+        .with_question("fc", decision_models.Question.extract_forecast(.Some("Trend"), move fc_cfg))
+        .with_question("ext", .Unknown(decision_models.Unknown.new("x_custom").with_field("k", .Bool { value: true })))
+
+    let encoded = std.json.encode(req)
+    let decoded = std.json.decode<decision_models.Request>(encoded)?
+    assert decoded == req
+
+    // Verify all Interval variants roundtrip
+    let intervals: [decision_models.Interval; 8] = [.Step, .Minute, .Hour, .Day, .Week, .Month, .Quarter, .Year]
+    for iv in intervals {
+        let s = std.json.encode(iv)
+        assert std.json.decode<decision_models.Interval>(s)? == iv
+    }
+
+    // Verify all Format variants roundtrip
+    let formats: [decision_models.Format; 5] = [.Png, .Jpg, .Jpeg, .Webp, .Pdf]
+    for fmt in formats {
+        let s = std.json.encode(fmt)
+        assert std.json.decode<decision_models.Format>(s)? == fmt
+    }
+
+    // Verify Span standalone roundtrip
+    let sp = decision_models.Span.new(12, 34)
+    assert std.json.encode(sp) == "[12,34]"
+    assert std.json.decode<decision_models.Span>("[12,34]")? == sp
+}
+
+test "invalid bearer token and error show formatting" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let bad_client = decision_models.Client.openrouter("bad token\nwith newline").with_base_url("https://stub.local")
+        let assert .Err(.InvalidRequest { message }) = try bad_client.decide(sample_request())
+        assert message == "invalid bearer token"
+    }
+
+    let errs: Vec<decision_models.Error> = [
+        .Unsupported { name: "box", accepted_question_types: ["noul", "choice"] }
+        .InvalidRequest { message: "empty" }
+        .InvalidResponse { message: "bad json" }
+        .Http { status: 400u16, message: "bad req", accepted_question_types: ["noul"] }
+        .RateLimited { message: "slow down" }
+        .Transport { message: "timeout" }
+        .MissingConfig { name: "OPENROUTER_API_KEY" }
+    ]
+    assert std.text.show(errs[0]).contains("unsupported question \"box\"")
+    assert std.text.show(errs[1]) == "invalid request: empty"
+    assert std.text.show(errs[2]) == "invalid response: bad json"
+    assert std.text.show(errs[3]) == "HTTP 400: bad req"
+    assert std.text.show(errs[4]) == "HTTP 429: slow down"
+    assert std.text.show(errs[5]) == "transport error: timeout"
+    assert std.text.show(errs[6]) == "missing configuration: OPENROUTER_API_KEY"
+}
+
+test "env configuration helpers read or fail with missing config" {
+    let env_ok = std.sys.EnvMap.from([
+        ("OPENROUTER_API_KEY", "or-env-secret")
+        ("SYSTEM_ONE_BASE_URL", "http://127.0.0.1:11434")
+        ("SYSTEM_ONE_API_KEY", "so-secret")
+    ])?
+    provide { std.sys.Env.Fixed(env_ok) } {
+        let or_client = decision_models.Client.openrouter_from_env()?
+        assert !std.text.show(or_client).contains("or-env-secret")
+        assert or_client.config.api_key.eq_str("or-env-secret")
+
+        let so_client = decision_models.Client.system_one_from_env("clm-latest")?
+        assert so_client.config.base_url == "http://127.0.0.1:11434"
+        assert so_client.config.default_model == "clm-latest"
+        assert so_client.config.api_key.eq_str("so-secret")
+    }
+
+    let env_blank = std.sys.EnvMap.from([("OPENROUTER_API_KEY", "   ")])?
+    provide { std.sys.Env.Fixed(env_blank) } {
+        let assert .Err(.MissingConfig { name }) = try decision_models.Client.openrouter_from_env()
+        assert name == "OPENROUTER_API_KEY"
+        let assert .Err(.MissingConfig { name: so_name }) = try decision_models.Client.system_one_from_env("m")
+        assert so_name == "SYSTEM_ONE_BASE_URL"
+    }
+}

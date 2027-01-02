@@ -1,0 +1,311 @@
+/// Field-level checks, hints and placeholders in words for the user.
+namespace schema_form
+
+/// Example input for a checked [[Format]].
+pub fn Format.example(fmt: Format) -> str {
+    match fmt {
+        .Email => "name@example.com"
+        .Uri => "https://example.com"
+        .Date => "2026-01-31"
+        .DateTime => "2026-01-31T14:00:00+01:00"
+    }
+}
+
+/// What may be entered here, e.g. `"Whole number · Between 1 and 10"`.
+pub fn Field.hint(f: Field) -> Option<str> {
+    match f.kind {
+        .Text { min_length, max_length, format } => {
+            let length = length_hint(min_length, max_length)
+            let fmt_hint: Option<str> = match format {
+                .Some(.Email) => .Some("Email address")
+                .Some(.Uri) => .Some("URL")
+                .Some(.Date) => .Some("Date (YYYY-MM-DD)")
+                .Some(.DateTime) => .Some("Date and time")
+                .None => .None
+            }
+            join_parts(fmt_hint, length)
+        }
+        .Integer { minimum, maximum } => {
+            join_parts(.Some("Whole number"), range_hint_i64(minimum, maximum))
+        }
+        .Number { minimum, maximum } => {
+            join_parts(.Some("Number"), range_hint_f64(minimum, maximum))
+        }
+        .Choices { min_items, max_items, .. } => items_hint("Pick", min_items, max_items)
+        .List { min_items, max_items, .. } => items_hint("Give", min_items, max_items)
+        .Json => .Some("JSON")
+        .Boolean | .Choice { .. } | .Group { .. } => .None
+    }
+}
+
+/// What an empty text field shows: the default that holds then, else a format example.
+pub fn Field.placeholder(f: Field) -> Option<str> {
+    if f.default_value is .Some(d) {
+        if !d.is_null() && !f.needs_input() {
+            let s = shown(d)
+            if !s.is_empty() {
+                return .Some(s)
+            }
+            return .None
+        }
+    }
+    match f.kind {
+        .Text { format, .. } => match format {
+            .Some(fmt) => .Some(fmt.example())
+            .None => .None
+        }
+        .Integer { .. } | .Number { .. } | .Boolean | .Choice { .. } | .Choices { .. } | .Group { .. } | .List { .. } | .Json => .None
+    }
+}
+
+/// Parses and validates text entered in a field, returning the JSON value or an error message.
+priv fn parse_field(kind: Kind, text: str) -> Result<std.json.Value, str> {
+    match kind {
+        .Integer { minimum, maximum } => {
+            let parsed: Option<i64> = try { .Some(std.num.parse_i64(text)?) } catch {
+                std.Malformed { .. } => .None
+                std.Overflow { .. } => .None
+            }
+            let .Some(number) = parsed else {
+                return .Err("Enter a whole number, e.g. 42.")
+            }
+            if check_range_i64(number, minimum, maximum) is .Some(msg) {
+                return .Err(msg)
+            }
+            .Ok(std.json.Value.from_i64(number))
+        }
+        .Number { minimum, maximum } => {
+            let parsed: Option<f64> = try { .Some(std.num.parse_f64(text)?) } catch {
+                std.Malformed { .. } => .None
+            }
+            let .Some(number) = parsed else {
+                return .Err("Enter a number, e.g. 3.5.")
+            }
+            if !std.f64.is_finite(number) {
+                return .Err("Enter a number, e.g. 3.5.")
+            }
+            if check_range_f64(number, minimum, maximum) is .Some(msg) {
+                return .Err(msg)
+            }
+            // `2` stays 2 and does not become 2.0.
+            let as_int: Option<i64> = try { .Some(std.num.parse_i64(text)?) } catch {
+                std.Malformed { .. } => .None
+                std.Overflow { .. } => .None
+            }
+            if as_int is .Some(i) {
+                .Ok(std.json.Value.from_i64(i))
+            } else {
+                .Ok(std.json.Value.from_f64(number))
+            }
+        }
+        .Json => {
+            match try std.json.Value.parse(text) {
+                .Ok(v) => .Ok(move v)
+                .Err(e) => .Err("Enter valid JSON: ${e.format()}.")
+            }
+        }
+        .Text { min_length, max_length, format } => {
+            let length = std.text.char_count(text)
+            if min_length is .Some(min) && length < min {
+                return .Err("Enter at least $min characters.")
+            }
+            if max_length is .Some(max) && length > max {
+                return .Err("Enter at most $max characters ($length entered).")
+            }
+            if format is .Some(fmt) {
+                if check_format(fmt, text) is .Some(msg) {
+                    return .Err(msg)
+                }
+            }
+            .Ok(.Str { value: text.clone() })
+        }
+        .Boolean | .Choice { .. } | .Choices { .. } | .Group { .. } | .List { .. } => {
+            .Ok(.Str { value: text.clone() })
+        }
+    }
+}
+
+/// Checks whether a choice list or dynamic list has a valid item count.
+priv fn check_count(kind: Kind, count: u64) -> Option<str> {
+    let (verb, min, max): (str, Option<u64>, Option<u64>) = match kind {
+        .Choices { min_items, max_items, .. } => ("Pick", min_items, max_items)
+        .List { min_items, max_items, .. } => ("Give", min_items, max_items)
+        .Text { .. } | .Integer { .. } | .Number { .. } | .Boolean | .Choice { .. } | .Group { .. } | .Json => return .None
+    }
+    if min is .Some(lo) && count < lo {
+        return .Some("$verb at least $lo.")
+    }
+    if max is .Some(hi) && count > hi {
+        return .Some("$verb at most $hi (now $count).")
+    }
+    .None
+}
+
+priv fn check_format(fmt: Format, text: str) -> Option<str> {
+    let (ok, wanted) = match fmt {
+        .Email => (is_email(text), "an email address")
+        .Uri => (is_absolute_uri(text), "a full URL with its scheme")
+        .Date => (is_date(text), "a date as YYYY-MM-DD")
+        .DateTime => (is_date_time(text), "a date and time with time zone")
+    }
+    if ok {
+        .None
+    } else {
+        .Some("Enter $wanted, e.g. ${fmt.example()}.")
+    }
+}
+
+priv fn length_hint(min_length: Option<u64>, max_length: Option<u64>) -> Option<str> {
+    match (min_length, max_length) {
+        (.None, .None) => .None
+        (.Some(0), .None) => .None
+        (.Some(1), .None) => .None
+        (.Some(min), .Some(max)) if min == max => .Some("$min characters")
+        (.Some(min), .Some(max)) if min >= 2 => .Some("$min to $max characters")
+        (_, .Some(max)) => .Some("Up to $max characters")
+        (.Some(min), .None) => .Some("At least $min characters")
+    }
+}
+
+priv fn join_parts(a: Option<str>, b: Option<str>) -> Option<str> {
+    match (a, b) {
+        (.Some(x), .Some(y)) => .Some("$x · $y")
+        (.Some(x), .None) => .Some(x.clone())
+        (.None, .Some(y)) => .Some(y.clone())
+        (.None, .None) => .None
+    }
+}
+
+priv fn items_hint(verb: str, min: Option<u64>, max: Option<u64>) -> Option<str> {
+    let effective_min: Option<u64> = match min {
+        .Some(m) if m > 0 => .Some(m)
+        _ => .None
+    }
+    match (effective_min, max) {
+        (.Some(lo), .Some(hi)) if lo == hi => .Some("$verb $lo")
+        (.Some(lo), .Some(hi)) => .Some("$verb $lo to $hi")
+        (.Some(lo), .None) => .Some("$verb at least $lo")
+        (.None, .Some(hi)) => .Some("$verb up to $hi")
+        (.None, .None) => .None
+    }
+}
+
+priv fn range_hint_i64(minimum: Option<i64>, maximum: Option<i64>) -> Option<str> {
+    match (minimum, maximum) {
+        (.Some(lo), .Some(hi)) => .Some("Between $lo and $hi")
+        (.Some(lo), .None) => .Some("At least $lo")
+        (.None, .Some(hi)) => .Some("At most $hi")
+        (.None, .None) => .None
+    }
+}
+
+priv fn range_hint_f64(minimum: Option<f64>, maximum: Option<f64>) -> Option<str> {
+    match (minimum, maximum) {
+        (.Some(lo), .Some(hi)) => .Some("Between ${format_f64_clean(lo)} and ${format_f64_clean(hi)}")
+        (.Some(lo), .None) => .Some("At least ${format_f64_clean(lo)}")
+        (.None, .Some(hi)) => .Some("At most ${format_f64_clean(hi)}")
+        (.None, .None) => .None
+    }
+}
+
+priv fn check_range_i64(value: i64, minimum: Option<i64>, maximum: Option<i64>) -> Option<str> {
+    match (minimum, maximum) {
+        (.Some(lo), .Some(hi)) if value < lo || value > hi => .Some("Enter a value between $lo and $hi.")
+        (.Some(lo), .None) if value < lo => .Some("Enter $lo or more.")
+        (.None, .Some(hi)) if value > hi => .Some("Enter $hi or less.")
+        _ => .None
+    }
+}
+
+priv fn check_range_f64(value: f64, minimum: Option<f64>, maximum: Option<f64>) -> Option<str> {
+    match (minimum, maximum) {
+        (.Some(lo), .Some(hi)) if value < lo || value > hi => {
+            .Some("Enter a value between ${format_f64_clean(lo)} and ${format_f64_clean(hi)}.")
+        }
+        (.Some(lo), .None) if value < lo => .Some("Enter ${format_f64_clean(lo)} or more.")
+        (.None, .Some(hi)) if value > hi => .Some("Enter ${format_f64_clean(hi)} or less.")
+        _ => .None
+    }
+}
+
+priv fn has_whitespace(text: str) -> bool {
+    let i: u64 = 0
+    while i < text.len() {
+        let d = std.text.decode_char(text, i)
+        if std.text.is_whitespace(d.c) {
+            return true
+        }
+        i += d.len
+    }
+    false
+}
+
+/// One `@`, no whitespace, a domain with a dot: catches typos without rejecting unusual addresses.
+priv fn is_email(text: str) -> bool {
+    let pair: Option<std.text.Pair> = try { .Some(std.text.split_once(text, "@")?) } catch { NotFound {} => .None }
+    let .Some(p) = pair else {
+        return false
+    }
+    let local = p.before
+    let domain = p.after
+    !local.is_empty()
+        && !domain.contains("@")
+        && !has_whitespace(text)
+        && domain.contains(".")
+        && !domain.starts_with(".")
+        && !domain.ends_with(".")
+        && !domain.contains("..")
+}
+
+/// RFC 3986: a scheme, a colon and something after it, without whitespace.
+priv fn is_absolute_uri(text: str) -> bool {
+    let pair: Option<std.text.Pair> = try { .Some(std.text.split_once(text, ":")?) } catch { NotFound {} => .None }
+    let .Some(p) = pair else {
+        return false
+    }
+    let scheme = p.before
+    let rest = p.after
+    if scheme.is_empty() || rest.is_empty() || has_whitespace(text) {
+        return false
+    }
+    let sb: [u8] = scheme
+    if !is_ascii_alpha(sb[0]) {
+        return false
+    }
+    for i in 1..sb.len {
+        let c = sb[i]
+        if !(is_ascii_alpha(c) || is_ascii_digit(c) || c == '+' || c == '-' || c == '.') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_ascii_alpha(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+priv fn is_ascii_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+priv fn is_date(text: str) -> bool {
+    if text.len() != 10 {
+        return false
+    }
+    try {
+        let _ = std.time.parse_date(text)?
+        true
+    } catch {
+        std.Malformed { .. } => false
+    }
+}
+
+priv fn is_date_time(text: str) -> bool {
+    try {
+        let _ = std.time.parse_rfc3339(text)?
+        true
+    } catch {
+        std.Malformed { .. } => false
+    }
+}

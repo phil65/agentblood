@@ -1,0 +1,335 @@
+/// Standalone SVG 1.1 document exporter for Excalidraw scenes.
+namespace excalidraw
+
+/// Options controlling standalone SVG export.
+pub struct SvgOptions {
+    pub padding: f64 = 10.0
+    pub background: Option<str> = .None
+    pub include_background: bool = true
+    pub dark_mode: bool = false
+    pub embed_scene_json: Option<str> = .None
+}
+
+priv fn push_f64_1(mut out: std.bytes.Bytes, x: f64) {
+    let v = if std.f64.is_finite(x) { x } else { 0.0 }
+    if std.f64.abs(v) < 0.05 {
+        out.push_byte('0')
+        return
+    }
+    let buf = ""
+    std.text.push_f64_trimmed(mut buf, v, 1u8)
+    if buf == "-0" {
+        out.push_byte('0')
+    } else {
+        out.push_str(buf)
+    }
+}
+
+priv fn color_hex_and_alpha(c: Rgba, dark_mode: bool) -> (str, f64) {
+    let r = std.f64.round(std.f64.clamp(c.r * 255.0, 0.0, 255.0)).to_u8()
+    let g = std.f64.round(std.f64.clamp(c.g * 255.0, 0.0, 255.0)).to_u8()
+    let b = std.f64.round(std.f64.clamp(c.b * 255.0, 0.0, 255.0)).to_u8()
+    let (fr, fg, fb) = if dark_mode { dark_mode_rgb(r, g, b) } else { (r, g, b) }
+    (format_hex_rgb(fr, fg, fb), std.f64.clamp(c.a, 0.0, 1.0))
+}
+
+priv fn push_opacity_attr(mut out: std.bytes.Bytes, attr_name: str, alpha: f64) {
+    if alpha < 0.996 {
+        out.push_byte(' ')
+        out.push_str(attr_name)
+        out.push_str("=\"")
+        push_coord(mut out, alpha)
+        out.push_byte('"')
+    }
+}
+
+priv fn find_or_add_clip(mut clips: Vec<ClipRect>, target: ClipRect) -> u64 {
+    for i in 0..clips.len() {
+        if clips[i] == target {
+            return i
+        }
+    }
+    let idx = clips.len()
+    clips.push(target)
+    idx
+}
+
+priv fn write_drawable_svg(
+    mut out: std.bytes.Bytes,
+    d: Drawable,
+    clip_id: Option<u64>,
+    files: Map<str, BinaryFileData>,
+    dark_mode: bool,
+) {
+    let has_rot = std.f64.abs(d.angle) > 1e-9
+    let opacity = std.f64.clamp(d.style.opacity / 100.0, 0.0, 1.0)
+    let has_opacity = opacity < 0.996
+    let has_group = has_rot || has_opacity || clip_id.is_some()
+
+    if has_group {
+        out.push_str("<g")
+        if clip_id is .Some(cid) {
+            out.push_str(" clip-path=\"url(#frame-clip-")
+            out.push_u64(cid)
+            out.push_str(")\"")
+        }
+        if has_rot {
+            let deg = d.angle * 180.0 / std.f64.PI
+            out.push_str(" transform=\"rotate(")
+            push_coord(mut out, deg)
+            out.push_byte(' ')
+            push_coord(mut out, d.pivot.x)
+            out.push_byte(' ')
+            push_coord(mut out, d.pivot.y)
+            out.push_str(")\"")
+        }
+        push_opacity_attr(mut out, "opacity", opacity)
+        out.push_byte('>')
+    }
+
+    if d.text is .Some(t) {
+        let (hex, alpha) = color_hex_and_alpha(t.color, dark_mode)
+        let (anchor, anchor_x) = match t.text_align {
+            .Left => ("start", t.x)
+            .Center => ("middle", t.x + t.width / 2.0)
+            .Right => ("end", t.x + t.width)
+        }
+        let lines = t.text.split("\n")
+        let line_h = t.font_size * t.line_height
+        let line_count = if lines.len() == 0 { 1.0 } else { lines.len().to_f64() }
+        let total_h = line_h * line_count
+        let block_top = match t.vertical_align {
+            .Top => t.y
+            .Middle => t.y + (t.height - total_h) / 2.0
+            .Bottom => t.y + t.height - total_h
+        }
+        out.push_str("<text x=\"")
+        push_coord(mut out, anchor_x)
+        out.push_str("\" y=\"")
+        push_coord(mut out, block_top + line_h / 2.0)
+        out.push_str("\" font-size=\"")
+        push_coord(mut out, t.font_size)
+        out.push_str("\" font-family=\"")
+        xml.escape_attr(mut out, t.font_family.css_name())
+        out.push_str("\" fill=\"")
+        out.push_str(hex)
+        out.push_byte('"')
+        push_opacity_attr(mut out, "fill-opacity", alpha)
+        out.push_str(" text-anchor=\"")
+        out.push_str(anchor)
+        out.push_str("\" dominant-baseline=\"middle\">")
+        for i in 0..lines.len() {
+            let ly = block_top + (i.to_f64() + 0.5) * line_h
+            out.push_str("<tspan x=\"")
+            push_coord(mut out, anchor_x)
+            out.push_str("\" y=\"")
+            push_coord(mut out, ly)
+            out.push_str("\">")
+            xml.escape_text(mut out, lines[i])
+            out.push_str("</tspan>")
+        }
+        out.push_str("</text>")
+    } else if d.image is .Some(img) {
+        let data_url: Option<str> = if img.file_id is .Some(fid) {
+            if files.get_view(fid) is .Some(bf) { .Some(bf.data_url.clone()) } else { .None }
+        } else {
+            .None
+        }
+        if data_url is .Some(url) {
+            out.push_str("<image x=\"")
+            push_coord(mut out, img.x)
+            out.push_str("\" y=\"")
+            push_coord(mut out, img.y)
+            out.push_str("\" width=\"")
+            push_coord(mut out, img.width)
+            out.push_str("\" height=\"")
+            push_coord(mut out, img.height)
+            out.push_str("\" preserveAspectRatio=\"none\" href=\"")
+            xml.escape_attr(mut out, url)
+            out.push_str("\"/>")
+        } else {
+            out.push_str("<rect x=\"")
+            push_coord(mut out, img.x)
+            out.push_str("\" y=\"")
+            push_coord(mut out, img.y)
+            out.push_str("\" width=\"")
+            push_coord(mut out, img.width)
+            out.push_str("\" height=\"")
+            push_coord(mut out, img.height)
+            out.push_str("\" fill=\"#d0d0d0\" stroke=\"#868e96\" stroke-width=\"1\"/>")
+            out.push_str("<text x=\"")
+            push_coord(mut out, img.x + img.width / 2.0)
+            out.push_str("\" y=\"")
+            push_coord(mut out, img.y + img.height / 2.0)
+            out.push_str("\" font-size=\"12\" fill=\"#495057\" text-anchor=\"middle\">image</text>")
+        }
+    } else if d.ink is .Some(ink_path) {
+        if !ink_path.is_empty() {
+            let (hex, alpha) = color_hex_and_alpha(d.style.stroke_color, dark_mode)
+            out.push_str("<path d=\"")
+            ink_path.push_svg_d(mut out)
+            out.push_str("\" fill=\"")
+            out.push_str(hex)
+            out.push_byte('"')
+            push_opacity_attr(mut out, "fill-opacity", alpha)
+            out.push_str(" stroke=\"none\" fill-rule=\"nonzero\"/>")
+        }
+    } else {
+        // Solid fill (painted beneath the rough outline).
+        if d.style.fill_style == .Solid {
+            if d.fill_path is .Some(fp) && d.style.fill_color is .Some(fc) && !fp.is_empty() {
+                let (fhex, falpha) = color_hex_and_alpha(fc, dark_mode)
+                out.push_str("<path d=\"")
+                fp.push_svg_d(mut out)
+                out.push_str("\" fill=\"")
+                out.push_str(fhex)
+                out.push_byte('"')
+                push_opacity_attr(mut out, "fill-opacity", falpha)
+                out.push_str(" stroke=\"none\"/>")
+            }
+        }
+
+        // Pattern fill strokes (hachure, cross-hatch, zigzag) painted in background/fill color.
+        if d.style.fill_color is .Some(fc) && !d.fill_strokes.is_empty() {
+            let (fhex, falpha) = color_hex_and_alpha(fc, dark_mode)
+            let fill_w = std.f64.max(d.style.stroke_width * 0.5, 1.0)
+            for fs in d.fill_strokes {
+                if fs.is_empty() { continue }
+                out.push_str("<path d=\"")
+                fs.push_svg_d(mut out)
+                out.push_str("\" fill=\"none\" stroke=\"")
+                out.push_str(fhex)
+                out.push_byte('"')
+                push_opacity_attr(mut out, "stroke-opacity", falpha)
+                out.push_str(" stroke-width=\"")
+                push_coord(mut out, fill_w)
+                out.push_str("\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>")
+            }
+        }
+
+        // Primary outline strokes.
+        let (shex, salpha) = color_hex_and_alpha(d.style.stroke_color, dark_mode)
+        for sp in d.strokes {
+            if sp.is_empty() { continue }
+            out.push_str("<path d=\"")
+            sp.push_svg_d(mut out)
+            out.push_str("\" fill=\"none\" stroke=\"")
+            out.push_str(shex)
+            out.push_byte('"')
+            push_opacity_attr(mut out, "stroke-opacity", salpha)
+            out.push_str(" stroke-width=\"")
+            push_coord(mut out, d.style.stroke_width)
+            out.push_str("\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>")
+        }
+    }
+
+    if has_group {
+        out.push_str("</g>")
+    }
+}
+
+priv fn export_drawables_svg(
+    bounds: Bounds,
+    drawables: Vec<Drawable>,
+    bg_color: str,
+    files: Map<str, BinaryFileData>,
+    options: SvgOptions,
+    dark_mode: bool,
+) -> str {
+    let pad = std.f64.max(options.padding, 0.0)
+    let width = std.f64.max(bounds.width() + pad * 2.0, 1.0)
+    let height = std.f64.max(bounds.height() + pad * 2.0, 1.0)
+    let ox = bounds.min_x - pad
+    let oy = bounds.min_y - pad
+
+    // Collect unique frame clip paths ahead of emitting `<defs>`.
+    let clips: Vec<ClipRect> = []
+    let clip_ids: Vec<Option<u64>> = Vec.with_capacity(drawables.len())
+    for d in drawables {
+        if d.clip is .Some(cr) {
+            clip_ids.push(.Some(find_or_add_clip(mut clips, cr)))
+        } else {
+            clip_ids.push(.None)
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(1024 + drawables.len() * 256)
+    out.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"")
+    push_f64_1(mut out, width)
+    out.push_str("\" height=\"")
+    push_f64_1(mut out, height)
+    out.push_str("\" viewBox=\"")
+    push_f64_1(mut out, ox)
+    out.push_byte(' ')
+    push_f64_1(mut out, oy)
+    out.push_byte(' ')
+    push_f64_1(mut out, width)
+    out.push_byte(' ')
+    push_f64_1(mut out, height)
+    out.push_str("\">")
+
+    if !clips.is_empty() {
+        out.push_str("<defs>")
+        for i in 0..clips.len() {
+            let c = clips[i]
+            out.push_str("<clipPath id=\"frame-clip-")
+            out.push_u64(i)
+            out.push_str("\"><rect x=\"")
+            push_coord(mut out, c.x)
+            out.push_str("\" y=\"")
+            push_coord(mut out, c.y)
+            out.push_str("\" width=\"")
+            push_coord(mut out, c.width)
+            out.push_str("\" height=\"")
+            push_coord(mut out, c.height)
+            out.push_str("\"/></clipPath>")
+        }
+        out.push_str("</defs>")
+    }
+
+    if options.include_background && !is_transparent(bg_color) {
+        let fill = if dark_mode { dark_mode_hex(bg_color) } else { bg_color.clone() }
+        out.push_str("<rect x=\"")
+        push_f64_1(mut out, ox)
+        out.push_str("\" y=\"")
+        push_f64_1(mut out, oy)
+        out.push_str("\" width=\"")
+        push_f64_1(mut out, width)
+        out.push_str("\" height=\"")
+        push_f64_1(mut out, height)
+        out.push_str("\" fill=\"")
+        xml.escape_attr(mut out, fill)
+        out.push_str("\"/>")
+    }
+
+    for i in 0..drawables.len() {
+        write_drawable_svg(mut out, drawables[i], clip_ids[i], files, dark_mode)
+    }
+
+    if options.embed_scene_json is .Some(raw_json) {
+        out.push_str("<metadata id=\"excalidraw-scene\">")
+        xml.escape_text(mut out, raw_json)
+        out.push_str("</metadata>")
+    }
+
+    out.push_str("</svg>")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Exports `scene` to a standalone SVG 1.1 document string.
+pub fn to_svg(scene: Scene, options: SvgOptions = SvgOptions {}) -> str {
+    let bounds = scene.bounds() ?? Bounds.new(0.0, 0.0, 100.0, 100.0)
+    let drawables = render_scene(scene)
+    let bg = options.background.clone() ?? scene.app_state.view_background_color.clone()
+    let dark_mode = options.dark_mode || scene.app_state.theme == .Dark
+    export_drawables_svg(bounds, drawables, bg, scene.files, options, dark_mode)
+}
+
+/// Exports a single `Element` to a standalone SVG 1.1 document string.
+pub fn element_to_svg(element: Element, options: SvgOptions = SvgOptions {}) -> str {
+    let bounds = element.bounds()
+    let drawables = render_element(element)
+    let bg = options.background.clone() ?? "#ffffff"
+    let empty_files: Map<str, BinaryFileData> = Map.new()
+    export_drawables_svg(bounds, drawables, bg, empty_files, options, options.dark_mode)
+}

@@ -1,0 +1,761 @@
+/// Question definitions, criteria settings, convenience constructors, and JSON codecs.
+namespace decision_models
+
+/// Optional true/false guidance for `noul` and `predicate` questions.
+@derive(std.Eq, std.Show, std.Json)
+pub struct BinaryCriteria {
+    @std.Json(rename: "true", omit_empty)
+    pub yes: Option<std.json.Value> = .None
+    @std.Json(rename: "false", omit_empty)
+    pub no: Option<std.json.Value> = .None
+}
+
+/// Binary judgment question payload (`noul` or `predicate`).
+@derive(std.Eq, std.Show, std.Json)
+pub struct Binary {
+    @std.Json(omit_empty)
+    pub instructions: Option<std.json.Value> = .None
+    @std.Json(omit_empty)
+    pub criteria: Option<BinaryCriteria> = .None
+}
+
+/// Named options and descriptions for `choice` and `multi_choice` questions.
+/// A description may be `std.json.Value.Null`, in which case the option name stands on its own.
+@derive(std.Eq, std.Show, std.Json)
+pub struct Options {
+    @std.Json(omit_empty)
+    pub instructions: Option<std.json.Value> = .None
+    pub criteria: std.OrderedMap<str, std.json.Value>
+}
+
+/// Shared extraction settings (optional unit and null threshold).
+@derive(std.Eq, std.Show, std.Json)
+pub struct ValueSettings {
+    @std.Json(omit_empty)
+    pub unit: Option<str> = .None
+    @std.Json(omit_empty)
+    pub null_threshold: Option<f64> = .None
+}
+
+/// Extraction settings for numeric and duration values.
+@derive(std.Eq, std.Show)
+pub struct NumberSettings {
+    pub value: ValueSettings = ValueSettings {}
+    pub integer: Option<bool> = .None
+    pub decimals: Option<u32> = .None
+}
+
+/// Extraction question payload with optional instructions and settings `C`.
+@derive(std.Eq, std.Show)
+pub struct Extract<C> {
+    pub instructions: Option<str> = .None
+    pub criteria: Option<C> = .None
+}
+
+/// Either a numeric value or an ISO date string.
+@derive(std.Eq, std.Show)
+pub enum NumberOrDate {
+    Number(f64)
+    Date(str)
+}
+
+/// Grid spacing for an `extract_estimate` or `extract_forecast` range.
+@derive(std.Copy, std.Eq, std.Show)
+pub enum Step {
+    Month
+    Year
+    Number(f64)
+}
+
+/// Axis scale for an `extract_estimate` or `extract_forecast` range.
+@derive(std.Copy, std.Eq, std.Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Scale {
+    Linear,
+    Log,
+}
+
+/// Range and grid settings for an `extract_estimate` question.
+@derive(std.Eq, std.Show)
+pub struct EstimateSettings {
+    pub value: ValueSettings = ValueSettings {}
+    pub min: NumberOrDate
+    pub max: NumberOrDate
+    pub step: Option<Step> = .None
+    pub scale: Option<Scale> = .None
+}
+
+/// Step interval for an `extract_forecast` question.
+@derive(std.Copy, std.Eq, std.Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Interval {
+    Step,
+    Minute,
+    Hour,
+    Day,
+    Week,
+    Month,
+    Quarter,
+    Year,
+}
+
+/// Forecast horizon, interval, and value range settings for an `extract_forecast` question.
+@derive(std.Eq, std.Show)
+pub struct ForecastSettings {
+    pub range: EstimateSettings
+    pub horizon: u32
+    pub interval: Interval
+}
+
+/// Judgment guidance can be text or structured JSON. A choice description can also be `null`,
+/// in which case the option's name stands on its own.
+@derive(std.Eq, std.Show)
+pub enum Question {
+    Noul(Binary)
+    Predicate(Binary)
+    Choice(Options)
+    MultiChoice(Options)
+    Score {
+        instructions: Option<std.json.Value> = .None
+        criteria: Vec<std.json.Value>
+    }
+    Box {
+        instructions: std.json.Value
+    }
+    ExtractText(Extract<ValueSettings>)
+    ExtractNumber(Extract<NumberSettings>)
+    ExtractDate(Extract<ValueSettings>)
+    ExtractTime(Extract<ValueSettings>)
+    ExtractDatetime(Extract<ValueSettings>)
+    ExtractDuration(Extract<NumberSettings>)
+    MultiExtractText(Extract<ValueSettings>)
+    MultiExtractNumber(Extract<NumberSettings>)
+    MultiExtractDate(Extract<ValueSettings>)
+    ExtractEstimate {
+        instructions: Option<str> = .None
+        criteria: EstimateSettings
+    }
+    ExtractForecast {
+        instructions: Option<str> = .None
+        criteria: ForecastSettings
+    }
+    Unknown(Unknown)
+}
+
+// ---------------------------------------------------------------------------
+// Convenience constructors and helpers
+// ---------------------------------------------------------------------------
+
+/// Constructs a `noul` (yes/no probability) question with text instructions.
+pub fn Question.noul(instructions: str) -> Question {
+    .Noul(Binary { instructions: .Some(.Str { value: instructions.clone() }) })
+}
+
+/// Constructs a `noul` question with structured JSON instructions.
+pub fn Question.noul_value(move instructions: std.json.Value) -> Question {
+    .Noul(Binary { instructions: .Some(move instructions) })
+}
+
+/// Constructs a `predicate` question with text instructions.
+pub fn Question.predicate(instructions: str) -> Question {
+    .Predicate(Binary { instructions: .Some(.Str { value: instructions.clone() }) })
+}
+
+/// Constructs a `choice` question from text instructions and `(name, description)` pairs.
+pub fn Question.choice(instructions: str, options: [(str, str)]) -> Question {
+    let criteria: std.OrderedMap<str, std.json.Value> = std.OrderedMap.with_capacity(options.len)
+    for i in 0..options.len {
+        criteria.insert(options[i].0.clone(), .Str { value: options[i].1.clone() })
+    }
+    .Choice(Options { instructions: .Some(.Str { value: instructions.clone() }), criteria })
+}
+
+/// Constructs a `choice` question from optional JSON instructions and an ordered option map.
+pub fn Question.choice_values(instructions: Option<std.json.Value>, move criteria: std.OrderedMap<str, std.json.Value>) -> Question {
+    .Choice(Options { instructions: instructions.clone(), criteria })
+}
+
+/// Constructs a `multi_choice` question from text instructions and `(name, description)` pairs.
+pub fn Question.multi_choice(instructions: str, options: [(str, str)]) -> Question {
+    let criteria: std.OrderedMap<str, std.json.Value> = std.OrderedMap.with_capacity(options.len)
+    for i in 0..options.len {
+        criteria.insert(options[i].0.clone(), .Str { value: options[i].1.clone() })
+    }
+    .MultiChoice(Options { instructions: .Some(.Str { value: instructions.clone() }), criteria })
+}
+
+/// Constructs a `score` question from text instructions and ordered level labels.
+pub fn Question.score(instructions: str, levels: [str]) -> Question {
+    let criteria: Vec<std.json.Value> = Vec.with_capacity(levels.len)
+    for i in 0..levels.len {
+        criteria.push(.Str { value: levels[i].clone() })
+    }
+    .Score { instructions: .Some(.Str { value: instructions.clone() }), criteria }
+}
+
+/// Constructs a `score` question from optional JSON instructions and arbitrary level values.
+pub fn Question.score_values(instructions: Option<std.json.Value>, move levels: Vec<std.json.Value>) -> Question {
+    .Score { instructions: instructions.clone(), criteria: levels }
+}
+
+/// Constructs a `box` (image region) question with text instructions.
+pub fn Question.box(instructions: str) -> Question {
+    .Box { instructions: .Str { value: instructions.clone() } }
+}
+
+/// Constructs an `extract_text` question with text instructions.
+pub fn Question.extract_text(instructions: str) -> Question {
+    .ExtractText(Extract { instructions: .Some(instructions.clone()) })
+}
+
+/// Constructs an `extract_number` question with text instructions.
+pub fn Question.extract_number(instructions: str) -> Question {
+    .ExtractNumber(Extract { instructions: .Some(instructions.clone()) })
+}
+
+/// Constructs an `extract_date` question with text instructions.
+pub fn Question.extract_date(instructions: str) -> Question {
+    .ExtractDate(Extract { instructions: .Some(instructions.clone()) })
+}
+
+/// Constructs an `extract_time` question with text instructions.
+pub fn Question.extract_time(instructions: str) -> Question {
+    .ExtractTime(Extract { instructions: .Some(instructions.clone()) })
+}
+
+/// Constructs an `extract_datetime` question with text instructions.
+pub fn Question.extract_datetime(instructions: str) -> Question {
+    .ExtractDatetime(Extract { instructions: .Some(instructions.clone()) })
+}
+
+/// Constructs an `extract_duration` question with text instructions.
+pub fn Question.extract_duration(instructions: str) -> Question {
+    .ExtractDuration(Extract { instructions: .Some(instructions.clone()) })
+}
+
+/// Constructs a `multi_extract_text` question with text instructions.
+pub fn Question.multi_extract_text(instructions: str) -> Question {
+    .MultiExtractText(Extract { instructions: .Some(instructions.clone()) })
+}
+
+/// Constructs a `multi_extract_number` question with text instructions.
+pub fn Question.multi_extract_number(instructions: str) -> Question {
+    .MultiExtractNumber(Extract { instructions: .Some(instructions.clone()) })
+}
+
+/// Constructs a `multi_extract_date` question with text instructions.
+pub fn Question.multi_extract_date(instructions: str) -> Question {
+    .MultiExtractDate(Extract { instructions: .Some(instructions.clone()) })
+}
+
+/// Constructs an `extract_estimate` question.
+pub fn Question.extract_estimate(instructions: Option<str>, move criteria: EstimateSettings) -> Question {
+    .ExtractEstimate { instructions: instructions.clone(), criteria }
+}
+
+/// Constructs an `extract_forecast` question.
+pub fn Question.extract_forecast(instructions: Option<str>, move criteria: ForecastSettings) -> Question {
+    .ExtractForecast { instructions: instructions.clone(), criteria }
+}
+
+/// Returns the JSON wire `"type"` tag for `q`.
+pub fn Question.type_name(q: Question) -> str {
+    match q {
+        .Noul(_) => "noul"
+        .Predicate(_) => "predicate"
+        .Choice(_) => "choice"
+        .MultiChoice(_) => "multi_choice"
+        .Score { .. } => "score"
+        .Box { .. } => "box"
+        .ExtractText(_) => "extract_text"
+        .ExtractNumber(_) => "extract_number"
+        .ExtractDate(_) => "extract_date"
+        .ExtractTime(_) => "extract_time"
+        .ExtractDatetime(_) => "extract_datetime"
+        .ExtractDuration(_) => "extract_duration"
+        .MultiExtractText(_) => "multi_extract_text"
+        .MultiExtractNumber(_) => "multi_extract_number"
+        .MultiExtractDate(_) => "multi_extract_date"
+        .ExtractEstimate { .. } => "extract_estimate"
+        .ExtractForecast { .. } => "extract_forecast"
+        .Unknown(u) => u.kind.clone()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// std.Json implementations for Question and its criteria types
+// ---------------------------------------------------------------------------
+
+impl std.Json for NumberOrDate {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Number(n) => std.Json.to_json(n, mut out, mut at)
+            .Date(s) => std.Json.to_json(s, mut out, mut at)
+        }
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let (start, val) = json_decode_value_at(bytes, mut at, depth)?
+        number_or_date_from_value(val, start, .None)?
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail json_absent("NumberOrDate")
+    }
+}
+
+priv fn number_or_date_from_value(v: std.json.Value, at: u64, field: Option<str>) -> NumberOrDate fails { std.json.Bad } {
+    match v {
+        .Number { .. } => .Number(json_expect_f64(v, at, field)?)
+        .Str { value } => .Date(value.clone())
+        .Null | .Bool { .. } | .List { .. } | .Object { .. } =>
+            fail json_bad(at, field, "NumberOrDate", json_token_of(v))
+    }
+}
+
+impl std.Json for Step {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Month => std.Json.to_json("month", mut out, mut at)
+            .Year => std.Json.to_json("year", mut out, mut at)
+            .Number(n) => std.Json.to_json(n, mut out, mut at)
+        }
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let (start, val) = json_decode_value_at(bytes, mut at, depth)?
+        step_from_value(val, start, .None)?
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail json_absent("Step")
+    }
+}
+
+priv fn step_from_value(v: std.json.Value, at: u64, field: Option<str>) -> Step fails { std.json.Bad } {
+    match v {
+        .Str { value } => match value {
+            "month" => .Month
+            "year" => .Year
+            _ => fail json_bad(at, field, "Step", .Str)
+        }
+        .Number { .. } => .Number(json_expect_f64(v, at, field)?)
+        .Null | .Bool { .. } | .List { .. } | .Object { .. } =>
+            fail json_bad(at, field, "Step", json_token_of(v))
+    }
+}
+
+priv fn writer_value_settings(mut w: std.json.Writer, s: ValueSettings) {
+    if s.unit is .Some(v) { w.field_str("unit", v) }
+    if s.null_threshold is .Some(v) { w.field_f64("null_threshold", v) }
+}
+
+impl std.Json for NumberSettings {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        writer_value_settings(mut w, x.value)
+        if x.integer is .Some(v) { w.field_bool("integer", v) }
+        if x.decimals is .Some(v) { w.field_u64("decimals", v.to_u64()) }
+        w.end_object()
+        writer_finish_into(move w, mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let (start, val) = json_decode_value_at(bytes, mut at, depth)?
+        let entries = json_expect_object(val, start, .None, "NumberSettings")?
+        let out = NumberSettings {}
+        for e in entries {
+            match e.0 {
+                "unit" => {
+                    if !e.1.is_null() { out.value.unit = .Some(json_expect_str(e.1, start, .Some("unit"))?) }
+                }
+                "null_threshold" => {
+                    if !e.1.is_null() { out.value.null_threshold = .Some(json_expect_f64(e.1, start, .Some("null_threshold"))?) }
+                }
+                "integer" => {
+                    if !e.1.is_null() { out.integer = .Some(json_expect_bool(e.1, start, .Some("integer"))?) }
+                }
+                "decimals" => {
+                    if !e.1.is_null() { out.decimals = .Some(json_expect_u32(e.1, start, .Some("decimals"))?) }
+                }
+                _ => ()
+            }
+        }
+        out
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail json_absent("NumberSettings")
+    }
+}
+
+priv fn writer_estimate_fields(mut w: std.json.Writer, s: EstimateSettings) {
+    writer_value_settings(mut w, s.value)
+    w.field("min", s.min)
+    w.field("max", s.max)
+    if s.step is .Some(v) { w.field("step", v) }
+    if s.scale is .Some(v) { w.field("scale", v) }
+}
+
+priv fn estimate_from_entries(entries: Vec<(str, std.json.Value)>, at: u64) -> EstimateSettings fails { std.json.Bad } {
+    let val_settings = ValueSettings {}
+    let min_v: Option<NumberOrDate> = .None
+    let max_v: Option<NumberOrDate> = .None
+    let step_v: Option<Step> = .None
+    let scale_v: Option<Scale> = .None
+    for e in entries {
+        match e.0 {
+            "unit" => {
+                if !e.1.is_null() { val_settings.unit = .Some(json_expect_str(e.1, at, .Some("unit"))?) }
+            }
+            "null_threshold" => {
+                if !e.1.is_null() { val_settings.null_threshold = .Some(json_expect_f64(e.1, at, .Some("null_threshold"))?) }
+            }
+            "min" => {
+                min_v = .Some(number_or_date_from_value(e.1, at, .Some("min"))?)
+            }
+            "max" => {
+                max_v = .Some(number_or_date_from_value(e.1, at, .Some("max"))?)
+            }
+            "step" => {
+                if !e.1.is_null() { step_v = .Some(step_from_value(e.1, at, .Some("step"))?) }
+            }
+            "scale" => {
+                if !e.1.is_null() { scale_v = .Some(json_decode_nested<Scale>(e.1, at, .Some("scale"))?) }
+            }
+            _ => ()
+        }
+    }
+    let .Some(min_val) = min_v else { fail json_bad(at, .Some("min"), "NumberOrDate", .Missing) }
+    let .Some(max_val) = max_v else { fail json_bad(at, .Some("max"), "NumberOrDate", .Missing) }
+    EstimateSettings { value: val_settings, min: min_val, max: max_val, step: step_v, scale: scale_v }
+}
+
+impl std.Json for EstimateSettings {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        writer_estimate_fields(mut w, x)
+        w.end_object()
+        writer_finish_into(move w, mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let (start, val) = json_decode_value_at(bytes, mut at, depth)?
+        let entries = json_expect_object(val, start, .None, "EstimateSettings")?
+        estimate_from_entries(entries, start)?
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail json_absent("EstimateSettings")
+    }
+}
+
+impl std.Json for ForecastSettings {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        writer_estimate_fields(mut w, x.range)
+        w.field_u64("horizon", x.horizon.to_u64())
+        w.field("interval", x.interval)
+        w.end_object()
+        writer_finish_into(move w, mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let (start, val) = json_decode_value_at(bytes, mut at, depth)?
+        let entries = json_expect_object(val, start, .None, "ForecastSettings")?
+        let range = estimate_from_entries(entries, start)?
+        let horizon_v: Option<u32> = .None
+        let interval_v: Option<Interval> = .None
+        for e in entries {
+            match e.0 {
+                "horizon" => {
+                    horizon_v = .Some(json_expect_u32(e.1, start, .Some("horizon"))?)
+                }
+                "interval" => {
+                    interval_v = .Some(json_decode_nested<Interval>(e.1, start, .Some("interval"))?)
+                }
+                _ => ()
+            }
+        }
+        let .Some(horizon) = horizon_v else { fail json_bad(start, .Some("horizon"), "u32", .Missing) }
+        let .Some(interval) = interval_v else { fail json_bad(start, .Some("interval"), "Interval", .Missing) }
+        ForecastSettings { range, horizon, interval }
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail json_absent("ForecastSettings")
+    }
+}
+
+impl<C: std.Json> std.Json for Extract<C> {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        if x.instructions is .Some(v) { w.field_str("instructions", v) }
+        if x.criteria is .Some(v) { w.field("criteria", v) }
+        w.end_object()
+        writer_finish_into(move w, mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let (start, val) = json_decode_value_at(bytes, mut at, depth)?
+        let entries = json_expect_object(val, start, .None, "Extract")?
+        extract_from_entries<C>(entries, start)?
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail json_absent("Extract")
+    }
+}
+
+priv fn extract_from_entries<C: std.Json>(entries: Vec<(str, std.json.Value)>, at: u64) -> Extract<C> fails { std.json.Bad } {
+    let instructions: Option<str> = .None
+    let criteria: Option<C> = .None
+    for e in entries {
+        match e.0 {
+            "instructions" => {
+                if !e.1.is_null() { instructions = .Some(json_expect_str(e.1, at, .Some("instructions"))?) }
+            }
+            "criteria" => {
+                if !e.1.is_null() { criteria = .Some(json_decode_nested<C>(e.1, at, .Some("criteria"))?) }
+            }
+            _ => ()
+        }
+    }
+    Extract { instructions, criteria }
+}
+
+priv fn binary_from_entries(entries: Vec<(str, std.json.Value)>, at: u64) -> Binary fails { std.json.Bad } {
+    let instructions: Option<std.json.Value> = .None
+    let criteria: Option<BinaryCriteria> = .None
+    for e in entries {
+        match e.0 {
+            "instructions" => {
+                if !e.1.is_null() { instructions = .Some(e.1.clone()) }
+            }
+            "criteria" => {
+                if !e.1.is_null() { criteria = .Some(json_decode_nested<BinaryCriteria>(e.1, at, .Some("criteria"))?) }
+            }
+            _ => ()
+        }
+    }
+    Binary { instructions, criteria }
+}
+
+priv fn options_from_entries(entries: Vec<(str, std.json.Value)>, at: u64) -> Options fails { std.json.Bad } {
+    let instructions: Option<std.json.Value> = .None
+    let criteria: Option<std.OrderedMap<str, std.json.Value>> = .None
+    for e in entries {
+        match e.0 {
+            "instructions" => {
+                if !e.1.is_null() { instructions = .Some(e.1.clone()) }
+            }
+            "criteria" => {
+                criteria = .Some(json_expect_fields_map(e.1, at, .Some("criteria"))?)
+            }
+            _ => ()
+        }
+    }
+    let .Some(c) = criteria else { fail json_bad(at, .Some("criteria"), "object", .Missing) }
+    Options { instructions, criteria: c }
+}
+
+priv fn writer_binary(mut w: std.json.Writer, tag: str, b: Binary) {
+    w.begin_object()
+    w.field_str("type", tag)
+    if b.instructions is .Some(v) { w.field("instructions", v) }
+    if b.criteria is .Some(v) { w.field("criteria", v) }
+    w.end_object()
+}
+
+priv fn writer_options(mut w: std.json.Writer, tag: str, o: Options) {
+    w.begin_object()
+    w.field_str("type", tag)
+    if o.instructions is .Some(v) { w.field("instructions", v) }
+    w.field("criteria", o.criteria)
+    w.end_object()
+}
+
+priv fn writer_extract<C: std.Json>(mut w: std.json.Writer, tag: str, ex: Extract<C>) {
+    w.begin_object()
+    w.field_str("type", tag)
+    if ex.instructions is .Some(v) { w.field_str("instructions", v) }
+    if ex.criteria is .Some(v) { w.field("criteria", v) }
+    w.end_object()
+}
+
+impl std.Json for Question {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w = std.json.Writer.new()
+        match x {
+            .Noul(b) => writer_binary(mut w, "noul", b)
+            .Predicate(b) => writer_binary(mut w, "predicate", b)
+            .Choice(o) => writer_options(mut w, "choice", o)
+            .MultiChoice(o) => writer_options(mut w, "multi_choice", o)
+            .Score { instructions, criteria } => {
+                w.begin_object()
+                w.field_str("type", "score")
+                if instructions is .Some(v) { w.field("instructions", v) }
+                w.field("criteria", criteria)
+                w.end_object()
+            }
+            .Box { instructions } => {
+                w.begin_object()
+                w.field_str("type", "box")
+                w.field("instructions", instructions)
+                w.end_object()
+            }
+            .ExtractText(ex) => writer_extract(mut w, "extract_text", ex)
+            .ExtractNumber(ex) => writer_extract(mut w, "extract_number", ex)
+            .ExtractDate(ex) => writer_extract(mut w, "extract_date", ex)
+            .ExtractTime(ex) => writer_extract(mut w, "extract_time", ex)
+            .ExtractDatetime(ex) => writer_extract(mut w, "extract_datetime", ex)
+            .ExtractDuration(ex) => writer_extract(mut w, "extract_duration", ex)
+            .MultiExtractText(ex) => writer_extract(mut w, "multi_extract_text", ex)
+            .MultiExtractNumber(ex) => writer_extract(mut w, "multi_extract_number", ex)
+            .MultiExtractDate(ex) => writer_extract(mut w, "multi_extract_date", ex)
+            .ExtractEstimate { instructions, criteria } => {
+                w.begin_object()
+                w.field_str("type", "extract_estimate")
+                if instructions is .Some(v) { w.field_str("instructions", v) }
+                w.field("criteria", criteria)
+                w.end_object()
+            }
+            .ExtractForecast { instructions, criteria } => {
+                w.begin_object()
+                w.field_str("type", "extract_forecast")
+                if instructions is .Some(v) { w.field_str("instructions", v) }
+                w.field("criteria", criteria)
+                w.end_object()
+            }
+            .Unknown(u) => writer_unknown(mut w, u)
+        }
+        writer_finish_into(move w, mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let (start, val) = json_decode_value_at(bytes, mut at, depth)?
+        let entries = json_expect_object(val, start, .None, "Question")?
+        let tag_opt: Option<str> = .None
+        for e in entries {
+            if e.0 == "type" {
+                tag_opt = .Some(json_expect_str(e.1, start, .Some("type"))?)
+            }
+        }
+        let .Some(tag) = tag_opt else {
+            fail json_bad(start, .Some("type"), "str", .Missing)
+        }
+        match tag {
+            "noul" => .Noul(binary_from_entries(entries, start)?)
+            "predicate" => .Predicate(binary_from_entries(entries, start)?)
+            "choice" => .Choice(options_from_entries(entries, start)?)
+            "multi_choice" => .MultiChoice(options_from_entries(entries, start)?)
+            "score" => {
+                let instructions: Option<std.json.Value> = .None
+                let criteria: Option<Vec<std.json.Value>> = .None
+                for e in entries {
+                    match e.0 {
+                        "instructions" => {
+                            if !e.1.is_null() { instructions = .Some(e.1.clone()) }
+                        }
+                        "criteria" => {
+                            criteria = .Some(json_expect_list(e.1, start, .Some("criteria"))?)
+                        }
+                        _ => ()
+                    }
+                }
+                let .Some(c) = criteria else { fail json_bad(start, .Some("criteria"), "array", .Missing) }
+                .Score { instructions, criteria: c }
+            }
+            "box" => {
+                let instructions: Option<std.json.Value> = .None
+                for e in entries {
+                    if e.0 == "instructions" {
+                        instructions = .Some(e.1.clone())
+                    }
+                }
+                let .Some(inst) = instructions else { fail json_bad(start, .Some("instructions"), "Value", .Missing) }
+                .Box { instructions: inst }
+            }
+            "extract_text" => .ExtractText(extract_from_entries<ValueSettings>(entries, start)?)
+            "extract_number" => .ExtractNumber(extract_from_entries<NumberSettings>(entries, start)?)
+            "extract_date" => .ExtractDate(extract_from_entries<ValueSettings>(entries, start)?)
+            "extract_time" => .ExtractTime(extract_from_entries<ValueSettings>(entries, start)?)
+            "extract_datetime" => .ExtractDatetime(extract_from_entries<ValueSettings>(entries, start)?)
+            "extract_duration" => .ExtractDuration(extract_from_entries<NumberSettings>(entries, start)?)
+            "multi_extract_text" => .MultiExtractText(extract_from_entries<ValueSettings>(entries, start)?)
+            "multi_extract_number" => .MultiExtractNumber(extract_from_entries<NumberSettings>(entries, start)?)
+            "multi_extract_date" => .MultiExtractDate(extract_from_entries<ValueSettings>(entries, start)?)
+            "extract_estimate" => {
+                let instructions: Option<str> = .None
+                let criteria: Option<EstimateSettings> = .None
+                for e in entries {
+                    match e.0 {
+                        "instructions" => {
+                            if !e.1.is_null() { instructions = .Some(json_expect_str(e.1, start, .Some("instructions"))?) }
+                        }
+                        "criteria" => {
+                            criteria = .Some(json_decode_nested<EstimateSettings>(e.1, start, .Some("criteria"))?)
+                        }
+                        _ => ()
+                    }
+                }
+                let .Some(c) = criteria else { fail json_bad(start, .Some("criteria"), "EstimateSettings", .Missing) }
+                .ExtractEstimate { instructions, criteria: c }
+            }
+            "extract_forecast" => {
+                let instructions: Option<str> = .None
+                let criteria: Option<ForecastSettings> = .None
+                for e in entries {
+                    match e.0 {
+                        "instructions" => {
+                            if !e.1.is_null() { instructions = .Some(json_expect_str(e.1, start, .Some("instructions"))?) }
+                        }
+                        "criteria" => {
+                            criteria = .Some(json_decode_nested<ForecastSettings>(e.1, start, .Some("criteria"))?)
+                        }
+                        _ => ()
+                    }
+                }
+                let .Some(c) = criteria else { fail json_bad(start, .Some("criteria"), "ForecastSettings", .Missing) }
+                .ExtractForecast { instructions, criteria: c }
+            }
+            _ => .Unknown(unknown_from_entries(entries, start)?)
+        }
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail json_absent("Question")
+    }
+}

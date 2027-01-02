@@ -1,0 +1,561 @@
+/// Launch-configuration and template-variable resolution for MCP Registry servers.
+namespace mcp_registry
+
+/// Category of user-configurable field discovered on a registry package or remote endpoint.
+@derive(std.Copy, std.Eq, std.Show)
+pub enum ConfigFieldKind {
+    EnvVar
+    Header
+    UrlVariable
+    Argument
+}
+
+/// A single user-configurable field required or optional for launching a registry server.
+@derive(std.Eq)
+pub struct ConfigField {
+    /// Lookup key passed in [[ResolveValues]].
+    pub key: str
+    pub kind: ConfigFieldKind
+    /// Human-readable label for forms/prompts.
+    pub label: str
+    pub description: Option<str> = .None
+    pub is_required: bool = false
+    pub is_secret: bool = false
+    pub format: InputFormat = .String
+    pub default: Option<str> = .None
+    pub placeholder: Option<str> = .None
+    pub choices: Vec<str> = []
+}
+
+/// User-supplied values for resolving a [[Package]], [[RemoteTransport]], or [[ServerDetail]].
+@derive(std.Eq)
+pub struct ResolveValues {
+    /// Keyed by [[ConfigField.key]] (env var name, header name, variable name, or argument key).
+    pub values: std.BTreeMap<str, str> = std.BTreeMap.new()
+}
+
+/// Creates an empty [[ResolveValues]] map.
+pub fn ResolveValues.new() -> ResolveValues {
+    ResolveValues {}
+}
+
+/// Returns `rv` with `(key, value)` inserted.
+pub fn ResolveValues.with(move rv: ResolveValues, key: str, value: str) -> ResolveValues {
+    rv.values.insert(key.clone(), value.clone())
+    rv
+}
+
+/// Inserts `(key, value)` into `rv` in place.
+pub fn ResolveValues.set(mut rv: ResolveValues, key: str, value: str) {
+    rv.values.insert(key.clone(), value.clone())
+}
+
+/// Looks up `key`, returning `.None` if absent or empty.
+pub fn ResolveValues.get(rv: ResolveValues, key: str) -> Option<str> {
+    let .Some(val) = rv.values.get_cloned(key) else { return .None }
+    if val.is_empty() { .None } else { .Some(val) }
+}
+
+/// Concrete launch configuration produced from a registry server entry.
+@derive(std.Eq)
+pub enum ResolvedServer {
+    /// Local command-line MCP server speaking stdio JSON-RPC.
+    Stdio {
+        command: str
+        args: Vec<str>
+        env: std.BTreeMap<str, str>
+    }
+    /// Remote HTTP / SSE MCP server endpoint.
+    Remote {
+        url: str
+        headers: std.BTreeMap<str, str>
+        transport: RemoteTransportKind
+    }
+}
+
+/// A concrete distribution option available on a [[ServerDetail]].
+@derive(std.Eq)
+pub enum ServerOption {
+    Package(Package)
+    Remote(RemoteTransport)
+}
+
+/// Short badge label for this option (e.g. `npm`, `pypi`, `oci`, `streamable-http`, `sse`).
+pub fn ServerOption.badge(option: ServerOption) -> str {
+    match option {
+        .Package(pkg) => pkg.registry_type.clone()
+        .Remote(remote) => remote.transport_type.as_str()
+    }
+}
+
+/// Required runtime binary for package-based options (`npx`, `uvx`, `docker`, `dnx`, etc.), if any.
+pub fn ServerOption.required_runtime(option: ServerOption) -> Option<str> {
+    match option {
+        .Package(pkg) => package_runtime_binary(pkg)
+        .Remote(_) => .None
+    }
+}
+
+/// Determines the executable runner name for a [[Package]], if supported.
+pub fn package_runtime_binary(pkg: Package) -> Option<str> {
+    if pkg.runtime_hint is .Some(raw_hint) {
+        let hint: str = raw_hint.trim()
+        if !hint.is_empty() {
+            return .Some(match hint {
+                "npm" => "npx"
+                "uv" => "uvx"
+                _ => hint.clone()
+            })
+        }
+    }
+    match std.text.ascii_lower_str(pkg.registry_type) {
+        "npm" => .Some("npx")
+        "pypi" => .Some("uvx")
+        "oci" | "docker" => .Some("docker")
+        "nuget" => .Some("dnx")
+        _ => .None
+    }
+}
+
+/// Selects the preferred runnable distribution option for a [[ServerDetail]].
+///
+/// Prefers runnable local `stdio` packages (`npm`, `pypi`, `oci`/`docker`, `nuget`, or explicit
+/// `runtimeHint`) first, then `streamable-http` remotes, then `sse` remotes, then local HTTP packages.
+pub fn preferred_option(server: ServerDetail) -> Option<ServerOption> {
+    for pkg in server.packages {
+        if pkg.transport is .Stdio && package_runtime_binary(pkg).is_some() {
+            return .Some(.Package(pkg.clone()))
+        }
+    }
+    for remote in server.remotes {
+        if remote.transport_type is .StreamableHttp {
+            return .Some(.Remote(remote.clone()))
+        }
+    }
+    if server.remotes.get_cloned(0) is .Some(remote) {
+        return .Some(.Remote(remote))
+    }
+    for pkg in server.packages {
+        if pkg.transport is .StreamableHttp { .. } || pkg.transport is .Sse { .. } {
+            return .Some(.Package(pkg.clone()))
+        }
+    }
+    .None
+}
+
+/// Collects all user-configurable fields (required and optional) for a [[ServerOption]].
+pub fn collect_option_fields(option: ServerOption) -> Vec<ConfigField> {
+    match option {
+        .Package(pkg) => collect_package_fields(pkg)
+        .Remote(remote) => collect_remote_fields(remote)
+    }
+}
+
+/// Collects all user-configurable fields for a [[Package]].
+pub fn collect_package_fields(pkg: Package) -> Vec<ConfigField> {
+    let fields: Vec<ConfigField> = []
+    for ev in pkg.environment_variables {
+        push_input_with_vars(ev.name, ev.name, .EnvVar, ev.spec, mut fields)
+    }
+    let idx: u64 = 0
+    for arg in pkg.runtime_arguments {
+        collect_argument_field(arg, idx, mut fields)
+        idx += 1
+    }
+    for arg in pkg.package_arguments {
+        collect_argument_field(arg, idx, mut fields)
+        idx += 1
+    }
+    match pkg.transport {
+        .StreamableHttp { headers, .. } | .Sse { headers, .. } => {
+            for header in headers {
+                push_input_with_vars(header.name, header.name, .Header, header.spec, mut fields)
+            }
+        }
+        .Stdio | .Unknown => ()
+    }
+    dedup_fields(move fields)
+}
+
+/// Collects all user-configurable fields for a [[RemoteTransport]].
+pub fn collect_remote_fields(remote: RemoteTransport) -> Vec<ConfigField> {
+    let fields: Vec<ConfigField> = []
+    for (var_name, var_input) in remote.variables.entries_cloned() {
+        fields.push(field_from_input(var_name, var_name, .UrlVariable, var_input))
+    }
+    for header in remote.headers {
+        push_input_with_vars(header.name, header.name, .Header, header.spec, mut fields)
+    }
+    dedup_fields(move fields)
+}
+
+/// Resolves a [[ServerDetail]] using its preferred option into a launchable [[ResolvedServer]].
+pub fn resolve_server(server: ServerDetail, values: ResolveValues) -> ResolvedServer fails { Error } {
+    let .Some(option) = preferred_option(server) else {
+        fail .UnsupportedTransport { detail: "No supported package or remote transport for `${server.name}`" }
+    }
+    resolve_option(option, values)?
+}
+
+/// Resolves a specific [[ServerOption]] into a launchable [[ResolvedServer]].
+pub fn resolve_option(option: ServerOption, values: ResolveValues) -> ResolvedServer fails { Error } {
+    match option {
+        .Package(pkg) => resolve_package(pkg, values)?
+        .Remote(remote) => resolve_remote(remote, values)?
+    }
+}
+
+/// Resolves a [[Package]] into a [[ResolvedServer]].
+pub fn resolve_package(pkg: Package, values: ResolveValues) -> ResolvedServer fails { Error } {
+    let missing: Vec<str> = []
+    match pkg.transport {
+        .StreamableHttp { url, headers } => {
+            let resolved_headers: std.BTreeMap<str, str> = resolve_kv_list(headers, values, mut missing)
+            if !missing.is_empty() {
+                fail .MissingRequiredInputs { keys: missing }
+            }
+            return .Remote {
+                url: url.clone()
+                headers: resolved_headers
+                transport: .StreamableHttp
+            }
+        }
+        .Sse { url, headers } => {
+            let resolved_headers: std.BTreeMap<str, str> = resolve_kv_list(headers, values, mut missing)
+            if !missing.is_empty() {
+                fail .MissingRequiredInputs { keys: missing }
+            }
+            return .Remote {
+                url: url.clone()
+                headers: resolved_headers
+                transport: .Sse
+            }
+        }
+        .Unknown => fail .UnsupportedTransport { detail: "Unsupported local transport on package `${pkg.identifier}`" }
+        .Stdio => ()
+    }
+
+    let .Some(runner) = package_runtime_binary(pkg) else {
+        fail .UnsupportedTransport {
+            detail: "Cannot determine runtime command for registryType `${pkg.registry_type}` (`${pkg.identifier}`)"
+        }
+    }
+
+    let env: std.BTreeMap<str, str> = resolve_kv_list(pkg.environment_variables, values, mut missing)
+    let runtime_args: Vec<str> = resolve_arguments(pkg.runtime_arguments, 0, values, mut missing)
+    let package_args: Vec<str> = resolve_arguments(
+        pkg.package_arguments,
+        pkg.runtime_arguments.len(),
+        values,
+        mut missing,
+    )
+
+    if !missing.is_empty() {
+        fail .MissingRequiredInputs { keys: missing }
+    }
+
+    let args: Vec<str> = []
+    match runner {
+        "npx" => {
+            if !contains_any(runtime_args, "-y", "--yes") {
+                args.push("-y")
+            }
+            push_all(mut args, runtime_args)
+            args.push(format_npm_spec(pkg.identifier, pkg.version))
+            push_all(mut args, package_args)
+        }
+        "uvx" => {
+            push_all(mut args, runtime_args)
+            args.push(format_pypi_spec(pkg.identifier, pkg.version))
+            push_all(mut args, package_args)
+        }
+        "docker" => {
+            args.push("run")
+            if !contains_any(runtime_args, "-i", "--interactive") {
+                args.push("-i")
+            }
+            if !runtime_args.contains("--rm") {
+                args.push("--rm")
+            }
+            for key in env.keys_cloned() {
+                args.push("-e")
+                args.push(key.clone())
+            }
+            push_all(mut args, runtime_args)
+            args.push(format_oci_spec(pkg.identifier, pkg.version))
+            push_all(mut args, package_args)
+        }
+        "dnx" => {
+            push_all(mut args, runtime_args)
+            args.push(format_npm_spec(pkg.identifier, pkg.version))
+            if !contains_any(args, "--yes", "-y") {
+                args.push("--yes")
+            }
+            push_all(mut args, package_args)
+        }
+        _ => {
+            push_all(mut args, runtime_args)
+            args.push(pkg.identifier.clone())
+            push_all(mut args, package_args)
+        }
+    }
+
+    .Stdio {
+        command: runner
+        args
+        env
+    }
+}
+
+/// Resolves a [[RemoteTransport]] into a [[ResolvedServer.Remote]].
+pub fn resolve_remote(remote: RemoteTransport, values: ResolveValues) -> ResolvedServer fails { Error } {
+    let missing: Vec<str> = []
+    let url: str = expand_template_variables(remote.url, remote.variables, values, mut missing)
+    let headers: std.BTreeMap<str, str> = resolve_kv_list(remote.headers, values, mut missing)
+    if !missing.is_empty() {
+        fail .MissingRequiredInputs { keys: missing }
+    }
+    .Remote {
+        url
+        headers
+        transport: remote.transport_type.clone()
+    }
+}
+
+priv fn collect_argument_field(arg: Argument, idx: u64, mut fields: Vec<ConfigField>) {
+    match arg {
+        .Positional(pos) => {
+            let key: str = if pos.value_hint is .Some(hint) { hint.clone() } else { "arg_$idx" }
+            push_input_with_vars(key, key, .Argument, pos.spec, mut fields)
+        }
+        .Named(named) => {
+            push_input_with_vars(named.name, named.name, .Argument, named.spec, mut fields)
+        }
+    }
+}
+
+priv fn format_npm_spec(identifier: str, version: Option<str>) -> str {
+    if version is .Some(raw) {
+        let ver: str = raw.trim()
+        if !ver.is_empty() {
+            return "$identifier@$ver"
+        }
+    }
+    identifier.clone()
+}
+
+priv fn format_pypi_spec(identifier: str, version: Option<str>) -> str {
+    if version is .Some(raw) {
+        let ver: str = raw.trim()
+        if !ver.is_empty() {
+            return "$identifier==$ver"
+        }
+    }
+    identifier.clone()
+}
+
+priv fn format_oci_spec(identifier: str, version: Option<str>) -> str {
+    let already_tagged: bool = if identifier.contains("@sha256:") {
+        true
+    } else if rsplit_once_slash(identifier) is .Some((_, tail)) {
+        tail.contains(":")
+    } else {
+        identifier.contains(":")
+    }
+    if already_tagged {
+        return identifier.clone()
+    }
+    if version is .Some(raw) {
+        let ver: str = raw.trim()
+        if !ver.is_empty() {
+            return "$identifier:$ver"
+        }
+    }
+    identifier.clone()
+}
+
+priv fn field_from_input(key: str, label: str, kind: ConfigFieldKind, input: Input) -> ConfigField {
+    ConfigField {
+        key: key.clone()
+        kind
+        label: label.clone()
+        description: input.description.clone()
+        is_required: input.is_required
+        is_secret: input.is_secret
+        format: input.format.clone()
+        default: input.default.clone()
+        placeholder: input.placeholder.clone()
+        choices: input.choices.clone()
+    }
+}
+
+priv fn push_input_with_vars(
+    key: str,
+    label: str,
+    kind: ConfigFieldKind,
+    spec: InputWithVariables,
+    mut out: Vec<ConfigField>,
+) {
+    if !spec.variables.is_empty() {
+        for (var_name, var_input) in spec.variables.entries_cloned() {
+            let field: ConfigField = field_from_input(var_name, var_name, kind, var_input)
+            if spec.input.is_required && var_input.default.is_none() {
+                field.is_required = true
+            }
+            out.push(move field)
+        }
+        return
+    }
+    if spec.input.value.is_some() {
+        return
+    }
+    out.push(field_from_input(key, label, kind, spec.input))
+}
+
+priv fn dedup_fields(move fields: Vec<ConfigField>) -> Vec<ConfigField> {
+    let out: Vec<ConfigField> = []
+    for field in fields {
+        let seen: bool = for existing in out {
+            if existing.key == field.key { break true }
+        } else { false }
+        if !seen {
+            out.push(field.clone())
+        }
+    }
+    out
+}
+
+priv fn expand_template_variables(
+    template: str,
+    variables: std.BTreeMap<str, Input>,
+    values: ResolveValues,
+    mut missing: Vec<str>,
+) -> str {
+    let out: str = template.clone()
+    for (var_name, var_input) in variables.entries_cloned() {
+        let placeholder: str = "{$var_name}"
+        if !out.contains(placeholder) {
+            continue
+        }
+        let resolved: Option<str> = if values.get(var_name) is .Some(v) {
+            .Some(v)
+        } else if var_input.value is .Some(v) {
+            .Some(v.clone())
+        } else {
+            var_input.default.clone()
+        }
+        if resolved is .Some(val) {
+            out = out.replace(placeholder, val)
+        } else if var_input.is_required {
+            push_unique(mut missing, var_name)
+        }
+    }
+    out
+}
+
+priv fn resolve_input_with_vars(
+    key: str,
+    spec: InputWithVariables,
+    values: ResolveValues,
+    mut missing: Vec<str>,
+) -> Option<str> {
+    if values.get(key) is .Some(direct) {
+        return .Some(direct)
+    }
+    if spec.input.value is .Some(template) {
+        if spec.variables.is_empty() {
+            return .Some(template.clone())
+        }
+        let vars: std.BTreeMap<str, Input> = std.BTreeMap.new()
+        for (var_name, var_input) in spec.variables.entries_cloned() {
+            let v: Input = var_input.clone()
+            if spec.input.is_required && v.default.is_none() {
+                v.is_required = true
+            }
+            vars.insert(var_name.clone(), move v)
+        }
+        let before_missing: u64 = missing.len()
+        let expanded: str = expand_template_variables(template, vars, values, mut missing)
+        if missing.len() > before_missing {
+            return .None
+        }
+        return .Some(expanded)
+    }
+    if spec.input.default is .Some(default_val) {
+        return .Some(default_val.clone())
+    }
+    if spec.input.is_required {
+        push_unique(mut missing, key)
+    }
+    .None
+}
+
+priv fn resolve_kv_list(
+    items: Vec<KeyValueInput>,
+    values: ResolveValues,
+    mut missing: Vec<str>,
+) -> std.BTreeMap<str, str> {
+    let out: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for item in items {
+        if resolve_input_with_vars(item.name, item.spec, values, mut missing) is .Some(resolved) {
+            out.insert(item.name.clone(), resolved)
+        }
+    }
+    out
+}
+
+/// `first_index` continues the numbering of [[collect_package_fields]], which counts runtime
+/// and package arguments together.
+priv fn resolve_arguments(
+    args: Vec<Argument>,
+    first_index: u64,
+    values: ResolveValues,
+    mut missing: Vec<str>,
+) -> Vec<str> {
+    let out: Vec<str> = []
+    let idx: u64 = 0
+    for arg in args {
+        match arg {
+            .Positional(pos) => {
+                let key: str = if pos.value_hint is .Some(hint) {
+                    hint.clone()
+                } else {
+                    "arg_${first_index + idx}"
+                }
+                if resolve_input_with_vars(key, pos.spec, values, mut missing) is .Some(val) {
+                    out.push(val)
+                }
+            }
+            .Named(named) => {
+                if resolve_input_with_vars(named.name, named.spec, values, mut missing) is .Some(val) {
+                    if named.spec.input.format is .Boolean {
+                        if std.text.eq_ignore_ascii_case(val, "true") || val == "1" {
+                            out.push(named.name.clone())
+                        }
+                    } else {
+                        out.push(named.name.clone())
+                        out.push(val)
+                    }
+                }
+            }
+        }
+        idx += 1
+    }
+    out
+}
+
+priv fn contains_any(items: Vec<str>, a: str, b: str) -> bool {
+    items.contains(a) || items.contains(b)
+}
+
+priv fn push_all(mut dst: Vec<str>, src: Vec<str>) {
+    for item in src {
+        dst.push(item.clone())
+    }
+}
+
+priv fn push_unique(mut items: Vec<str>, value: str) {
+    if !items.contains(value) {
+        items.push(value.clone())
+    }
+}

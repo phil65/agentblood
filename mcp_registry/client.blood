@@ -1,0 +1,294 @@
+/// REST client for the Official MCP Registry (`v0.1`) using Blood's `http.Client` service.
+namespace mcp_registry
+
+/// Default per-phase HTTP request timeout (20 seconds total/headers/idle, 10 seconds connect).
+pub const DEFAULT_TIMEOUT: http.ClientTimeout = http.ClientTimeout {
+    connect_ms: 10_000
+    headers_ms: 20_000
+    total_ms: 20_000
+    idle_ms: 20_000
+}
+
+/// Maximum response body size read from the registry API (16 MiB).
+pub const DEFAULT_MAX_RESPONSE_BYTES: u64 = 16 * 1024 * 1024
+
+priv const USER_AGENT: str = "mcp-registry-blood/0.1.0"
+
+/// Strips any trailing `'/'` characters from `s`.
+priv fn trim_trailing_slashes(s: str) -> str {
+    let end: u64 = s.len()
+    while end > 0 && s.byte(end - 1) == '/' {
+        end -= 1
+    }
+    s[0..end].clone()
+}
+
+/// Percent-encodes one path segment using RFC 3986 unreserved characters.
+priv fn encode_path_segment(segment: str) -> str {
+    let out: str = ""
+    std.url.encode_component(mut out, segment)
+    out
+}
+
+/// Query parameters for `GET /v0.1/servers`.
+@derive(std.Eq)
+pub struct ListServersParams {
+    /// Case-insensitive substring search query across server names.
+    pub search: Option<str> = .None
+    /// Maximum number of server entries per page.
+    pub limit: Option<u32> = .None
+    /// Opaque pagination cursor from [[ResponseMetadata.next_cursor]].
+    pub cursor: Option<str> = .None
+    /// Version filter (e.g., `.Some("latest")` to return only the latest release per server).
+    pub version: Option<str> = .None
+    /// RFC 3339 timestamp filter for incremental sync (`updated_since`).
+    pub updated_since: Option<str> = .None
+}
+
+/// Creates an empty [[ListServersParams]] with all filters unset.
+pub fn ListServersParams.new() -> ListServersParams {
+    ListServersParams {}
+}
+
+/// Convenience constructor querying only the latest version of each server.
+pub fn ListServersParams.latest() -> ListServersParams {
+    ListServersParams { version: .Some("latest") }
+}
+
+/// Sets or clears the `search` query parameter (trimmed; blank input clears it).
+pub fn ListServersParams.with_search(move p: ListServersParams, search: str) -> ListServersParams {
+    let trimmed: str = search.trim()
+    let next_search: Option<str> = if trimmed.is_empty() { .None } else { .Some(trimmed.clone()) }
+    ListServersParams {
+        search: next_search
+        limit: p.limit
+        cursor: p.cursor
+        version: p.version
+        updated_since: p.updated_since
+    }
+}
+
+/// Sets the maximum number of server entries per page.
+pub fn ListServersParams.with_limit(move p: ListServersParams, limit: u32) -> ListServersParams {
+    ListServersParams {
+        search: p.search
+        limit: .Some(limit)
+        cursor: p.cursor
+        version: p.version
+        updated_since: p.updated_since
+    }
+}
+
+/// Sets or clears the pagination `cursor` parameter.
+pub fn ListServersParams.with_cursor(move p: ListServersParams, cursor: str) -> ListServersParams {
+    let next_cursor: Option<str> = if cursor.is_empty() { .None } else { .Some(cursor.clone()) }
+    ListServersParams {
+        search: p.search
+        limit: p.limit
+        cursor: next_cursor
+        version: p.version
+        updated_since: p.updated_since
+    }
+}
+
+/// Sets or clears the `version` filter parameter.
+pub fn ListServersParams.with_version(move p: ListServersParams, version: str) -> ListServersParams {
+    let next_version: Option<str> = if version.is_empty() { .None } else { .Some(version.clone()) }
+    ListServersParams {
+        search: p.search
+        limit: p.limit
+        cursor: p.cursor
+        version: next_version
+        updated_since: p.updated_since
+    }
+}
+
+/// Sets or clears the RFC 3339 `updated_since` incremental sync filter.
+pub fn ListServersParams.with_updated_since(move p: ListServersParams, rfc3339: str) -> ListServersParams {
+    let next_ts: Option<str> = if rfc3339.is_empty() { .None } else { .Some(rfc3339.clone()) }
+    ListServersParams {
+        search: p.search
+        limit: p.limit
+        cursor: p.cursor
+        version: p.version
+        updated_since: next_ts
+    }
+}
+
+/// REST client for the Official MCP Registry (`v0.1`) or any spec-compatible sub-registry.
+@derive(std.Eq)
+pub struct Client {
+    priv base_url: str
+    priv timeout: http.ClientTimeout
+    priv max_response_bytes: u64
+}
+
+/// Creates a client targeting the official MCP Registry (`https://registry.modelcontextprotocol.io`).
+pub fn Client.new() -> Client {
+    Client.with_base_url(OFFICIAL_REGISTRY_BASE_URL)
+}
+
+/// Creates a client targeting a custom or private MCP Registry base URL.
+pub fn Client.with_base_url(base_url: str) -> Client {
+    Client {
+        base_url: trim_trailing_slashes(base_url)
+        timeout: DEFAULT_TIMEOUT
+        max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES
+    }
+}
+
+/// Overrides the per-phase HTTP timeout configuration.
+pub fn Client.with_timeout(move c: Client, timeout: http.ClientTimeout) -> Client {
+    Client {
+        base_url: c.base_url
+        timeout
+        max_response_bytes: c.max_response_bytes
+    }
+}
+
+/// Overrides the maximum response body byte limit.
+pub fn Client.with_max_response_bytes(move c: Client, max_bytes: u64) -> Client {
+    Client {
+        base_url: c.base_url
+        timeout: c.timeout
+        max_response_bytes: max_bytes
+    }
+}
+
+/// Returns the configured base URL (without trailing slash).
+pub fn Client.base_url(c: Client) -> str {
+    c.base_url.clone()
+}
+
+/// Returns the configured per-phase HTTP timeout.
+pub fn Client.timeout(c: Client) -> http.ClientTimeout {
+    c.timeout
+}
+
+/// Returns the configured maximum response body byte limit.
+pub fn Client.max_response_bytes(c: Client) -> u64 {
+    c.max_response_bytes
+}
+
+/// Lists or searches servers (`GET /v0.1/servers`).
+pub fn Client.list_servers(c: Client, params: ListServersParams = ListServersParams.new()) -> ServerListResponse needs { http.Client } fails { Error } {
+    let query: std.url.QueryParams = std.url.QueryParams.new()
+    if params.search is .Some(search) {
+        let trimmed: str = search.trim()
+        if !trimmed.is_empty() {
+            query.append("search", trimmed)
+        }
+    }
+    if params.limit is .Some(limit) {
+        query.append("limit", "$limit")
+    }
+    if params.cursor is .Some(cursor) && !cursor.is_empty() {
+        query.append("cursor", cursor)
+    }
+    if params.version is .Some(version) && !version.is_empty() {
+        query.append("version", version)
+    }
+    if params.updated_since is .Some(ts) && !ts.is_empty() {
+        query.append("updated_since", ts)
+    }
+    let qs: str = query.to_str(.Percent)
+    let url: str = if qs.is_empty() {
+        "${c.base_url}/v0.1/servers"
+    } else {
+        "${c.base_url}/v0.1/servers?$qs"
+    }
+    get_json<ServerListResponse>(c, url, "servers")?
+}
+
+/// Searches for the latest versions of servers matching `query` (`GET /v0.1/servers?search=...&version=latest`).
+pub fn Client.search_servers(c: Client, query: str, limit: Option<u32> = .None) -> ServerListResponse needs { http.Client } fails { Error } {
+    let params: ListServersParams = ListServersParams.latest().with_search(query)
+    if limit is .Some(n) {
+        params = params.with_limit(n)
+    }
+    c.list_servers(params)?
+}
+
+/// Lists all published versions of a server (`GET /v0.1/servers/{serverName}/versions`).
+pub fn Client.list_versions(c: Client, server_name: str) -> ServerListResponse needs { http.Client } fails { Error } {
+    let encoded: str = encode_path_segment(server_name)
+    let url: str = "${c.base_url}/v0.1/servers/$encoded/versions"
+    get_json<ServerListResponse>(c, url, server_name)?
+}
+
+/// Fetches a specific version of a server (`GET /v0.1/servers/{serverName}/versions/{version}`).
+pub fn Client.get_version(c: Client, server_name: str, version: str) -> ServerResponse needs { http.Client } fails { Error } {
+    let encoded_name: str = encode_path_segment(server_name)
+    let encoded_ver: str = encode_path_segment(version)
+    let url: str = "${c.base_url}/v0.1/servers/$encoded_name/versions/$encoded_ver"
+    get_json<ServerResponse>(c, url, "$server_name@$version")?
+}
+
+/// Fetches a server release (`version` defaults to `"latest"`).
+pub fn Client.get_server(c: Client, server_name: str, version: str = "latest") -> ServerResponse needs { http.Client } fails { Error } {
+    c.get_version(server_name, version)?
+}
+
+/// Fetches the latest version of a server (`GET /v0.1/servers/{serverName}/versions/latest`).
+pub fn Client.get_latest(c: Client, server_name: str) -> ServerResponse needs { http.Client } fails { Error } {
+    c.get_version(server_name, "latest")?
+}
+
+/// Executes a GET request for `url` and decodes its JSON response body into `T`.
+priv fn get_json<T: std.Json>(c: Client, url: str, target_label: str) -> T needs { http.Client } fails { Error } {
+    let parsed: std.url.Url = try {
+        std.url.parse(url)?
+    } catch {
+        std.Malformed { at } => fail .InvalidUrl { url: url.clone(), detail: "malformed URL at byte $at" }
+    }
+    if parsed.scheme != "http" && parsed.scheme != "https" {
+        fail .InvalidUrl { url: url.clone(), detail: "unsupported URL scheme `${parsed.scheme}`" }
+    }
+    let req0: http.ClientRequest = http.ClientRequest.get(url)
+        .with_timeout(c.timeout)
+        .with_max_response_bytes(c.max_response_bytes)
+    let req: http.ClientRequest = try {
+        req0.with_header("Accept", "application/json")?
+            .with_header("User-Agent", USER_AGENT)?
+    } catch {
+        err => fail .Transport { url: url.clone(), detail: "invalid request header: $err" }
+    }
+    let resp: http.ClientResponse = try {
+        http.Client.execute(req)?
+    } catch {
+        http.ClientError.Request { kind, .. } => match kind {
+            .InvalidUrl { detail } => fail .InvalidUrl { url: url.clone(), detail: detail.clone() }
+            _ => fail .Transport { url: url.clone(), detail: "$kind" }
+        }
+        http.ClientError.Response { status, kind, .. } => match kind {
+            .BodyTooLarge { max, .. } => fail .ResponseTooLarge { max_bytes: max }
+            .Status => if status == 404 {
+                fail .NotFound { target: target_label.clone() }
+            } else {
+                fail .HttpStatus { status, url: url.clone(), detail: "GET $url returned HTTP $status" }
+            }
+            .Decode { detail } => fail .Json { detail: detail.clone() }
+            .Malformed { detail } => fail .Transport { url: url.clone(), detail: detail.clone() }
+        }
+    }
+    if resp.status == 404 {
+        fail .NotFound { target: target_label.clone() }
+    }
+    if !resp.is_ok() {
+        fail .HttpStatus { status: resp.status, url: url.clone(), detail: "GET $url returned HTTP ${resp.status}" }
+    }
+    if resp.body.len() > c.max_response_bytes {
+        fail .ResponseTooLarge { max_bytes: c.max_response_bytes }
+    }
+    let raw: [u8] = resp.bytes()
+    try {
+        std.bytes.validate_utf8(raw)?
+    } catch {
+        std.Malformed { at } => fail .Json { detail: "invalid UTF-8 at byte $at" }
+    }
+    try {
+        std.json.decode_bytes<T>(raw)?
+    } catch {
+        err => fail .Json { detail: err.format() }
+    }
+}

@@ -1,0 +1,995 @@
+/// Interactive form state machine: edits, validation, omission and nullability.
+namespace schema_form
+
+/// Names one field of a form for as long as it exists, even when rows before it are removed.
+@derive(std.Copy, std.Eq, std.Hash, std.Show)
+pub struct FieldId {
+    pub raw: u64
+}
+
+/// What is entered in one [[Field]].
+@derive(std.Eq)
+pub struct Node {
+    pub id: FieldId
+    /// What was there at the start: the host's value, else the default.
+    priv given: Option<std.json.Value>
+    priv touched: bool
+    pub input: Input
+}
+
+/// Raw user input held by a [[Node]].
+@derive(std.Eq)
+pub enum Input {
+    /// Text, integer, number or JSON.
+    Text { value: str }
+    /// `.None` until switched or if nothing was given.
+    Switch { on: Option<bool> }
+    /// Indexes of the chosen options, in the order they were picked.
+    Picked { indexes: Vec<u64> }
+    /// One for each field of the group.
+    Group { nodes: Vec<Node> }
+    /// One for each row of the list.
+    List { rows: Vec<Node> }
+}
+
+/// Why a form is not valid yet.
+@derive(std.Eq, std.Show)
+pub struct Problem {
+    /// JSON Pointer to the field, empty for the whole value.
+    pub path: str
+    pub label: str
+    pub message: str
+}
+
+/// The state of a form that the host keeps.
+pub struct Form {
+    priv root_field: Field
+    priv root_node: Node
+    priv next_id: u64
+    priv changed: bool
+    priv submitted: bool
+    /// Checks what no field checks itself (`pattern`, `uniqueItems`, `multipleOf`, `$ref`, JSON boxes).
+    /// `.None` if the schema is invalid or refers to external documents.
+    priv validator: Option<SchemaValidator>
+}
+
+/// An empty form with the defaults of the schema.
+pub fn Form.new(schema: std.json.Value) -> Form {
+    start_form(schema, .None)
+}
+
+/// A form to edit a value. Missing properties start with their defaults, and undeclared properties are kept.
+pub fn Form.with_value(schema: std.json.Value, value: std.json.Value) -> Form {
+    start_form(schema, .Some(value.clone()))
+}
+
+/// A form for fields that do not come from a JSON Schema. Its value is an object.
+pub fn Form.from_fields(fields: Vec<Field>) -> Form {
+    group_form(fields, .None)
+}
+
+/// Like [[Form.from_fields]], starting with an object to edit as in [[Form.with_value]].
+pub fn Form.from_fields_with_value(fields: Vec<Field>, value: std.json.Value) -> Form {
+    group_form(fields, .Some(value.clone()))
+}
+
+priv fn start_form(schema: std.json.Value, value: Option<std.json.Value>) -> Form {
+    let root = Field.from_schema(schema)
+    let validator = compile_validator(schema)
+    build_form(move root, value, move validator)
+}
+
+priv fn group_form(fields: Vec<Field>, value: Option<std.json.Value>) -> Form {
+    let root = Field {
+        name: ""
+        label: ""
+        description: .None
+        required: true
+        nullable: false
+        default_value: .None
+        kind: .Group { fields: fields.clone() }
+    }
+    build_form(move root, value, .None)
+}
+
+priv fn build_form(move root_field: Field, value: Option<std.json.Value>, move validator: Option<SchemaValidator>) -> Form {
+    let next_id: u64 = 0
+    let root_node = make_node(root_field, value, mut next_id, true)
+    Form {
+        root_field: move root_field
+        root_node: move root_node
+        next_id
+        changed: false
+        submitted: false
+        validator: move validator
+    }
+}
+
+/// The root field definition and its current input node.
+pub fn Form.root(f: Form) -> (Field, Node) {
+    (f.root_field.clone(), f.root_node.clone())
+}
+
+/// The root field definition.
+pub fn Form.field(f: Form) -> Field {
+    f.root_field.clone()
+}
+
+/// The root input node.
+pub fn Form.node(f: Form) -> Node {
+    f.root_node.clone()
+}
+
+/// Whether the problem of a field should be shown: it was edited, or a submit has failed.
+pub fn Form.shown(f: Form, node: Node) -> bool {
+    f.submitted || node.touched
+}
+
+/// Whether this node has been touched by the user.
+pub fn Node.is_touched(n: Node) -> bool {
+    n.touched
+}
+
+/// The field at a JSON Pointer of the value, e.g. `"/servers/0/url"`.
+pub fn Form.id(f: Form, pointer: str) -> Option<FieldId> {
+    let (path, _, id) = walk_pointer(f, pointer)
+    if path == pointer {
+        .Some(id)
+    } else {
+        .None
+    }
+}
+
+/// Whether an input changed since the previous call, including edits that are still invalid.
+/// Clears the notice. Checking and submitting do not count.
+pub fn Form.take_changed(mut f: Form) -> bool {
+    let was = f.changed
+    f.changed = false
+    was
+}
+
+/// The current text of a text, integer, number, or JSON field.
+pub fn Form.text(f: Form, id: FieldId) -> Option<str> {
+    node_text(f.root_node, id)
+}
+
+/// Sets the text of a text, integer, number, or JSON field.
+/// Returns `true` if `id` names a text field. Marks `changed` only when the text actually differs.
+pub fn Form.set_text(mut f: Form, id: FieldId, text: str) -> bool {
+    let (found, did_change) = set_node_text(mut f.root_node, id, text)
+    if did_change {
+        f.changed = true
+    }
+    found
+}
+
+/// Marks a text field as left: its problem is shown from now on if its text differs from its initial text.
+pub fn Form.leave(mut f: Form, id: FieldId) {
+    let _ = leave_node(mut f.root_node, f.root_field, id)
+}
+
+/// Toggles a boolean switch field.
+pub fn Form.toggle(mut f: Form, id: FieldId) {
+    if toggle_node(mut f.root_node, id) {
+        f.changed = true
+    }
+}
+
+/// Presses an option of a choice field. Pressing it again clears it unless a single choice needs an answer.
+pub fn Form.pick(mut f: Form, id: FieldId, option: u64) {
+    if pick_node(mut f.root_node, f.root_field, id, option) {
+        f.changed = true
+    }
+}
+
+/// Adds a row to a dynamic list field.
+pub fn Form.add_row(mut f: Form, list: FieldId) {
+    if add_list_row(mut f.root_node, f.root_field, list, mut f.next_id) {
+        f.changed = true
+    }
+}
+
+/// Removes a row from its containing list field.
+pub fn Form.remove_row(mut f: Form, row: FieldId) {
+    if remove_list_row(mut f.root_node, row) {
+        f.changed = true
+    }
+}
+
+/// The value as far as it is entered, and what is wrong or missing. Valid when problems is empty.
+/// Invalid rows use `null` in the partial value so later rows keep their indexes.
+pub fn Form.check(f: Form) -> (std.json.Value, Vec<Problem>) {
+    let problems: Vec<Problem> = Vec.new()
+    let val_opt = read_node(f.root_node, f.root_field, f.root_field.label, "", mut problems)
+    let value = val_opt ?? .Null
+
+    if f.validator is .Some(validator) {
+        let field_paths: Set<str> = Set.new()
+        for p in problems {
+            let _ = field_paths.insert(p.path.clone())
+        }
+        let schema_errors = validate_value(validator, value)
+        for err in schema_errors {
+            let pointer = err.instance_path
+            let (path, label, _) = walk_pointer(f, pointer)
+            if field_paths.contains(path) {
+                continue
+            }
+            if err.missing_property is .Some(prop_name) {
+                let missing_path = "$pointer/${escape_pointer(prop_name)}"
+                if field_paths.contains(missing_path) {
+                    continue
+                }
+            }
+            let inside = pointer[path.len()..pointer.len()]
+            let message = if inside.is_empty() {
+                "The schema says: ${err.message}."
+            } else {
+                "The schema says about $inside: ${err.message}."
+            }
+            problems.push(Problem { path, label, message })
+        }
+    }
+    (value, problems)
+}
+
+/// Returns the value if it is valid. If not, marks the form submitted so all problems are shown.
+pub fn Form.submit(mut f: Form) -> Option<std.json.Value> {
+    let (value, problems) = f.check()
+    f.submitted = !problems.is_empty()
+    if problems.is_empty() {
+        .Some(value)
+    } else {
+        .None
+    }
+}
+
+/// One-line summary of fields to fix after a failed submit.
+pub fn Form.summary(f: Form) -> Option<str> {
+    if !f.submitted {
+        return .None
+    }
+    let (_, problems) = f.check()
+    let parts: Vec<str> = Vec.new()
+    let is_group = f.root_field.kind is .Group { .. }
+    for problem in problems {
+        let whole = problem.path.is_empty() && is_group
+        let part = if whole { problem.message.clone() } else { problem.label.clone() }
+        if !parts.contains(part) {
+            parts.push(move part)
+        }
+    }
+    if parts.is_empty() {
+        .None
+    } else {
+        .Some("Please check: ${std.text.join(parts, ", ")}")
+    }
+}
+
+priv fn walk_pointer(f: Form, pointer: str) -> (str, str, FieldId) {
+    let cur_field = f.root_field.clone()
+    let cur_node = f.root_node.clone()
+    let path = ""
+    let label = cur_field.label.clone()
+
+    if pointer.is_empty() || !pointer.starts_with("/") {
+        return (path, label, cur_node.id)
+    }
+
+    let rest = pointer[1..pointer.len()].clone()
+    let steps = rest.split("/")
+    for step in steps {
+        let found = false
+        match (cur_field.kind, cur_node.input) {
+            (.Group { fields }, .Group { nodes }) => {
+                let n = std.num.min<u64>(fields.len(), nodes.len())
+                for i in 0..n {
+                    if escape_pointer(fields[i].name) == step {
+                        let next_field = fields[i].clone()
+                        let next_node = nodes[i].clone()
+                        label = next_field.label.clone()
+                        cur_field = move next_field
+                        cur_node = move next_node
+                        found = true
+                        break
+                    }
+                }
+            }
+            (.List { item, .. }, .List { rows }) => {
+                let parsed: Option<u64> = try { .Some(std.num.parse_u64(step)?) } catch {
+                    std.Malformed { .. } => .None
+                    std.Overflow { .. } => .None
+                }
+                if parsed is .Some(ix) && ix < rows.len() {
+                    let item_field = item.get()
+                    let next_node = rows[ix].clone()
+                    label = row_label(label, item_field, ix)
+                    cur_field = move item_field
+                    cur_node = move next_node
+                    found = true
+                }
+            }
+            _ => {}
+        }
+        if !found {
+            break
+        }
+        path.push("/")
+        path.push(step)
+    }
+    (path, label, cur_node.id)
+}
+
+priv fn make_node(field: Field, given_in: Option<std.json.Value>, mut next_id: u64, defaults: bool) -> Node {
+    let id = FieldId { raw: next_id }
+    next_id += 1
+
+    let raw_given: Option<std.json.Value> = if defaults {
+        match given_in {
+            .Some(v) => .Some(v.clone())
+            .None => field.default_value.clone()
+        }
+    } else {
+        given_in.clone()
+    }
+
+    // An explicit null group must not turn into an object because a child has a default.
+    let child_defaults = defaults && !(field.nullable && is_some_null(raw_given))
+    // `null` is a value only where it can be entered directly.
+    let null_counts = !field.nullable && (field.kind is .Json || field.kind is .Choice { .. })
+    let given: Option<std.json.Value> = match move raw_given {
+        .Some(v) if !v.is_null() || null_counts => .Some(move v)
+        _ => .None
+    }
+
+    let input: Input = match field.kind {
+        .Text { .. } | .Integer { .. } | .Number { .. } | .Json => {
+            .Text { value: start_text(field.kind, given) }
+        }
+        .Boolean => {
+            let on: Option<bool> = match given {
+                .Some(v) => v.as_bool()
+                .None => .None
+            }
+            .Switch { on }
+        }
+        .Choice { options } => {
+            let indexes: Vec<u64> = Vec.new()
+            if given is .Some(g) {
+                for i in 0..options.len() {
+                    if json_eq(options[i].value, g) {
+                        indexes.push(i)
+                        break
+                    }
+                }
+            }
+            .Picked { indexes }
+        }
+        .Choices { options, .. } => {
+            let indexes: Vec<u64> = Vec.new()
+            if given is .Some(g) {
+                if g is .List { items } {
+                    for i in 0..items.len() {
+                        let elem = items.get(i)
+                        for j in 0..options.len() {
+                            if json_eq(options[j].value, elem) {
+                                if !indexes.contains(j) {
+                                    indexes.push(j)
+                                }
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+            .Picked { indexes }
+        }
+        .Group { fields } => {
+            let nodes: Vec<Node> = Vec.new()
+            for cf in fields {
+                let child_given: Option<std.json.Value> = match given {
+                    .Some(g) => g.get_view(cf.name).map { move v => v.to_owned() }
+                    .None => .None
+                }
+                nodes.push(make_node(cf, child_given, mut next_id, child_defaults))
+            }
+            .Group { nodes }
+        }
+        .List { item, .. } => {
+            let rows: Vec<Node> = Vec.new()
+            let item_field = item.get()
+            if given is .Some(g) {
+                if g is .List { items } {
+                    for i in 0..items.len() {
+                        rows.push(make_node(item_field, .Some(items.get(i).clone()), mut next_id, true))
+                    }
+                }
+            }
+            .List { rows }
+        }
+    }
+
+    Node { id, given, touched: false, input }
+}
+
+priv fn is_some_null(v: Option<std.json.Value>) -> bool {
+    match v {
+        .Some(x) => x.is_null()
+        .None => false
+    }
+}
+
+priv fn node_text(node: Node, id: FieldId) -> Option<str> {
+    if node.id == id {
+        return match node.input {
+            .Text { value } => .Some(value.clone())
+            .Switch { .. } | .Picked { .. } | .Group { .. } | .List { .. } => .None
+        }
+    }
+    match node.input {
+        .Group { nodes } => {
+            for child in nodes {
+                if node_text(child, id) is .Some(t) {
+                    return .Some(t)
+                }
+            }
+            .None
+        }
+        .List { rows } => {
+            for row in rows {
+                if node_text(row, id) is .Some(t) {
+                    return .Some(t)
+                }
+            }
+            .None
+        }
+        .Text { .. } | .Switch { .. } | .Picked { .. } => .None
+    }
+}
+
+/// Returns `(found_text_field, value_changed)`.
+priv fn set_node_text(mut node: Node, id: FieldId, text: str) -> (bool, bool) {
+    let input = std.mem.replace(mut node.input, .Switch { on: .None })
+    if node.id == id {
+        match move input {
+            .Text { value } => {
+                let diff = value != text
+                node.input = .Text { value: text.clone() }
+                return (true, diff)
+            }
+            other => {
+                node.input = move other
+                return (false, false)
+            }
+        }
+    }
+    match move input {
+        .Group { nodes } => {
+            let res = (false, false)
+            for i in 0..nodes.len() {
+                let r = set_node_text(mut nodes[i], id, text)
+                if r.0 {
+                    res = r
+                    break
+                }
+            }
+            node.input = .Group { nodes: move nodes }
+            res
+        }
+        .List { rows } => {
+            let res = (false, false)
+            for i in 0..rows.len() {
+                let r = set_node_text(mut rows[i], id, text)
+                if r.0 {
+                    res = r
+                    break
+                }
+            }
+            node.input = .List { rows: move rows }
+            res
+        }
+        other => {
+            node.input = move other
+            (false, false)
+        }
+    }
+}
+
+priv fn leave_node(mut node: Node, field: Field, id: FieldId) -> bool {
+    if node.id == id {
+        if node.input is .Text { value } {
+            if value != start_text(field.kind, node.given) {
+                node.touched = true
+            }
+        }
+        return true
+    }
+    let input = std.mem.replace(mut node.input, .Switch { on: .None })
+    match move input {
+        .Group { nodes } => {
+            let found = false
+            if field.kind is .Group { fields } {
+                let n = std.num.min<u64>(fields.len(), nodes.len())
+                for i in 0..n {
+                    if leave_node(mut nodes[i], fields[i], id) {
+                        found = true
+                        break
+                    }
+                }
+            }
+            node.input = .Group { nodes: move nodes }
+            found
+        }
+        .List { rows } => {
+            let found = false
+            if field.kind is .List { item, .. } {
+                let item_field = item.get()
+                for i in 0..rows.len() {
+                    if leave_node(mut rows[i], item_field, id) {
+                        found = true
+                        break
+                    }
+                }
+            }
+            node.input = .List { rows: move rows }
+            found
+        }
+        other => {
+            node.input = move other
+            false
+        }
+    }
+}
+
+priv fn toggle_node(mut node: Node, id: FieldId) -> bool {
+    let input = std.mem.replace(mut node.input, .Switch { on: .None })
+    if node.id == id {
+        match move input {
+            .Switch { on } => {
+                node.input = .Switch { on: .Some(!(on ?? false)) }
+                node.touched = true
+                return true
+            }
+            other => {
+                node.input = move other
+                return false
+            }
+        }
+    }
+    match move input {
+        .Group { nodes } => {
+            let did = for i in 0..nodes.len() {
+                if toggle_node(mut nodes[i], id) {
+                    break true
+                }
+            } else {
+                false
+            }
+            node.input = .Group { nodes: move nodes }
+            did
+        }
+        .List { rows } => {
+            let did = for i in 0..rows.len() {
+                if toggle_node(mut rows[i], id) {
+                    break true
+                }
+            } else {
+                false
+            }
+            node.input = .List { rows: move rows }
+            did
+        }
+        other => {
+            node.input = move other
+            false
+        }
+    }
+}
+
+priv fn pick_node(mut node: Node, field: Field, id: FieldId, option: u64) -> bool {
+    let input = std.mem.replace(mut node.input, .Switch { on: .None })
+    if node.id == id {
+        let opt_len: Option<(u64, bool)> = match field.kind {
+            .Choice { options } => .Some((options.len(), true))
+            .Choices { options, .. } => .Some((options.len(), false))
+            _ => .None
+        }
+        if opt_len is .Some((len, single)) && option < len {
+            match move input {
+                .Picked { indexes } => {
+                    let at = find_u64(indexes, option)
+                    let changed = match at {
+                        .Some(_) if single && field.needs_input() => false
+                        .Some(ix) => {
+                            let _ = (try indexes.remove(ix)).ok()
+                            true
+                        }
+                        .None if single => {
+                            indexes = [option]
+                            true
+                        }
+                        .None => {
+                            indexes.push(option)
+                            true
+                        }
+                    }
+                    node.input = .Picked { indexes: move indexes }
+                    if changed {
+                        node.touched = true
+                    }
+                    return changed
+                }
+                other => {
+                    node.input = move other
+                    return false
+                }
+            }
+        }
+        node.input = move input
+        return false
+    }
+    match move input {
+        .Group { nodes } => {
+            let did = false
+            if field.kind is .Group { fields } {
+                let n = std.num.min<u64>(fields.len(), nodes.len())
+                for i in 0..n {
+                    if pick_node(mut nodes[i], fields[i], id, option) {
+                        did = true
+                        break
+                    }
+                }
+            }
+            node.input = .Group { nodes: move nodes }
+            did
+        }
+        .List { rows } => {
+            let did = false
+            if field.kind is .List { item, .. } {
+                let item_field = item.get()
+                for i in 0..rows.len() {
+                    if pick_node(mut rows[i], item_field, id, option) {
+                        did = true
+                        break
+                    }
+                }
+            }
+            node.input = .List { rows: move rows }
+            did
+        }
+        other => {
+            node.input = move other
+            false
+        }
+    }
+}
+
+priv fn find_u64(xs: Vec<u64>, target: u64) -> Option<u64> {
+    for i in 0..xs.len() {
+        if xs[i] == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn add_list_row(mut node: Node, field: Field, list: FieldId, mut next_id: u64) -> bool {
+    let input = std.mem.replace(mut node.input, .Switch { on: .None })
+    if node.id == list {
+        if field.kind is .List { item, .. } {
+            match move input {
+                .List { rows } => {
+                    let item_field = item.get()
+                    rows.push(make_node(item_field, .None, mut next_id, true))
+                    node.input = .List { rows: move rows }
+                    node.touched = true
+                    return true
+                }
+                other => {
+                    node.input = move other
+                    return false
+                }
+            }
+        }
+        node.input = move input
+        return false
+    }
+    match move input {
+        .Group { nodes } => {
+            let did = false
+            if field.kind is .Group { fields } {
+                let n = std.num.min<u64>(fields.len(), nodes.len())
+                for i in 0..n {
+                    if add_list_row(mut nodes[i], fields[i], list, mut next_id) {
+                        did = true
+                        break
+                    }
+                }
+            }
+            node.input = .Group { nodes: move nodes }
+            did
+        }
+        .List { rows } => {
+            let did = false
+            if field.kind is .List { item, .. } {
+                let item_field = item.get()
+                for i in 0..rows.len() {
+                    if add_list_row(mut rows[i], item_field, list, mut next_id) {
+                        did = true
+                        break
+                    }
+                }
+            }
+            node.input = .List { rows: move rows }
+            did
+        }
+        other => {
+            node.input = move other
+            false
+        }
+    }
+}
+
+priv fn remove_list_row(mut node: Node, row: FieldId) -> bool {
+    let input = std.mem.replace(mut node.input, .Switch { on: .None })
+    match move input {
+        .List { rows } => {
+            let removed = for i in 0..rows.len() {
+                if rows[i].id == row {
+                    let _ = (try rows.remove(i)).ok()
+                    node.touched = true
+                    break true
+                }
+            } else {
+                false
+            }
+            if !removed {
+                removed = for i in 0..rows.len() {
+                    if remove_list_row(mut rows[i], row) {
+                        break true
+                    }
+                } else {
+                    false
+                }
+            }
+            node.input = .List { rows: move rows }
+            removed
+        }
+        .Group { nodes } => {
+            let removed = for i in 0..nodes.len() {
+                if remove_list_row(mut nodes[i], row) {
+                    break true
+                }
+            } else {
+                false
+            }
+            node.input = .Group { nodes: move nodes }
+            removed
+        }
+        other => {
+            node.input = move other
+            false
+        }
+    }
+}
+
+/// Reads the JSON value of a node. `.None` omits it (blank optional or invalid).
+priv fn read_node(node: Node, field: Field, label: str, path: str, mut problems: Vec<Problem>) -> Option<std.json.Value> {
+    let blank: Option<std.json.Value> = if field.required && field.nullable { .Some(.Null) } else { .None }
+    match (field.kind, node.input) {
+        (.Group { fields }, .Group { nodes }) => {
+            // Required children can produce false or [] even with no input.
+            if !field.needs_input() && node_is_empty(node, field) {
+                return blank
+            }
+            let wrong: Vec<Problem> = Vec.new()
+            let obj = std.json.object()
+            let prop_count: u64 = 0
+            let n = std.num.min<u64>(fields.len(), nodes.len())
+            for i in 0..n {
+                let cf = fields[i]
+                let child_path = "$path/${escape_pointer(cf.name)}"
+                if read_node(nodes[i], cf, cf.label, child_path, mut wrong) is .Some(v) {
+                    obj.push(cf.name, v)
+                    prop_count += 1
+                }
+            }
+            // An untouched optional group may have defaults but still be incomplete.
+            if !field.needs_input() && node.given.is_none() {
+                let omit = if wrong.is_empty() {
+                    prop_count == 0
+                } else {
+                    let fresh_id: u64 = 0
+                    let fresh = make_node(field, .None, mut fresh_id, true)
+                    node_raw(node) == node_raw(fresh)
+                }
+                if omit {
+                    return blank
+                }
+            }
+            let extras = extra_properties(node, fields)
+            for (k, v) in extras {
+                obj.push(k, v)
+            }
+            for w in wrong {
+                problems.push(w.clone())
+            }
+            .Some(obj.finish())
+        }
+        (.List { item, .. }, .List { rows }) => {
+            if is_blank_list(node, field, rows.len()) {
+                return blank
+            }
+            if check_count(field.kind, rows.len()) is .Some(msg) {
+                problems.push(Problem { path: path.clone(), label: label.clone(), message: msg })
+            }
+            let item_field = item.get()
+            let out: Vec<std.json.Value> = Vec.new()
+            for ix in 0..rows.len() {
+                let rl = row_label(label, item_field, ix)
+                // Keep validator indexes aligned with rows after an invalid one.
+                let v = read_node(rows[ix], item_field, rl, "$path/$ix", mut problems) ?? .Null
+                out.push(move v)
+            }
+            .Some(.List { items: out.items })
+        }
+        (.Choices { options, .. }, .Picked { indexes }) => {
+            if is_blank_list(node, field, indexes.len()) {
+                return blank
+            }
+            if check_count(field.kind, indexes.len()) is .Some(msg) {
+                problems.push(Problem { path: path.clone(), label: label.clone(), message: msg })
+            }
+            let out: Vec<std.json.Value> = Vec.new()
+            for ix in indexes {
+                out.push(options[ix].value.clone())
+            }
+            .Some(.List { items: out.items })
+        }
+        (.Choice { options }, .Picked { indexes }) => {
+            if indexes.is_empty() && field.needs_input() {
+                problems.push(Problem { path: path.clone(), label: label.clone(), message: "Choose one." })
+            }
+            if indexes.len() > 0 {
+                .Some(options[indexes[0]].value.clone())
+            } else {
+                blank
+            }
+        }
+        (.Boolean, .Switch { on }) => {
+            if on is .Some(b) {
+                .Some(.Bool { value: b })
+            } else if field.needs_input() {
+                .Some(.Bool { value: false })
+            } else {
+                blank
+            }
+        }
+        (kind, .Text { value: raw_text }) => {
+            let given_str: Option<str> = match node.given {
+                .Some(g) => g.as_str()
+                .None => .None
+            }
+            // Spaces around what was typed are not meant; those of a given text are.
+            let unchanged = (kind is .Text { .. }) && given_str == .Some(raw_text.clone())
+            let text = if unchanged { raw_text.clone() } else { raw_text.trim() }
+            let parsed = parse_field(kind, text)
+            if text.is_empty() && !(unchanged && parsed.is_ok()) {
+                if field.needs_input() {
+                    problems.push(Problem { path: path.clone(), label: label.clone(), message: "Fill this in." })
+                }
+                return blank
+            }
+            match move parsed {
+                .Ok(v) => .Some(move v)
+                .Err(e) => {
+                    problems.push(Problem { path: path.clone(), label: label.clone(), message: move e })
+                    .None
+                }
+            }
+        }
+        _ => .None
+    }
+}
+
+/// An explicitly given empty list is a value, even in a nullable field.
+priv fn is_blank_list(node: Node, field: Field, count: u64) -> bool {
+    count == 0
+        && !field.needs_input()
+        && (node.given.is_none()
+            || (field.nullable && node.touched)
+            || check_count(field.kind, 0).is_some())
+}
+
+/// Undeclared properties of a supplied object are preserved in its output value.
+priv fn extra_properties(node: Node, fields: Vec<Field>) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = Vec.new()
+    if node.given is .Some(g) {
+        if g is .Object { keys, values } {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let k = keys.get(i).clone()
+                let declared = for f in fields {
+                    if f.name == k {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !declared {
+                    out.push((k, values.get(i).clone()))
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn node_is_empty(node: Node, field: Field) -> bool {
+    match (field.kind, node.input) {
+        (_, .Text { value }) => value.trim().is_empty()
+        (_, .Switch { on }) => on.is_none()
+        (_, .Picked { indexes }) => indexes.is_empty()
+        (_, .List { rows }) => rows.is_empty()
+        (.Group { fields }, .Group { nodes }) => {
+            if !extra_properties(node, fields).is_empty() {
+                return false
+            }
+            let n = std.num.min<u64>(fields.len(), nodes.len())
+            for i in 0..n {
+                if !node_is_empty(nodes[i], fields[i]) {
+                    return false
+                }
+            }
+            true
+        }
+        _ => true
+    }
+}
+
+/// Everything currently entered in a node, right or wrong, for comparing against initial defaults.
+priv fn node_raw(node: Node) -> std.json.Value {
+    match node.input {
+        .Text { value } => .Str { value: value.clone() }
+        .Switch { on } => match on {
+            .Some(b) => .Bool { value: b }
+            .None => .Null
+        }
+        .Picked { indexes } => {
+            let out: Vec<std.json.Value> = Vec.new()
+            for ix in indexes {
+                out.push(std.json.Value.from_u64(ix))
+            }
+            .List { items: out.items }
+        }
+        .Group { nodes } => {
+            let out: Vec<std.json.Value> = Vec.new()
+            for child in nodes {
+                out.push(node_raw(child))
+            }
+            .List { items: out.items }
+        }
+        .List { rows } => {
+            let out: Vec<std.json.Value> = Vec.new()
+            for row in rows {
+                out.push(node_raw(row))
+            }
+            .List { items: out.items }
+        }
+    }
+}
+
+/// The text a field starts with.
+priv fn start_text(kind: Kind, given: Option<std.json.Value>) -> str {
+    match given {
+        .Some(v) if kind is .Json => std.json.encode_pretty(v)
+        .Some(v) => shown(v)
+        .None => ""
+    }
+}
+
+/// `"Server 2"`: the item's own title, else the label of the list, and its 1-based place.
+priv fn row_label(list_label: str, item: Field, ix: u64) -> str {
+    let name = if item.label.is_empty() { list_label } else { item.label }
+    "$name ${ix + 1}"
+}

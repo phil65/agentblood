@@ -1,0 +1,821 @@
+/// Unit tests for `mcp_registry` models, HTTP client, and launch-configuration resolver.
+namespace mcp_registry.tests
+
+priv const REAL_V01_LIST_JSON: str = """
+{
+  "servers": [
+    {
+      "server": {
+        "$$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+        "name": "io.github.example/filesystem",
+        "title": "Filesystem MCP",
+        "description": "Secure local filesystem access for AI agents.",
+        "version": "1.2.3",
+        "websiteUrl": "https://example.com/fs",
+        "repository": {
+          "url": "https://github.com/example/mcp-fs",
+          "source": "github",
+          "subfolder": "servers/fs"
+        },
+        "icons": [
+          { "src": "https://example.com/light.png", "theme": "light", "mimeType": "image/png" },
+          { "src": "https://example.com/dark.png", "theme": "dark", "mimeType": "image/png" }
+        ],
+        "packages": [
+          {
+            "registryType": "npm",
+            "registryBaseUrl": "https://registry.npmjs.org",
+            "identifier": "@example/mcp-filesystem",
+            "version": "1.2.3",
+            "runtimeHint": "npx",
+            "transport": { "type": "stdio" },
+            "runtimeArguments": [
+              { "type": "positional", "value": "-y" }
+            ],
+            "packageArguments": [
+              { "type": "named", "name": "--root", "valueHint": "root_dir", "isRequired": true, "description": "Allowed root" },
+              { "type": "named", "name": "--readonly", "format": "boolean", "default": "true" }
+            ],
+            "environmentVariables": [
+              { "name": "API_TOKEN", "isRequired": true, "isSecret": true, "description": "Secret token" },
+              { "name": "LOG_LEVEL", "default": "info" }
+            ]
+          }
+        ]
+      },
+      "_meta": {
+        "io.modelcontextprotocol.registry/official": {
+          "status": "active",
+          "isLatest": true,
+          "publishedAt": "2026-01-15T10:00:00Z"
+        }
+      }
+    },
+    {
+      "server": {
+        "$$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+        "name": "com.acme/cloud-search",
+        "description": "Hosted semantic search endpoint.",
+        "version": "2.0.0",
+        "remotes": [
+          {
+            "type": "streamable-http",
+            "url": "https://{region}.acme.com/mcp",
+            "variables": {
+              "region": { "isRequired": true, "default": "us-east", "choices": ["us-east", "eu-west"] }
+            },
+            "headers": [
+              {
+                "name": "Authorization",
+                "value": "Bearer {api_key}",
+                "isRequired": true,
+                "variables": {
+                  "api_key": { "isRequired": true, "isSecret": true, "description": "Acme API key" }
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "_meta": {
+        "io.modelcontextprotocol.registry/official": {
+          "status": "deprecated",
+          "isLatest": false
+        }
+      }
+    }
+  ],
+  "metadata": {
+    "nextCursor": "com.acme/cloud-search:2.0.0",
+    "count": 2
+  }
+}
+"""
+
+priv fn make_map(pairs: Vec<(str, str)>) -> std.BTreeMap<str, str> {
+    let m: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for (k, v) in pairs {
+        m.insert(k.clone(), v.clone())
+    }
+    m
+}
+
+priv fn has_field(
+    fields: Vec<mcp_registry.ConfigField>,
+    key: str,
+    kind: mcp_registry.ConfigFieldKind,
+    is_required: bool,
+    is_secret: bool,
+) -> bool {
+    for f in fields {
+        if f.key == key && f.kind == kind && f.is_required == is_required && f.is_secret == is_secret {
+            return true
+        }
+    }
+    false
+}
+
+test "parses v0.1 list response metadata icons and helpers" {
+    let parsed: mcp_registry.ServerListResponse = std.json.decode<mcp_registry.ServerListResponse>(REAL_V01_LIST_JSON)?
+    assert parsed.servers.len() == 2
+    assert parsed.metadata.next_cursor == .Some("com.acme/cloud-search:2.0.0")
+    assert parsed.metadata.count == .Some(2u64)
+
+    let first: mcp_registry.ServerResponse = parsed.servers[0].clone()
+    assert first.is_active()
+    assert first.is_latest()
+    let .Some(meta) = first.official_meta() else { assert false; return }
+    assert meta.status == .Some(.Active)
+    assert meta.published_at == .Some("2026-01-15T10:00:00Z")
+
+    assert first.server.display_title() == "Filesystem MCP"
+    assert first.server.primary_url() == .Some("https://example.com/fs")
+    let .Some(dark_icon) = first.server.preferred_icon(true) else { assert false; return }
+    assert dark_icon.theme == .Some(.Dark)
+    assert dark_icon.src == "https://example.com/dark.png"
+    let .Some(light_icon) = first.server.preferred_icon(false) else { assert false; return }
+    assert light_icon.theme == .Some(.Light)
+    assert light_icon.src == "https://example.com/light.png"
+
+    assert first.server.transport_badges() == ["npm"]
+    assert first.server.matches_query("filesystem")
+    assert first.server.matches_query("MCP-FS")
+    assert first.server.matches_query("   ")
+    assert !first.server.matches_query("nonexistent")
+
+    let second: mcp_registry.ServerResponse = parsed.servers[1].clone()
+    assert !second.is_active()
+    assert !second.is_latest()
+    assert second.server.display_title() == "cloud-search"
+    assert second.server.primary_url().is_none()
+    assert second.server.transport_badges() == ["streamable-http"]
+}
+
+test "model JSON roundtrip preserves all structures and open-world enums" {
+    let parsed: mcp_registry.ServerListResponse = std.json.decode<mcp_registry.ServerListResponse>(REAL_V01_LIST_JSON)?
+    let encoded: str = std.json.encode<mcp_registry.ServerListResponse>(parsed)
+    let roundtripped: mcp_registry.ServerListResponse = std.json.decode<mcp_registry.ServerListResponse>(encoded)?
+    assert roundtripped == parsed
+
+    let custom_json: str = """
+    {
+      "name": "io.example/custom",
+      "icons": [
+        { "src": "https://example.com/neutral.svg" },
+        { "src": "https://example.com/hc.svg", "theme": "high-contrast" }
+      ],
+      "packages": [
+        {
+          "registryType": "mcpb",
+          "identifier": "bundle.mcpb",
+          "transport": { "type": "future-mesh" },
+          "packageArguments": [
+            { "type": "positional", "valueHint": "path", "format": "filepath", "isRepeated": true },
+            { "type": "named", "name": "--mode", "format": "custom-enum", "choices": ["a", "b"] }
+          ]
+        }
+      ],
+      "remotes": [
+        {
+          "type": "websocket",
+          "url": "wss://example.com/mcp"
+        }
+      ]
+    }
+    """
+    let detail: mcp_registry.ServerDetail = std.json.decode<mcp_registry.ServerDetail>(custom_json)?
+    assert detail.icons[1].theme == .Some(.Other("high-contrast"))
+    let .Some(fallback_icon) = detail.preferred_icon(true) else { assert false; return }
+    assert fallback_icon.src == "https://example.com/neutral.svg"
+    assert detail.packages[0].transport == .Unknown
+    assert detail.remotes[0].transport_type == .Other("websocket")
+    assert detail.transport_badges() == ["mcpb", "websocket"]
+
+    let re_encoded: str = std.json.encode<mcp_registry.ServerDetail>(detail)
+    let detail2: mcp_registry.ServerDetail = std.json.decode<mcp_registry.ServerDetail>(re_encoded)?
+    assert detail2 == detail
+
+    let status_custom: mcp_registry.ServerStatus = std.json.decode<mcp_registry.ServerStatus>("\"archived\"")?
+    assert status_custom == .Other("archived")
+    assert std.json.encode<mcp_registry.ServerStatus>(status_custom) == "\"archived\""
+}
+
+test "resolves npm package and validates missing required inputs" {
+    let parsed: mcp_registry.ServerListResponse = std.json.decode<mcp_registry.ServerListResponse>(REAL_V01_LIST_JSON)?
+    let server: mcp_registry.ServerDetail = parsed.servers[0].server.clone()
+    let .Some(opt) = mcp_registry.preferred_option(server) else { assert false; return }
+    assert opt.badge() == "npm"
+    assert opt.required_runtime() == .Some("npx")
+
+    let fields: Vec<mcp_registry.ConfigField> = mcp_registry.collect_option_fields(opt)
+    assert fields.len() == 4
+    assert has_field(fields, "API_TOKEN", .EnvVar, true, true)
+    assert has_field(fields, "LOG_LEVEL", .EnvVar, false, false)
+    assert has_field(fields, "--root", .Argument, true, false)
+    assert has_field(fields, "--readonly", .Argument, false, false)
+
+    let missing_res: Result<mcp_registry.ResolvedServer, mcp_registry.Error> =
+        try mcp_registry.resolve_server(server, mcp_registry.ResolveValues.new())
+    match missing_res {
+        .Err(.MissingRequiredInputs { keys }) => assert keys == ["API_TOKEN", "--root"]
+        _ => assert false
+    }
+
+    let values: mcp_registry.ResolveValues = mcp_registry.ResolveValues.new()
+        .with("API_TOKEN", "tok-123")
+        .with("--root", "/workspace")
+    let resolved: mcp_registry.ResolvedServer = mcp_registry.resolve_server(server, values)?
+    assert resolved == .Stdio {
+        command: "npx"
+        args: [
+            "-y"
+            "@example/mcp-filesystem@1.2.3"
+            "--root"
+            "/workspace"
+            "--readonly"
+        ]
+        env: make_map([("API_TOKEN", "tok-123"), ("LOG_LEVEL", "info")])
+    }
+
+    // Explicitly disabling boolean flag omits it
+    let disabled_values: mcp_registry.ResolveValues = mcp_registry.ResolveValues.new()
+        .with("API_TOKEN", "tok-123")
+        .with("--root", "/workspace")
+        .with("--readonly", "false")
+    let resolved_disabled: mcp_registry.ResolvedServer = mcp_registry.resolve_server(server, disabled_values)?
+    assert resolved_disabled == .Stdio {
+        command: "npx"
+        args: [
+            "-y"
+            "@example/mcp-filesystem@1.2.3"
+            "--root"
+            "/workspace"
+        ]
+        env: make_map([("API_TOKEN", "tok-123"), ("LOG_LEVEL", "info")])
+    }
+}
+
+test "resolves remote url and header template variables" {
+    let parsed: mcp_registry.ServerListResponse = std.json.decode<mcp_registry.ServerListResponse>(REAL_V01_LIST_JSON)?
+    let server: mcp_registry.ServerDetail = parsed.servers[1].server.clone()
+    let .Some(opt) = mcp_registry.preferred_option(server) else { assert false; return }
+    assert opt.badge() == "streamable-http"
+    assert opt.required_runtime().is_none()
+
+    let fields: Vec<mcp_registry.ConfigField> = mcp_registry.collect_option_fields(opt)
+    assert has_field(fields, "region", .UrlVariable, true, false)
+    assert has_field(fields, "api_key", .Header, true, true)
+    assert fields[0].choices == ["us-east", "eu-west"]
+
+    let missing_res: Result<mcp_registry.ResolvedServer, mcp_registry.Error> =
+        try mcp_registry.resolve_server(server, mcp_registry.ResolveValues.new())
+    match missing_res {
+        .Err(.MissingRequiredInputs { keys }) => assert keys == ["api_key"]
+        _ => assert false
+    }
+
+    // Default region is used when omitted
+    let with_default: mcp_registry.ResolvedServer = mcp_registry.resolve_server(
+        server,
+        mcp_registry.ResolveValues.new().with("api_key", "sk-default"),
+    )?
+    assert with_default == .Remote {
+        url: "https://us-east.acme.com/mcp"
+        headers: make_map([("Authorization", "Bearer sk-default")])
+        transport: .StreamableHttp
+    }
+
+    // Explicit values override defaults
+    let resolved: mcp_registry.ResolvedServer = mcp_registry.resolve_server(
+        server,
+        mcp_registry.ResolveValues.new()
+            .with("region", "eu-west")
+            .with("api_key", "sk-secret"),
+    )?
+    assert resolved == .Remote {
+        url: "https://eu-west.acme.com/mcp"
+        headers: make_map([("Authorization", "Bearer sk-secret")])
+        transport: .StreamableHttp
+    }
+}
+
+test "resolves pypi oci nuget and mcpb packages" {
+    let pypi_json: str = """
+    {
+      "name": "io.example/sqlite",
+      "description": "SQLite MCP",
+      "version": "0.5.0",
+      "packages": [{
+        "registryType": "pypi",
+        "identifier": "mcp-server-sqlite",
+        "version": "0.5.0",
+        "transport": { "type": "stdio" }
+      }]
+    }
+    """
+    let pypi: mcp_registry.ServerDetail = std.json.decode<mcp_registry.ServerDetail>(pypi_json)?
+    let pypi_resolved: mcp_registry.ResolvedServer = mcp_registry.resolve_server(pypi, mcp_registry.ResolveValues.new())?
+    assert pypi_resolved == .Stdio {
+        command: "uvx"
+        args: ["mcp-server-sqlite==0.5.0"]
+        env: std.BTreeMap.new()
+    }
+
+    let oci_json: str = """
+    {
+      "name": "io.example/pg",
+      "description": "Postgres MCP",
+      "version": "1.0.0",
+      "packages": [{
+        "registryType": "oci",
+        "identifier": "ghcr.io/example/mcp-pg",
+        "version": "1.0.0",
+        "transport": { "type": "stdio" },
+        "environmentVariables": [{ "name": "PG_URL", "default": "postgres://localhost/db" }]
+      }]
+    }
+    """
+    let oci: mcp_registry.ServerDetail = std.json.decode<mcp_registry.ServerDetail>(oci_json)?
+    assert oci.packages[0].transport == .Stdio
+    let oci_resolved: mcp_registry.ResolvedServer = mcp_registry.resolve_server(oci, mcp_registry.ResolveValues.new())?
+    assert oci_resolved == .Stdio {
+        command: "docker"
+        args: [
+            "run"
+            "-i"
+            "--rm"
+            "-e"
+            "PG_URL"
+            "ghcr.io/example/mcp-pg:1.0.0"
+        ]
+        env: make_map([("PG_URL", "postgres://localhost/db")])
+    }
+
+    // Already-tagged OCI digest is not double-tagged
+    let oci_digest_pkg: mcp_registry.Package = mcp_registry.Package {
+        registry_type: "oci"
+        identifier: "ghcr.io/example/mcp-pg@sha256:abcdef"
+        version: .Some("1.0.0")
+        transport: .Stdio
+    }
+    let oci_digest: mcp_registry.ResolvedServer = mcp_registry.resolve_package(oci_digest_pkg, mcp_registry.ResolveValues.new())?
+    assert oci_digest == .Stdio {
+        command: "docker"
+        args: ["run", "-i", "--rm", "ghcr.io/example/mcp-pg@sha256:abcdef"]
+        env: std.BTreeMap.new()
+    }
+
+    // NuGet -> dnx with --yes
+    let nuget_pkg: mcp_registry.Package = mcp_registry.Package {
+        registry_type: "nuget"
+        identifier: "Example.McpServer"
+        version: .Some("2.1.0")
+        transport: .Stdio
+    }
+    let nuget_resolved: mcp_registry.ResolvedServer = mcp_registry.resolve_package(nuget_pkg, mcp_registry.ResolveValues.new())?
+    assert nuget_resolved == .Stdio {
+        command: "dnx"
+        args: ["Example.McpServer@2.1.0", "--yes"]
+        env: std.BTreeMap.new()
+    }
+
+    // mcpb without runtimeHint is unsupported; with runtimeHint uses that runner
+    let mcpb_no_hint: mcp_registry.Package = mcp_registry.Package {
+        registry_type: "mcpb"
+        identifier: "server.mcpb"
+        transport: .Stdio
+    }
+    assert mcp_registry.package_runtime_binary(mcpb_no_hint).is_none()
+    let mcpb_err: Result<mcp_registry.ResolvedServer, mcp_registry.Error> =
+        try mcp_registry.resolve_package(mcpb_no_hint, mcp_registry.ResolveValues.new())
+    assert mcpb_err is .Err(.UnsupportedTransport { .. })
+
+    let mcpb_with_hint: mcp_registry.Package = mcp_registry.Package {
+        registry_type: "mcpb"
+        identifier: "server.mcpb"
+        runtime_hint: .Some("node")
+        transport: .Stdio
+    }
+    assert mcp_registry.package_runtime_binary(mcpb_with_hint) == .Some("node")
+    let mcpb_resolved: mcp_registry.ResolvedServer = mcp_registry.resolve_package(mcpb_with_hint, mcp_registry.ResolveValues.new())?
+    assert mcpb_resolved == .Stdio {
+        command: "node"
+        args: ["server.mcpb"]
+        env: std.BTreeMap.new()
+    }
+
+    // runtimeHint aliases: npm -> npx, uv -> uvx
+    let hint_npm: mcp_registry.Package = mcp_registry.Package {
+        registry_type: "custom"
+        identifier: "pkg"
+        runtime_hint: .Some("npm")
+        transport: .Stdio
+    }
+    assert mcp_registry.package_runtime_binary(hint_npm) == .Some("npx")
+    let hint_uv: mcp_registry.Package = mcp_registry.Package {
+        registry_type: "custom"
+        identifier: "pkg"
+        runtime_hint: .Some("uv")
+        transport: .Stdio
+    }
+    assert mcp_registry.package_runtime_binary(hint_uv) == .Some("uvx")
+}
+
+test "unnamed package arguments after runtime arguments get their values" {
+    let json_text: str = """
+    {
+      "name": "io.example/files",
+      "description": "",
+      "version": "1.0.0",
+      "packages": [{
+        "registryType": "oci",
+        "identifier": "docker.io/example/files",
+        "version": "1.0.0",
+        "transport": { "type": "stdio" },
+        "runtimeArguments": [
+          { "type": "named", "name": "--network", "value": "none" }
+        ],
+        "packageArguments": [
+          { "type": "positional", "description": "Folder", "isRequired": true },
+          { "type": "positional", "description": "Second folder" }
+        ]
+      }]
+    }
+    """
+    let server: mcp_registry.ServerDetail = std.json.decode<mcp_registry.ServerDetail>(json_text)?
+    let .Some(opt) = mcp_registry.preferred_option(server) else { assert false; return }
+    let fields: Vec<mcp_registry.ConfigField> = mcp_registry.collect_option_fields(opt)
+    assert fields.len() == 2
+    assert fields[0].key == "arg_1"
+    assert fields[1].key == "arg_2"
+
+    let values: mcp_registry.ResolveValues = mcp_registry.ResolveValues.new()
+        .with(fields[0].key, "/first")
+        .with(fields[1].key, "/second")
+    let resolved: mcp_registry.ResolvedServer = mcp_registry.resolve_server(server, values)?
+    match resolved {
+        .Stdio { args, .. } => assert args == [
+            "run"
+            "-i"
+            "--rm"
+            "--network"
+            "none"
+            "docker.io/example/files:1.0.0"
+            "/first"
+            "/second"
+        ]
+        .Remote { .. } => assert false
+    }
+}
+
+test "preferred option priority and local http package resolution" {
+    let sse_remote: mcp_registry.RemoteTransport = mcp_registry.RemoteTransport {
+        transport_type: .Sse
+        url: "https://sse.example.com/mcp"
+    }
+    let http_remote: mcp_registry.RemoteTransport = mcp_registry.RemoteTransport {
+        transport_type: .StreamableHttp
+        url: "https://http.example.com/mcp"
+    }
+    let local_http_pkg: mcp_registry.Package = mcp_registry.Package {
+        registry_type: "oci"
+        identifier: "ghcr.io/example/local-http"
+        transport: .StreamableHttp {
+            url: "http://127.0.0.1:8080/mcp"
+            headers: [
+                mcp_registry.KeyValueInput {
+                    name: "X-Token"
+                    spec: mcp_registry.InputWithVariables {
+                        input: mcp_registry.Input { is_required: true, is_secret: true }
+                    }
+                }
+            ]
+        }
+    }
+
+    // streamable-http remote beats sse remote and local http package
+    let s1: mcp_registry.ServerDetail = mcp_registry.ServerDetail {
+        name: "io.example/multi"
+        packages: [local_http_pkg.clone()]
+        remotes: [sse_remote.clone(), http_remote.clone()]
+    }
+    let .Some(opt1) = mcp_registry.preferred_option(s1) else { assert false; return }
+    assert opt1 == .Remote(http_remote)
+
+    // sse remote when no streamable-http remote or stdio package
+    let s2: mcp_registry.ServerDetail = mcp_registry.ServerDetail {
+        name: "io.example/sse-only"
+        packages: [local_http_pkg.clone()]
+        remotes: [sse_remote.clone()]
+    }
+    let .Some(opt2) = mcp_registry.preferred_option(s2) else { assert false; return }
+    assert opt2 == .Remote(sse_remote)
+
+    // local http package fallback resolves to Remote with headers
+    let s3: mcp_registry.ServerDetail = mcp_registry.ServerDetail {
+        name: "io.example/local-http"
+        packages: [local_http_pkg]
+    }
+    let .Some(opt3) = mcp_registry.preferred_option(s3) else { assert false; return }
+    let fields3: Vec<mcp_registry.ConfigField> = mcp_registry.collect_option_fields(opt3)
+    assert has_field(fields3, "X-Token", .Header, true, true)
+    let resolved3: mcp_registry.ResolvedServer = mcp_registry.resolve_server(
+        s3,
+        mcp_registry.ResolveValues.new().with("X-Token", "abc"),
+    )?
+    assert resolved3 == .Remote {
+        url: "http://127.0.0.1:8080/mcp"
+        headers: make_map([("X-Token", "abc")])
+        transport: .StreamableHttp
+    }
+
+    // Empty server fails UnsupportedTransport
+    let empty_server: mcp_registry.ServerDetail = mcp_registry.ServerDetail { name: "io.example/empty" }
+    assert mcp_registry.preferred_option(empty_server).is_none()
+    let empty_res: Result<mcp_registry.ResolvedServer, mcp_registry.Error> =
+        try mcp_registry.resolve_server(empty_server, mcp_registry.ResolveValues.new())
+    assert empty_res is .Err(.UnsupportedTransport { .. })
+}
+
+test "client encodes queries paths headers and handles 404 and errors" {
+    let single_json: str = "{\"server\":{\"name\":\"io.github.example/filesystem\",\"description\":\"FS\",\"version\":\"1.2.3\"},\"_meta\":{}}"
+    let versions_json: str = "{\"servers\":[{\"server\":{\"name\":\"io.github.example/filesystem\",\"version\":\"1.2.3\"}},{\"server\":{\"name\":\"io.github.example/filesystem\",\"version\":\"1.2.2\"}}],\"metadata\":{\"count\":2}}"
+
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on(
+            .Get,
+            .Target { target: "/v0.1/servers?search=file%20system&limit=5&version=latest" },
+            200,
+            REAL_V01_LIST_JSON,
+        )
+        http.ClientStubCtrl.on(
+            .Get,
+            .Target { target: "/v0.1/servers?search=cloud&limit=10&version=latest" },
+            200,
+            REAL_V01_LIST_JSON,
+        )
+        http.ClientStubCtrl.on(
+            .Get,
+            .Target { target: "/v0.1/servers/io.github.example%2Ffilesystem/versions/latest" },
+            200,
+            single_json,
+        )
+        http.ClientStubCtrl.on(
+            .Get,
+            .Target { target: "/v0.1/servers/io.github.example%2Ffilesystem/versions" },
+            200,
+            versions_json,
+        )
+        http.ClientStubCtrl.on(
+            .Get,
+            .Target { target: "/v0.1/servers/io.github.missing%2Fnope/versions/latest" },
+            404,
+            "{\"error\":\"not found\"}",
+        )
+        http.ClientStubCtrl.on(
+            .Get,
+            .Target { target: "/v0.1/servers/io.github.broken%2F500/versions/latest" },
+            500,
+            "internal error",
+        )
+        http.ClientStubCtrl.on(
+            .Get,
+            .Target { target: "/v0.1/servers/io.github.bad%2Fjson/versions/latest" },
+            200,
+            "{not valid json",
+        )
+        http.ClientStubCtrl.on_error(
+            .Get,
+            .Target { target: "/v0.1/servers/io.github.net%2Fdown/versions/latest" },
+            .Connect { detail: "connection refused" },
+        )
+
+        let client: mcp_registry.Client = mcp_registry.Client.with_base_url("https://registry.test///")
+        assert client.base_url() == "https://registry.test"
+
+        // 1. list_servers with search + version=latest + limit
+        let params: mcp_registry.ListServersParams = mcp_registry.ListServersParams.latest()
+            .with_search("  file system  ")
+            .with_limit(5)
+        let page: mcp_registry.ServerListResponse = client.list_servers(params)?
+        assert page.servers.len() == 2
+
+        // 2. search_servers helper
+        let searched: mcp_registry.ServerListResponse = client.search_servers("cloud", .Some(10))?
+        assert searched.servers.len() == 2
+
+        // 3. get_server percent-encodes slash in server name (defaults to "latest")
+        let entry: mcp_registry.ServerResponse = client.get_server("io.github.example/filesystem")?
+        assert entry.server.name == "io.github.example/filesystem"
+        assert entry.server.version == "1.2.3"
+
+        // 4. list_versions
+        let versions: mcp_registry.ServerListResponse = client.list_versions("io.github.example/filesystem")?
+        assert versions.servers.len() == 2
+
+        // 5. 404 -> Error.NotFound
+        let r404: Result<mcp_registry.ServerResponse, mcp_registry.Error> =
+            try client.get_latest("io.github.missing/nope")
+        assert r404 == .Err(.NotFound { target: "io.github.missing/nope@latest" })
+
+        // 6. 500 -> Error.HttpStatus
+        let r500: Result<mcp_registry.ServerResponse, mcp_registry.Error> =
+            try client.get_latest("io.github.broken/500")
+        assert r500 is .Err(.HttpStatus { status: 500, .. })
+
+        // 7. Invalid JSON -> Error.Json
+        let rjson: Result<mcp_registry.ServerResponse, mcp_registry.Error> =
+            try client.get_latest("io.github.bad/json")
+        assert rjson is .Err(.Json { .. })
+
+        // 8. Transport error -> Error.Transport
+        let rnet: Result<mcp_registry.ServerResponse, mcp_registry.Error> =
+            try client.get_latest("io.github.net/down")
+        assert rnet is .Err(.Transport { .. })
+
+        // 9. Response size cap -> Error.ResponseTooLarge
+        let capped: mcp_registry.Client = client.clone().with_max_response_bytes(16)
+        let rbig: Result<mcp_registry.ServerResponse, mcp_registry.Error> =
+            try capped.get_server("io.github.example/filesystem")
+        assert rbig == .Err(.ResponseTooLarge { max_bytes: 16 })
+
+        // 10. Invalid base URL -> Error.InvalidUrl
+        let bad_client: mcp_registry.Client = mcp_registry.Client.with_base_url("ftp://registry.test")
+        let rurl: Result<mcp_registry.ServerListResponse, mcp_registry.Error> =
+            try bad_client.list_servers()
+        assert rurl is .Err(.InvalidUrl { .. })
+
+        // Verify recorded request URLs and headers
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs.len() == 9
+        assert reqs[0].url == "https://registry.test/v0.1/servers?search=file%20system&limit=5&version=latest"
+        assert reqs[0].headers.get("Accept") == .Some("application/json")
+        assert reqs[0].headers.get("User-Agent") == .Some("mcp-registry-blood/0.1.0")
+        assert reqs[2].url == "https://registry.test/v0.1/servers/io.github.example%2Ffilesystem/versions/latest"
+        assert reqs[3].url == "https://registry.test/v0.1/servers/io.github.example%2Ffilesystem/versions"
+    }
+}
+
+test "client params builders and error formatting" {
+    let p: mcp_registry.ListServersParams = mcp_registry.ListServersParams.new()
+        .with_search("  ")
+        .with_cursor("abc:1")
+        .with_version("latest")
+        .with_updated_since("2026-01-01T00:00:00Z")
+        .with_limit(25)
+    assert p.search.is_none()
+    assert p.cursor == .Some("abc:1")
+    assert p.version == .Some("latest")
+    assert p.updated_since == .Some("2026-01-01T00:00:00Z")
+    assert p.limit == .Some(25u32)
+
+    let default_client: mcp_registry.Client = mcp_registry.Client.new()
+    assert default_client.base_url() == mcp_registry.OFFICIAL_REGISTRY_BASE_URL
+    assert default_client.max_response_bytes() == mcp_registry.DEFAULT_MAX_RESPONSE_BYTES
+    assert default_client.timeout() == mcp_registry.DEFAULT_TIMEOUT
+
+    let err_missing: mcp_registry.Error = .MissingRequiredInputs { keys: ["API_KEY", "--root"] }
+    assert std.text.show(err_missing) == "Missing required MCP inputs: API_KEY, --root"
+    let err_big: mcp_registry.Error = .ResponseTooLarge { max_bytes: 1024 }
+    assert err_big.describe() == "MCP registry response exceeded 1024 byte limit"
+}
+
+test "model helper fallbacks for display title primary url and missing meta" {
+    let blank_title: mcp_registry.ServerDetail = mcp_registry.ServerDetail {
+        name: "io.github.user/weather"
+        title: .Some("   ")
+        website_url: .Some("  ")
+        repository: .Some(mcp_registry.Repository { url: .Some("https://github.com/user/weather") })
+    }
+    assert blank_title.display_title() == "weather"
+    assert blank_title.primary_url() == .Some("https://github.com/user/weather")
+
+    let plain_name: mcp_registry.ServerDetail = mcp_registry.ServerDetail { name: "local-tool" }
+    assert plain_name.display_title() == "local-tool"
+
+    let trailing_slash: mcp_registry.ServerDetail = mcp_registry.ServerDetail { name: "org/" }
+    assert trailing_slash.display_title() == "org/"
+
+    let resp_no_meta: mcp_registry.ServerResponse = mcp_registry.ServerResponse { server: plain_name }
+    assert resp_no_meta.official_meta().is_none()
+    assert resp_no_meta.is_active()
+    assert !resp_no_meta.is_latest()
+}
+
+test "resolver handles inherited variable requiredness direct override sse and flag dedup" {
+    // Inherited requiredness on template variable without explicit isRequired or default
+    let inherited_remote: mcp_registry.RemoteTransport = mcp_registry.RemoteTransport {
+        transport_type: .Sse
+        url: "https://api.example.com/sse"
+        headers: [
+            mcp_registry.KeyValueInput {
+                name: "Authorization"
+                spec: mcp_registry.InputWithVariables {
+                    input: mcp_registry.Input {
+                        value: .Some("Token {secret}")
+                        is_required: true
+                    }
+                    variables: {
+                        let vars: std.BTreeMap<str, mcp_registry.Input> = std.BTreeMap.new()
+                        vars.insert("secret", mcp_registry.Input { is_secret: true })
+                        vars
+                    }
+                }
+            }
+        ]
+    }
+    let fields: Vec<mcp_registry.ConfigField> = mcp_registry.collect_remote_fields(inherited_remote)
+    assert has_field(fields, "secret", .Header, true, true)
+
+    let missing_secret: Result<mcp_registry.ResolvedServer, mcp_registry.Error> =
+        try mcp_registry.resolve_remote(inherited_remote, mcp_registry.ResolveValues.new())
+    assert missing_secret == .Err(.MissingRequiredInputs { keys: ["secret"] })
+
+    // Direct override on outer header name wins over template expansion
+    let direct_override: mcp_registry.ResolvedServer = mcp_registry.resolve_remote(
+        inherited_remote,
+        mcp_registry.ResolveValues.new().with("Authorization", "Bearer direct"),
+    )?
+    assert direct_override == .Remote {
+        url: "https://api.example.com/sse"
+        headers: make_map([("Authorization", "Bearer direct")])
+        transport: .Sse
+    }
+
+    // Local SSE package resolves to Remote.Sse; Local Unknown fails UnsupportedTransport
+    let local_sse: mcp_registry.Package = mcp_registry.Package {
+        registry_type: "oci"
+        identifier: "ghcr.io/example/sse"
+        transport: .Sse { url: "http://127.0.0.1:9000/sse" }
+    }
+    assert mcp_registry.resolve_package(local_sse, mcp_registry.ResolveValues.new())? == .Remote {
+        url: "http://127.0.0.1:9000/sse"
+        headers: std.BTreeMap.new()
+        transport: .Sse
+    }
+    let local_unknown: mcp_registry.Package = mcp_registry.Package {
+        registry_type: "npm"
+        identifier: "example-unknown"
+        transport: .Unknown
+    }
+    let unknown_res: Result<mcp_registry.ResolvedServer, mcp_registry.Error> =
+        try mcp_registry.resolve_package(local_unknown, mcp_registry.ResolveValues.new())
+    assert unknown_res is .Err(.UnsupportedTransport { .. })
+
+    // Existing --yes / -i / --rm runtime arguments are not duplicated
+    let docker_pre_flags: mcp_registry.Package = mcp_registry.Package {
+        registry_type: "docker"
+        identifier: "example/app:2.0"
+        version: .Some("9.9.9")
+        transport: .Stdio
+        runtime_arguments: [
+            .Positional(mcp_registry.PositionalArgument {
+                spec: mcp_registry.InputWithVariables {
+                    input: mcp_registry.Input { value: .Some("--interactive") }
+                }
+            })
+            .Positional(mcp_registry.PositionalArgument {
+                spec: mcp_registry.InputWithVariables {
+                    input: mcp_registry.Input { value: .Some("--rm") }
+                }
+            })
+        ]
+    }
+    let docker_resolved: mcp_registry.ResolvedServer =
+        mcp_registry.resolve_package(docker_pre_flags, mcp_registry.ResolveValues.new())?
+    assert docker_resolved == .Stdio {
+        command: "docker"
+        args: ["run", "--interactive", "--rm", "example/app:2.0"]
+        env: std.BTreeMap.new()
+    }
+}
+
+test "client sends cursor updated_since and specific version requests" {
+    let single_v: str = "{\"server\":{\"name\":\"io.github.example/filesystem\",\"version\":\"1.2.3\"}}"
+    let empty_list: str = "{\"servers\":[],\"metadata\":{}}"
+
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on(
+            .Get,
+            .Target { target: "/v0.1/servers?cursor=next%3A1&updated_since=2026-01-01T00%3A00%3A00Z" },
+            200,
+            empty_list,
+        )
+        http.ClientStubCtrl.on(
+            .Get,
+            .Target { target: "/v0.1/servers/io.github.example%2Ffilesystem/versions/1.2.3" },
+            200,
+            single_v,
+        )
+
+        let client: mcp_registry.Client = mcp_registry.Client.with_base_url("https://registry.test")
+        let params: mcp_registry.ListServersParams = mcp_registry.ListServersParams.new()
+            .with_cursor("next:1")
+            .with_updated_since("2026-01-01T00:00:00Z")
+        let list: mcp_registry.ServerListResponse = client.list_servers(params)?
+        assert list.servers.is_empty()
+
+        let specific: mcp_registry.ServerResponse = client.get_version("io.github.example/filesystem", "1.2.3")?
+        assert specific.server.version == "1.2.3"
+    }
+}

@@ -1,0 +1,871 @@
+namespace schema_form.tests
+
+priv fn j(raw: str) -> std.json.Value {
+    try { std.json.Value.parse(raw)? } catch {
+        std.json.Bad { .. } => {
+            assert false
+            .Null
+        }
+    }
+}
+
+priv fn one(field_schema_json: str) -> schema_form.Form {
+    schema_form.Form.new(j("{\"type\":\"object\",\"properties\":{\"x\":$field_schema_json}}"))
+}
+
+priv fn one_required(field_schema_json: str) -> schema_form.Form {
+    schema_form.Form.new(j("{\"type\":\"object\",\"required\":[\"x\"],\"properties\":{\"x\":$field_schema_json}}"))
+}
+
+priv fn must_id(f: schema_form.Form, pointer: str) -> schema_form.FieldId {
+    let .Some(id) = f.id(pointer) else {
+        assert false
+        return schema_form.FieldId { raw: 0 }
+    }
+    id
+}
+
+priv fn enter(mut f: schema_form.Form, pointer: str, text: str) {
+    let id = must_id(f, pointer)
+    assert f.set_text(id, text)
+}
+
+priv fn field_kind(field_schema_json: str) -> schema_form.Kind {
+    let f = one(field_schema_json)
+    match f.field().kind {
+        .Group { fields } => fields[0].kind.clone()
+        _ => {
+            assert false
+            .Json
+        }
+    }
+}
+
+priv fn said(field_schema_json: str, text: str) -> str {
+    let f = one(field_schema_json)
+    enter(mut f, "/x", text)
+    let (_, problems) = f.check()
+    let out = ""
+    for p in problems {
+        assert p.path == "/x"
+        out.push(p.message)
+    }
+    out
+}
+
+priv fn all_messages(f: schema_form.Form) -> str {
+    let (_, problems) = f.check()
+    let out = ""
+    for p in problems {
+        out.push(p.message)
+    }
+    out
+}
+
+test "readme walkthrough works end to end" {
+    let schema = j(r##"{
+        "type": "object",
+        "required": ["task"],
+        "properties": {
+            "task": { "type": "string", "title": "Task", "minLength": 1 },
+            "rounds": { "type": "integer", "minimum": 1, "maximum": 5, "default": 2 },
+            "tags": { "type": "array", "items": { "type": "string" } }
+        }
+    }"##)
+    let f = schema_form.Form.new(schema)
+    assert f.submit().is_none()
+
+    let (value, problems) = f.check()
+    assert value == j(r##"{"rounds": 2}"##)
+    assert problems.len() == 1
+    assert problems[0].path == "/task"
+    assert problems[0].message == "Fill this in."
+
+    let task = must_id(f, "/task")
+    assert f.set_text(task, "Fix the parser.")
+    assert f.text(task) == .Some("Fix the parser.")
+    f.add_row(must_id(f, "/tags"))
+    assert f.set_text(must_id(f, "/tags/0"), "bug")
+    assert f.take_changed()
+    assert !f.take_changed()
+    assert f.submit() == .Some(j(r##"{"task": "Fix the parser.", "rounds": 2, "tags": ["bug"]}"##))
+}
+
+test "fields come from the schema in its order" {
+    let f = schema_form.Form.new(j(r##"{
+        "type": "object",
+        "required": ["url"],
+        "properties": {
+            "url": { "type": "string", "title": "Address", "description": "Where it runs" },
+            "amount": { "type": "number" }
+        }
+    }"##))
+    let fields: Vec<schema_form.Field> = match f.field().kind {
+        .Group { fields } => fields
+        _ => {
+            assert false
+            Vec.new()
+        }
+    }
+    assert fields.len() == 2
+    assert fields[0].name == "url"
+    assert fields[0].label == "Address"
+    assert fields[0].required
+    assert fields[0].description == .Some("Where it runs")
+    assert fields[1].name == "amount"
+    assert fields[1].label == "amount"
+    assert !fields[1].required
+}
+
+test "every schema has a field" {
+    let choice = r##"{ "oneOf": [{ "const": 1, "title": "One" }, { "const": 2 }] }"##
+    assert field_kind(r##"{ "type": "boolean" }"##) == .Boolean
+    assert field_kind(r##"{ "enum": ["a", 2] }"##) is .Choice { .. }
+
+    let options: Vec<schema_form.Choice> = match field_kind(choice) {
+        .Choice { options } => options
+        _ => {
+            assert false
+            Vec.new()
+        }
+    }
+    assert options.len() == 2
+    assert options[0].label == "One"
+    assert options[1].label == "2"
+
+    // MCP writes the items of a titled multi-select with `anyOf`.
+    assert field_kind("{\"type\":\"array\",\"items\":$choice}") is .Choices { .. }
+    assert field_kind(r##"{ "type": "array", "items": { "anyOf": [{ "const": "a", "title": "A" }] } }"##) is .Choices { .. }
+    assert field_kind(r##"{ "type": "array", "items": { "type": "object", "properties": { "a": {} } } }"##) is .List { .. }
+
+    for other in [
+        r##"{ "anyOf": [{ "type": "string" }, { "type": "number" }] }"##,
+        r##"{ "$ref": "#/$defs/thing" }"##,
+        r##"{ "type": "array", "prefixItems": [{ "type": "string" }] }"##,
+        r##"{ "type": ["string", "integer", "null"] }"##,
+        r##"{ "type": "object" }"##,
+        r##"{ "type": "object", "properties": {}, "additionalProperties": { "type": "string" } }"##,
+        r##"{ "type": "something" }"##,
+        r##"{}"##,
+        r##"true"##,
+    ] {
+        assert field_kind(other) == .Json
+    }
+}
+
+test "defaults are filled in" {
+    let f = schema_form.Form.new(j(r##"{
+        "type": "object",
+        "properties": {
+            "text": { "type": "string", "default": " · " },
+            "empty": { "type": "string", "default": "" },
+            "count": { "type": "integer", "default": 3 },
+            "on": { "type": "boolean", "default": false },
+            "one": { "enum": ["a", "b"], "default": "b" },
+            "some": { "type": "array", "items": { "enum": ["a", "b"] }, "default": ["b", "a"] },
+            "none": { "type": "array", "items": { "type": "string" }, "default": [] },
+            "group": {
+                "type": "object",
+                "default": { "b": 2 },
+                "properties": { "a": { "type": "number", "default": 1.5 }, "b": { "type": "integer" } }
+            },
+            "any": { "anyOf": [{ "type": "object" }, { "type": "null" }], "default": { "k": [1] } },
+            "nothing": { "type": "string", "default": null },
+            "untouched": { "type": "boolean" }
+        }
+    }"##))
+    let (value, problems) = f.check()
+    assert problems.is_empty()
+    assert value == j(r##"{
+        "text": " · ", "empty": "", "count": 3, "on": false, "one": "b", "some": ["b", "a"],
+        "none": [], "group": { "a": 1.5, "b": 2 }, "any": { "k": [1] }
+    }"##)
+}
+
+test "a value is edited and keeps what the schema does not know" {
+    let schema = j(r##"{
+        "type": "object",
+        "properties": {
+            "name": { "type": "string" },
+            "args": { "type": "array", "items": { "type": "string" } },
+            "env": { "type": "object", "properties": { "a/b": { "type": "string" } } }
+        }
+    }"##)
+    let f = schema_form.Form.with_value(
+        schema,
+        j(r##"{ "name": "x", "args": ["-v", ""], "env": { "other": 1 }, "extra": true }"##),
+    )
+    let (val0, _) = f.check()
+    assert val0.get_view("env").map { move v => v.to_owned() } == .Some(j(r##"{ "other": 1 }"##))
+    enter(mut f, "/name", "  y ")
+    enter(mut f, "/env/a~1b", "c")
+    assert f.submit() == .Some(j(r##"{
+        "name": "y", "args": ["-v", ""], "env": { "a/b": "c", "other": 1 }, "extra": true
+    }"##))
+}
+
+test "required fields must be filled and others are left out" {
+    for schema in [
+        r##"{ "type": "string" }"##,
+        r##"{ "type": "integer" }"##,
+        r##"{ "enum": ["a", "b"] }"##,
+        r##"{ "$ref": "#/$defs/x" }"##,
+    ] {
+        let opt = one(schema)
+        assert opt.submit() == .Some(j("{}"))
+        let req = one_required(schema)
+        let (value, problems) = req.check()
+        assert value == j("{}")
+        assert problems.len() == 1
+        assert problems[0].path == "/x"
+    }
+    // A switch shows that it is off, and an empty list is a list.
+    let sw = one_required(r##"{ "type": "boolean" }"##)
+    assert sw.submit() == .Some(j(r##"{ "x": false }"##))
+    let lst = one_required(r##"{ "type": "array", "items": { "type": "string" } }"##)
+    assert lst.submit() == .Some(j(r##"{ "x": [] }"##))
+}
+
+test "texts are checked" {
+    let length = r##"{ "type": "string", "minLength": 2, "maxLength": 4 }"##
+    assert said(length, "a") == "Enter at least 2 characters."
+    assert said(length, "äöü") == ""
+    assert said(length, "abcde") == "Enter at most 4 characters (5 entered)."
+
+    let email = r##"{ "type": "string", "format": "email" }"##
+    assert said(email, "ada@example.com") == ""
+    for bad in ["ada", "ada@", "@example.com", "ada@example", "a b@x.de", "a@b@c.de"] {
+        assert said(email, bad).contains("e.g.")
+    }
+
+    let uri = r##"{ "type": "string", "format": "uri" }"##
+    assert said(uri, "https://example.com/x?y=1") == ""
+    assert said(uri, "mailto:ada@example.com") == ""
+    for bad in ["example.com", "https:", "1http://x", "http://exa mple.com"] {
+        assert said(uri, bad).contains("e.g.")
+    }
+
+    let date = r##"{ "type": "string", "format": "date" }"##
+    assert said(date, "2026-02-28") == ""
+    for bad in ["2026-02-30", "2026-2-3", "31.01.2026", "2026-01-31T00:00:00Z"] {
+        assert said(date, bad).contains("e.g.")
+    }
+
+    let dt = r##"{ "type": "string", "format": "date-time" }"##
+    assert said(dt, "2026-01-31T14:00:00+01:00") == ""
+    assert said(dt, "2026-01-31T14:00:00Z") == ""
+    assert said(dt, "2026-01-31 14:00").contains("e.g.")
+
+    let host = r##"{ "type": "string", "format": "hostname" }"##
+    assert said(host, "an unknown format is only a note") == ""
+}
+
+test "numbers are checked" {
+    let integer = r##"{ "type": "integer", "minimum": 1, "maximum": 10 }"##
+    assert said(integer, " 7 ") == ""
+    assert said(integer, "2.5") == "Enter a whole number, e.g. 42."
+    assert said(integer, "11") == "Enter a value between 1 and 10."
+
+    let number = r##"{ "type": "number", "minimum": 0.5 }"##
+    assert said(number, "0.1") == "Enter 0.5 or more."
+    assert said(number, "NaN") == "Enter a number, e.g. 3.5."
+
+    let f1 = one(number)
+    enter(mut f1, "/x", "2")
+    assert f1.check().0 == j(r##"{ "x": 2 }"##)
+
+    let f2 = one(number)
+    enter(mut f2, "/x", "2.5")
+    assert f2.check().0 == j(r##"{ "x": 2.5 }"##)
+}
+
+test "choices are picked and counted" {
+    let f = one(r##"{ "enum": ["a", "b"] }"##)
+    let x = must_id(f, "/x")
+    f.pick(x, 1)
+    assert f.check().0 == j(r##"{ "x": "b" }"##)
+    f.pick(x, 1)
+    assert f.check().0 == j("{}")
+
+    let several = r##"{ "type": "array", "items": { "enum": ["a", "b", "c"] }, "minItems": 2, "maxItems": 2 }"##
+    let req = one_required(several)
+    let rx = must_id(req, "/x")
+    assert all_messages(req) == "Pick at least 2."
+    req.pick(rx, 2)
+    req.pick(rx, 0)
+    req.pick(rx, 1)
+    assert all_messages(req) == "Pick at most 2 (now 3)."
+    req.pick(rx, 1)
+    assert req.submit() == .Some(j(r##"{ "x": ["c", "a"] }"##))
+    // Nothing picked is no answer where it is optional, not a wrong one.
+    let opt = one(several)
+    assert opt.submit() == .Some(j("{}"))
+}
+
+test "rows are added and removed" {
+    let f = one(r##"{
+        "type": "array",
+        "minItems": 2,
+        "items": {
+            "type": "object",
+            "title": "Server",
+            "required": ["url"],
+            "properties": {
+                "url": { "type": "string", "format": "uri" },
+                "port": { "type": "integer", "default": 80 }
+            }
+        }
+    }"##)
+    let list = must_id(f, "/x")
+    f.add_row(list)
+    let (_, problems) = f.check()
+    assert problems.len() == 2
+    assert problems[0] == schema_form.Problem { path: "/x", label: "x", message: "Give at least 2." }
+    assert problems[1] == schema_form.Problem { path: "/x/0/url", label: "url", message: "Fill this in." }
+
+    f.add_row(list)
+    f.add_row(list)
+    enter(mut f, "/x/0/url", "http://a")
+    enter(mut f, "/x/1/url", "http://b")
+    enter(mut f, "/x/2/url", "http://c")
+
+    // A row keeps its FieldId when one before it goes.
+    let last = must_id(f, "/x/2")
+    f.remove_row(must_id(f, "/x/0"))
+    assert must_id(f, "/x/1") == last
+    assert f.submit() == .Some(j(r##"{ "x": [
+        { "url": "http://b", "port": 80 }, { "url": "http://c", "port": 80 }
+    ] }"##))
+}
+
+test "an optional group is complete or left out" {
+    let f = one(r##"{
+        "type": "object",
+        "required": ["host"],
+        "properties": {
+            "host": { "type": "string" },
+            "port": { "type": "integer", "default": 80 }
+        }
+    }"##)
+    assert f.submit() == .Some(j("{}"))
+    enter(mut f, "/x/port", "81")
+    let (_, probs) = f.check()
+    assert probs.len() == 1 && probs[0].path == "/x/host"
+    enter(mut f, "/x/host", "here")
+    assert f.submit() == .Some(j(r##"{ "x": { "host": "here", "port": 81 } }"##))
+}
+
+test "json text is checked against its schema" {
+    let f = schema_form.Form.new(j(r##"{
+        "type": "object",
+        "properties": { "size": { "$ref": "#/$defs/size" } },
+        "$defs": { "size": { "allOf": [{ "type": "array", "items": { "type": "integer" } }] } }
+    }"##))
+    enter(mut f, "/size", "[1, 2")
+    assert f.check().1[0].message.starts_with("Enter valid JSON: ")
+    enter(mut f, "/size", "[1, \"2\"]")
+    let (_, problems) = f.check()
+    assert problems.len() == 1
+    assert problems[0].path == "/size"
+    assert problems[0].message == "The schema says about /1: the value is not of type \"integer\"."
+    enter(mut f, "/size", "[1, 2]")
+    assert f.submit() == .Some(j(r##"{ "size": [1, 2] }"##))
+}
+
+test "the schema has the last word" {
+    let pattern = r##"{ "type": "string", "pattern": "^[a-z]+$" }"##
+    assert said(pattern, "A1") == "The schema says: the value does not match \"^[a-z]+$\"."
+    assert said(pattern, "a") == ""
+    // A schema that cannot be compiled still gives a form with field-level checks.
+    let broken = r##"{ "type": "string", "pattern": "(", "maxLength": 1 }"##
+    assert said(broken, "a") == ""
+    assert said(broken, "ab") != ""
+}
+
+test "a schema need not be an object" {
+    let f = schema_form.Form.new(j(r##"{ "type": "integer", "title": "Count" }"##))
+    assert f.check().1[0].label == "Count"
+    enter(mut f, "", "3")
+    assert f.submit() == .Some(j("3"))
+}
+
+test "problems show once a field was changed or a submit failed" {
+    let f = schema_form.Form.new(j(r##"{
+        "type": "object",
+        "required": ["a", "b"],
+        "properties": { "a": { "type": "integer" }, "b": { "type": "integer" } }
+    }"##))
+    let a = must_id(f, "/a")
+    let b = must_id(f, "/b")
+    enter(mut f, "/a", "x")
+    let nodes0: Vec<schema_form.Node> = match f.node().input {
+        .Group { nodes } => nodes
+        _ => { assert false; Vec.new() }
+    }
+    assert !f.shown(nodes0[0]) && !f.shown(nodes0[1])
+    f.leave(a)
+    f.leave(b)
+    let nodes1: Vec<schema_form.Node> = match f.node().input {
+        .Group { nodes } => nodes
+        _ => { assert false; Vec.new() }
+    }
+    assert f.shown(nodes1[0]) && !f.shown(nodes1[1])
+    assert f.submit().is_none()
+    let nodes2: Vec<schema_form.Node> = match f.node().input {
+        .Group { nodes } => nodes
+        _ => { assert false; Vec.new() }
+    }
+    assert f.shown(nodes2[0]) && f.shown(nodes2[1])
+}
+
+priv fn hint_of(s: str) -> str {
+    let f = one(s)
+    match f.field().kind {
+        .Group { fields } => fields[0].hint() ?? ""
+        _ => ""
+    }
+}
+
+test "hints and placeholders say what may be entered" {
+    assert hint_of(r##"{ "type": "string", "minLength": 1 }"##) == ""
+    assert hint_of(r##"{ "type": "string", "maxLength": 200, "format": "email" }"##) == "Email address · Up to 200 characters"
+    assert hint_of(r##"{ "type": "integer", "minimum": 1, "maximum": 10 }"##) == "Whole number · Between 1 and 10"
+    assert hint_of(r##"{ "type": "number", "maximum": 2.5 }"##) == "Number · At most 2.5"
+    assert hint_of(r##"{ "type": "array", "items": { "enum": ["a"] }, "minItems": 1, "maxItems": 1 }"##) == "Pick 1"
+    assert hint_of(r##"{ "type": "array", "items": {}, "minItems": 2 }"##) == "Give at least 2"
+
+    let email_f = one(r##"{ "type": "string", "format": "email" }"##)
+    let def_f = one(r##"{ "type": "string", "default": "hello" }"##)
+    if email_f.field().kind is .Group { fields } {
+        assert fields[0].placeholder() == .Some("name@example.com")
+    }
+    if def_f.field().kind is .Group { fields } {
+        assert fields[0].placeholder() == .Some("hello")
+    }
+}
+
+test "schema problems and field problems are shown together once" {
+    let schema = j(r##"{
+        "type": "object",
+        "required": ["a/b~c", "tags"],
+        "properties": {
+            "a/b~c": { "type": "integer" },
+            "tags": { "type": "array", "minItems": 1, "items": { "enum": ["a"] } },
+            "name": { "type": "string", "pattern": "^[a-z]+$" },
+            "step": { "type": "integer", "multipleOf": 2 },
+            "ids": { "type": "array", "items": { "type": "integer" }, "uniqueItems": true },
+            "raw": { "$ref": "#/$defs/size" }
+        },
+        "$defs": { "size": { "type": "integer" } }
+    }"##)
+    let f = schema_form.Form.with_value(
+        schema,
+        j(r##"{ "name": "A", "step": 3, "ids": [1, 1], "raw": false }"##),
+    )
+    enter(mut f, "/a~1b~0c", "not a number")
+    let (_, problems) = f.check()
+    let paths: Vec<str> = [p.path.clone() for p in problems]
+    paths.sort()
+    assert paths == ["/a~1b~0c", "/ids", "/name", "/raw", "/step", "/tags"]
+    assert problems[0].message == "Enter a whole number, e.g. 42."
+    assert problems[1].message == "Pick at least 1."
+}
+
+test "an invalid row does not hide the schema problem of the next row" {
+    let f = one(r##"{ "type": "array", "items": { "type": "integer", "multipleOf": 2 } }"##)
+    let list = must_id(f, "/x")
+    f.add_row(list)
+    f.add_row(list)
+    enter(mut f, "/x/1", "3")
+    let (_, problems) = f.check()
+    assert problems.len() == 2
+    assert problems[0].path == "/x/0"
+    assert problems[1].path == "/x/1"
+}
+
+test "empty optional groups stay out even with required children" {
+    let schema = j(r##"{
+        "type": "object",
+        "properties": {
+            "tls": {
+                "type": "object",
+                "required": ["enabled", "certs", "inner"],
+                "properties": {
+                    "enabled": { "type": "boolean" },
+                    "certs": { "type": "array", "items": { "type": "string" } },
+                    "inner": {
+                        "type": "object",
+                        "required": ["flags"],
+                        "properties": {
+                            "flags": { "type": "array", "items": { "enum": ["a"] } },
+                            "host": { "type": "string" }
+                        }
+                    }
+                }
+            }
+        }
+    }"##)
+    let f = schema_form.Form.new(schema)
+    assert f.submit() == .Some(j("{}"))
+    let enabled = must_id(f, "/tls/enabled")
+    f.toggle(enabled)
+    f.toggle(enabled)
+    assert f.submit() == .Some(j(r##"{
+        "tls": { "enabled": false, "certs": [], "inner": { "flags": [] } }
+    }"##))
+
+    let f2 = schema_form.Form.with_value(
+        schema,
+        j(r##"{ "tls": { "certs": ["one"], "inner": { "host": "here", "flags": ["a"] } } }"##),
+    )
+    f2.remove_row(must_id(f2, "/tls/certs/0"))
+    f2.pick(must_id(f2, "/tls/inner/flags"), 0)
+    let v2 = f2.check().0
+    assert v2.get_view("tls").is_some()
+    enter(mut f2, "/tls/inner/host", "")
+    assert f2.submit() == .Some(j("{}"))
+}
+
+test "only existing choices are picked and each at most once" {
+    let schema = j(r##"{
+        "type": "object",
+        "properties": {
+            "one": { "enum": ["a", "b"] },
+            "many": { "type": "array", "items": { "enum": ["a", "b", "c"] } }
+        }
+    }"##)
+    let f = schema_form.Form.with_value(schema, j(r##"{ "one": "a", "many": ["c", "a", "c"] }"##))
+    f.pick(must_id(f, "/one"), 2)
+    f.pick(must_id(f, "/many"), std.u64.MAX)
+    assert f.submit() == .Some(j(r##"{ "one": "a", "many": ["c", "a"] }"##))
+    f.pick(must_id(f, "/many"), 2)
+    assert f.submit() == .Some(j(r##"{ "one": "a", "many": ["a"] }"##))
+}
+
+test "floating bounds are rounded inwards" {
+    assert field_kind(r##"{ "type": "integer", "minimum": 0.0, "maximum": 10.0 }"##)
+        == .Integer { minimum: .Some(0), maximum: .Some(10) }
+    assert field_kind(r##"{ "type": "integer", "minimum": 0.5, "maximum": 3.9 }"##)
+        == .Integer { minimum: .Some(1), maximum: .Some(3) }
+    assert field_kind(r##"{ "type": "string", "minLength": 0.5, "maxLength": 3.9 }"##)
+        == .Text { min_length: .Some(1), max_length: .Some(3), format: .None }
+    match field_kind(r##"{ "type": "array", "items": { "enum": ["a"] }, "minItems": 0.5, "maxItems": 3.9 }"##) {
+        .Choices { min_items, max_items, .. } => assert min_items == .Some(1) && max_items == .Some(3)
+        _ => assert false
+    }
+    match field_kind(r##"{ "type": "array", "items": { "type": "string" }, "minItems": 0.5, "maxItems": 3.9 }"##) {
+        .List { min_items, max_items, .. } => assert min_items == .Some(1) && max_items == .Some(3)
+        _ => assert false
+    }
+    let negative = r##"{ "type": "integer", "minimum": -2.5, "maximum": -0.5 }"##
+    assert said(negative, "0") == "Enter a value between -2 and -1."
+}
+
+test "local references reuse fields and keep annotations at the use site" {
+    let schema = j(r##"{
+        "$ref": "#/$defs/form",
+        "$defs": {
+            "form": {
+                "required": ["home"],
+                "properties": {
+                    "home": { "$ref": "#/$defs/address", "title": "Home" },
+                    "work": { "$ref": "#/$defs/address", "default": { "zip": "123" } },
+                    "other": { "type": "array", "items": { "$ref": "#/$defs/address" } },
+                    "colors": { "type": "array", "items": { "$ref": "#/definitions/colors" } }
+                }
+            },
+            "address": {
+                "type": "object", "title": "Address", "description": "Where",
+                "required": ["zip"],
+                "properties": { "zip": { "$ref": "#/definitions/zip~1code~0" } }
+            }
+        },
+        "definitions": {
+            "zip/code~": { "type": "string", "pattern": "^[0-9]+$" },
+            "colors": { "enum": ["red", "green"] }
+        }
+    }"##)
+    let f = schema_form.Form.new(schema)
+    let fields: Vec<schema_form.Field> = match f.field().kind {
+        .Group { fields } => fields
+        _ => { assert false; Vec.new() }
+    }
+    assert fields[0].label == "Home"
+    assert fields[0].description == .Some("Where")
+    assert fields[1].label == "Address"
+    assert f.check().1[0].path == "/home/zip"
+
+    enter(mut f, "/home/zip", "bad")
+    assert f.check().1[0].message.starts_with("The schema says")
+    enter(mut f, "/home/zip", "012")
+    f.add_row(must_id(f, "/other"))
+    enter(mut f, "/other/0/zip", "345")
+    f.pick(must_id(f, "/colors"), 1)
+    assert f.submit() == .Some(j(r##"{
+        "home": { "zip": "012" }, "work": { "zip": "123" },
+        "other": [{ "zip": "345" }], "colors": ["green"]
+    }"##))
+}
+
+test "references stop at missing external and recursive targets" {
+    for raw in [
+        r##"{ "$ref": "#/definitions/missing" }"##,
+        r##"{ "$ref": "https://example.org/address.json" }"##,
+        r##"{ "$ref": "#" }"##,
+        r##"{
+            "$defs": { "a": { "$ref": "#/$defs/b" }, "b": { "$ref": "#/$defs/a" } },
+            "$ref": "#/$defs/a"
+        }"##,
+    ] {
+        let f = schema_form.Form.new(j(raw))
+        assert f.field().kind == .Json
+    }
+    let f = schema_form.Form.new(j(r##"{
+        "type": "object",
+        "properties": { "next": { "$ref": "#" }, "name": { "type": "string" } }
+    }"##))
+    assert f.id("/next/name").is_none()
+    enter(mut f, "/next", r##"{"name":"Ada"}"##)
+    assert f.submit() == .Some(j(r##"{ "next": { "name": "Ada" } }"##))
+}
+
+test "nullable fields accept blanks but still check what is entered" {
+    for raw in [
+        r##"{ "type": ["string", "null"], "minLength": 2 }"##,
+        r##"{ "anyOf": [{ "type": "null" }, { "type": "string", "minLength": 2 }] }"##,
+        r##"{ "oneOf": [{ "type": "string", "minLength": 2 }, { "type": "null" }] }"##,
+    ] {
+        assert field_kind(raw) == .Text { min_length: .Some(2), max_length: .None, format: .None }
+
+        let opt = one(raw)
+        assert opt.submit() == .Some(j("{}"))
+        enter(mut opt, "/x", "a")
+        assert opt.submit().is_none()
+        enter(mut opt, "/x", " ok ")
+        assert opt.submit() == .Some(j(r##"{ "x": "ok" }"##))
+        enter(mut opt, "/x", " ")
+        assert opt.submit() == .Some(j("{}"))
+
+        let req = one_required(raw)
+        assert req.submit() == .Some(j(r##"{ "x": null }"##))
+        enter(mut req, "/x", "a")
+        assert req.submit().is_none()
+        enter(mut req, "/x", " ok ")
+        assert req.submit() == .Some(j(r##"{ "x": "ok" }"##))
+        enter(mut req, "/x", " ")
+        assert req.submit() == .Some(j(r##"{ "x": null }"##))
+    }
+
+    // A sibling constraint can still disallow null.
+    let f = one_required(r##"{ "type": ["null", "integer"], "not": { "type": "null" } }"##)
+    assert f.submit().is_none()
+    assert f.check().1[0].message.starts_with("The schema says")
+}
+
+test "nullable groups choices switches and lists do not invent answers" {
+    let schema = j(r##"{
+        "$defs": { "color": { "enum": ["red", "green"] } },
+        "required": ["address", "color", "on", "tags", "rows"],
+        "properties": {
+            "address": {
+                "type": ["null", "object"], "required": ["street", "city"],
+                "properties": { "street": { "type": "string" }, "city": { "type": "string" } }
+            },
+            "color": { "anyOf": [{ "$ref": "#/$defs/color" }, { "type": "null" }] },
+            "on": { "type": ["boolean", "null"] },
+            "tags": { "type": ["array", "null"], "items": { "enum": ["x"] }, "minItems": 1 },
+            "rows": { "type": ["null", "array"], "items": { "type": ["integer", "null"] } }
+        }
+    }"##)
+    let f = schema_form.Form.new(schema)
+    let blank = j(r##"{ "address": null, "color": null, "on": null, "tags": null, "rows": null }"##)
+    assert f.submit() == .Some(blank.clone())
+
+    let color = must_id(f, "/color")
+    f.pick(color, 1)
+    assert f.check().0.get_view("color").map { move v => v.to_owned() } == .Some(j("\"green\""))
+    f.pick(color, 1)
+    assert f.submit() == .Some(blank)
+
+    enter(mut f, "/address/street", "Main")
+    assert f.check().1[0].path == "/address/city"
+    enter(mut f, "/address/city", "Berlin")
+    f.toggle(must_id(f, "/on"))
+    f.toggle(must_id(f, "/on"))
+    f.pick(must_id(f, "/tags"), 0)
+    f.add_row(must_id(f, "/rows"))
+    assert f.submit() == .Some(j(r##"{
+        "address": { "street": "Main", "city": "Berlin" }, "color": null,
+        "on": false, "tags": ["x"], "rows": [null]
+    }"##))
+}
+
+test "an explicit null overrides defaults even inside a group" {
+    let schema = j(r##"{
+        "type": ["object", "null"],
+        "properties": { "port": { "type": "integer", "default": 443 } }
+    }"##)
+    let f1 = schema_form.Form.new(schema)
+    assert f1.submit() == .Some(j(r##"{ "port": 443 }"##))
+
+    let f2 = schema_form.Form.with_value(schema, .Null)
+    assert f2.submit() == .Some(.Null)
+    enter(mut f2, "/port", "80")
+    assert f2.submit() == .Some(j(r##"{ "port": 80 }"##))
+}
+
+test "fields can start with an object and keep its other properties" {
+    let field = schema_form.Field {
+        name: "count"
+        label: "Count"
+        description: .None
+        required: true
+        nullable: false
+        default_value: .Some(j("3"))
+        kind: .Integer { minimum: .Some(1), maximum: .None }
+    }
+    let empty = schema_form.Form.from_fields([field.clone()])
+    assert empty.submit() == .Some(j(r##"{ "count": 3 }"##))
+
+    let value = j(r##"{ "count": 5, "extra": true }"##)
+    let f = schema_form.Form.from_fields_with_value([field], value)
+    assert f.submit() == .Some(value)
+    assert !f.take_changed()
+    enter(mut f, "/count", "0")
+    assert f.submit().is_none()
+    enter(mut f, "/count", "2")
+    assert f.submit() == .Some(j(r##"{ "count": 2, "extra": true }"##))
+}
+
+test "changes are observed once even before leaving a field" {
+    let f = schema_form.Form.new(j(r##"{
+        "required": ["pick"],
+        "properties": {
+            "x": { "type": "integer" }, "y": { "type": "string" },
+            "on": { "type": "boolean" }, "pick": { "enum": [1, 2] },
+            "rows": { "type": "array", "items": { "type": "string" } }
+        }
+    }"##))
+    let x = must_id(f, "/x")
+    let y = must_id(f, "/y")
+    let on = must_id(f, "/on")
+    let pick = must_id(f, "/pick")
+    let rows = must_id(f, "/rows")
+
+    assert f.submit().is_none()
+    assert f.text(x) == .Some("")
+    f.leave(x)
+    assert !f.take_changed()
+    assert f.set_text(x, "bad")
+    assert f.text(y) == .Some("")
+    assert f.take_changed()
+    assert !f.take_changed()
+    // Setting the same text does not mark changed.
+    assert f.set_text(x, "bad")
+    f.leave(x)
+    assert !f.take_changed()
+    f.toggle(on)
+    assert f.take_changed()
+    f.pick(pick, 0)
+    assert f.take_changed()
+    // Pressing required non-nullable single choice again is a no-op.
+    f.pick(pick, 0)
+    f.pick(pick, 5)
+    f.toggle(y)
+    f.add_row(x)
+    assert !f.take_changed()
+    f.add_row(rows)
+    assert f.take_changed()
+    let row = must_id(f, "/rows/0")
+    f.remove_row(row)
+    assert f.take_changed()
+    f.remove_row(row)
+    assert !f.take_changed()
+}
+
+test "summary names fields after a failed submit" {
+    let schema = j(r##"{
+        "type": "object",
+        "required": ["mail", "size"],
+        "properties": {
+            "mail": { "type": "string", "title": "Mail", "format": "email" },
+            "size": { "enum": ["small", "large"] }
+        }
+    }"##)
+    let f = schema_form.Form.new(schema)
+    assert f.summary().is_none()
+    assert f.submit().is_none()
+    assert f.summary() == .Some("Please check: Mail, size")
+
+    enter(mut f, "/mail", "me@example.com")
+    f.pick(must_id(f, "/size"), 1)
+    assert f.submit() == .Some(j(r##"{ "mail": "me@example.com", "size": "large" }"##))
+    assert f.summary().is_none()
+}
+
+test "nullable list keeps given empty list until cleared" {
+    let schema = j(r##"{
+        "type": "object",
+        "required": ["items"],
+        "properties": {
+            "items": { "type": ["array", "null"], "items": { "type": "string" } }
+        }
+    }"##)
+    let f = schema_form.Form.with_value(schema, j(r##"{ "items": [] }"##))
+    assert f.submit() == .Some(j(r##"{ "items": [] }"##))
+    f.add_row(must_id(f, "/items"))
+    f.remove_row(must_id(f, "/items/0"))
+    // Clearing a nullable list makes it blank (`null` because required).
+    assert f.submit() == .Some(j(r##"{ "items": null }"##))
+}
+
+test "percent-encoded local refs and whole-object schema rules work" {
+    let schema = j(r##"{
+        "type": "object",
+        "minProperties": 1,
+        "properties": {
+            "label": { "$ref": "#/$defs/my%20text" }
+        },
+        "$defs": {
+            "my text": { "type": "string", "title": "My Text", "minLength": 2 }
+        }
+    }"##)
+    let f = schema_form.Form.new(schema)
+    let (rf, rn) = f.root()
+    assert !rn.is_touched()
+    if rf.kind is .Group { fields } {
+        assert fields[0].label == "My Text"
+        assert !fields[0].needs_input()
+    } else {
+        assert false
+    }
+    // Submitting empty fails minProperties at root object; summary shows the whole-object message.
+    assert f.submit().is_none()
+    let sum = f.summary() ?? ""
+    assert sum.starts_with("Please check: The schema says:")
+    enter(mut f, "/label", "ok")
+    assert f.submit() == .Some(j(r##"{ "label": "ok" }"##))
+}
+
+test "nullable scalar root and draft 2020-12 keywords validate" {
+    let root_null = schema_form.Form.new(j(r##"{ "type": ["string", "null"] }"##))
+    assert root_null.submit() == .Some(.Null)
+    enter(mut root_null, "", "hi")
+    assert root_null.submit() == .Some(j(r##""hi""##))
+
+    let cond = schema_form.Form.new(j(r##"{
+        "type": "object",
+        "properties": {
+            "kind": { "enum": ["a", "b"] },
+            "val": { "type": "integer" }
+        },
+        "if": { "properties": { "kind": { "const": "a" } }, "required": ["kind"] },
+        "then": { "required": ["val"], "properties": { "val": { "exclusiveMinimum": 0 } } }
+    }"##))
+    cond.pick(must_id(cond, "/kind"), 0)
+    assert cond.submit().is_none()
+    enter(mut cond, "/val", "0")
+    assert cond.submit().is_none()
+    enter(mut cond, "/val", "1")
+    assert cond.submit() == .Some(j(r##"{ "kind": "a", "val": 1 }"##))
+}

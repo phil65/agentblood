@@ -1,0 +1,866 @@
+/// Unit tests for `excalidraw`: JSON parsing, bounds, deterministic rough geometry,
+/// hachure/cross-hatch fills, rendering, and validated SVG export.
+namespace excalidraw.excalidraw_tests
+
+priv fn approx(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol
+}
+
+priv fn perp_distance(p: excalidraw.Point, a: excalidraw.Point, b: excalidraw.Point) -> f64 {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let len = std.f64.hypot(dx, dy)
+    if len <= std.f64.EPSILON {
+        return 0.0
+    }
+    std.f64.abs((p.x - a.x) * dy - (p.y - a.y) * dx) / len
+}
+
+priv fn assert_valid_xml(doc: str) fails { xml.Error } {
+    let sc = xml.Scanner.new()
+    let bytes: [u8] = doc
+    sc.push(bytes)
+    sc.finish()
+    let saw_root = false
+    let depth: u64 = 0
+    loop {
+        match sc.next()? {
+            .Token { token } => {
+                if token.named(sc.buffer(), "svg") {
+                    saw_root = true
+                }
+                match token.kind {
+                    .StartTag => depth += 1
+                    .EndTag => {
+                        assert depth > 0
+                        depth -= 1
+                    }
+                    _ => {}
+                }
+            }
+            .NeedMore | .Eof => break
+        }
+    }
+    assert saw_root && depth == 0
+}
+
+// ---------------------------------------------------------------------------
+// JSON Parsing Tests
+// ---------------------------------------------------------------------------
+
+test "parse all element types and skip deleted or unknown elements" {
+    let json = """
+    {
+        "type": "excalidraw",
+        "version": 2,
+        "appState": {
+            "theme": "light",
+            "viewBackgroundColor": "#f8f9fa",
+            "scrollX": 12.5,
+            "scrollY": -4.0,
+            "zoom": { "value": 1.5 },
+            "gridSize": 20
+        },
+        "files": {
+            "file-1": {
+                "id": "file-1",
+                "mimeType": "image/png",
+                "dataURL": "data:image/png;base64,iVBORw0KGgo=",
+                "created": 1700000000
+            }
+        },
+        "elements": [
+            {
+                "id": "frame-1",
+                "type": "frame",
+                "name": "Main Frame",
+                "x": 0,
+                "y": 0,
+                "width": 500,
+                "height": 400,
+                "seed": 10
+            },
+            {
+                "id": "rect-1",
+                "type": "rectangle",
+                "x": 20,
+                "y": 30,
+                "width": 120,
+                "height": 80,
+                "angle": 0,
+                "strokeColor": "#1e1e1e",
+                "backgroundColor": "#a5d8ff",
+                "fillStyle": "hachure",
+                "strokeWidth": 2,
+                "strokeStyle": "solid",
+                "roundness": { "type": 3 },
+                "roughness": 1,
+                "opacity": 90,
+                "seed": 42,
+                "groupIds": ["g1"],
+                "frameId": "frame-1",
+                "boundElements": [
+                    { "id": "text-1", "type": "text" },
+                    { "id": "arrow-1", "type": "arrow" }
+                ]
+            },
+            {
+                "id": "deleted-1",
+                "type": "rectangle",
+                "x": 999,
+                "y": 999,
+                "width": 50,
+                "height": 50,
+                "isDeleted": true
+            },
+            {
+                "id": "ellipse-1",
+                "type": "ellipse",
+                "x": 220,
+                "y": 40,
+                "width": 100,
+                "height": 70,
+                "backgroundColor": "#ffc9c9",
+                "fillStyle": "cross-hatch",
+                "strokeStyle": "dashed",
+                "seed": 11
+            },
+            {
+                "id": "diamond-1",
+                "type": "diamond",
+                "x": 220,
+                "y": 160,
+                "width": 100,
+                "height": 100,
+                "backgroundColor": "#b2f2bb",
+                "fillStyle": "solid",
+                "strokeStyle": "dotted",
+                "roundness": { "type": 2 },
+                "seed": 12
+            },
+            {
+                "id": "line-1",
+                "type": "line",
+                "x": 10,
+                "y": 200,
+                "width": 80,
+                "height": 60,
+                "points": [[0, 0], [80, 0], [40, 60]],
+                "polygon": true,
+                "backgroundColor": "#ffec99",
+                "fillStyle": "hachure",
+                "seed": 13
+            },
+            {
+                "id": "arrow-1",
+                "type": "arrow",
+                "x": 140,
+                "y": 70,
+                "width": 80,
+                "height": 5,
+                "points": [[0, 0], [80, 5]],
+                "startBinding": { "elementId": "rect-1", "focus": 0.1, "gap": 4, "fixedPoint": [1.0, 0.5], "mode": "orbit" },
+                "endBinding": { "elementId": "ellipse-1", "focus": 0.0, "gap": 4, "mode": "inside" },
+                "startArrowhead": "dot",
+                "endArrowhead": "arrow",
+                "elbowed": false,
+                "seed": 14
+            },
+            {
+                "id": "free-1",
+                "type": "freedraw",
+                "x": 30,
+                "y": 300,
+                "width": 60,
+                "height": 20,
+                "points": [[0, 0], [20, 10], [40, 5], [60, 20]],
+                "pressures": [0.4, 0.8, 0.9, 0.3],
+                "simulatePressure": false,
+                "seed": 15
+            },
+            {
+                "id": "text-1",
+                "type": "text",
+                "x": 30,
+                "y": 55,
+                "width": 100,
+                "height": 30,
+                "text": "Hello <Excalidraw> & Co",
+                "fontSize": 18,
+                "fontFamily": 1,
+                "textAlign": "center",
+                "verticalAlign": "middle",
+                "containerId": "rect-1",
+                "lineHeight": 1.25,
+                "seed": 16
+            },
+            {
+                "id": "img-1",
+                "type": "image",
+                "x": 360,
+                "y": 240,
+                "width": 90,
+                "height": 60,
+                "fileId": "file-1",
+                "scale": [1, -1],
+                "crop": { "x": 0, "y": 0, "width": 90, "height": 60, "naturalWidth": 180, "naturalHeight": 120 },
+                "seed": 17
+            },
+            {
+                "id": "future-1",
+                "type": "unknownFutureWidget",
+                "x": 0,
+                "y": 0
+            }
+        ]
+    }
+    """
+
+    let scene = excalidraw.Scene.from_json(json) catch {
+        _ => {
+            assert false
+            excalidraw.Scene.new()
+        }
+    }
+    // 9 valid non-deleted elements (deleted-1 and future-1 skipped)
+    assert scene.len() == 9
+    assert scene.app_state.theme == .Light
+    assert scene.app_state.view_background_color == "#f8f9fa"
+    assert approx(scene.app_state.zoom, 1.5, 1e-6)
+    assert scene.app_state.grid_size == .Some(20.0)
+    assert scene.files.contains("file-1")
+
+    // Verify z-order preserved
+    assert scene.elements[0].id == "frame-1"
+    assert scene.elements[1].id == "rect-1"
+    assert scene.elements[2].id == "ellipse-1"
+    assert scene.elements[3].id == "diamond-1"
+    assert scene.elements[4].id == "line-1"
+    assert scene.elements[5].id == "arrow-1"
+    assert scene.elements[6].id == "free-1"
+    assert scene.elements[7].id == "text-1"
+    assert scene.elements[8].id == "img-1"
+
+    // Check Frame
+    let .Frame { name } = scene.elements[0].kind else {
+        assert false
+        return
+    }
+    assert name == .Some("Main Frame")
+
+    // Check Rectangle metadata
+    let rect = scene.elements[1]
+    assert rect.fill_style == .Hachure
+    assert rect.group_ids.len() == 1 && rect.group_ids[0] == "g1"
+    assert rect.frame_id == .Some("frame-1")
+    assert rect.bound_elements.len() == 2
+    assert rect.roundness is .Some(r) && r.kind == .AdaptiveRadius
+
+    // Check Arrow bindings & scene-space points
+    let .Arrow { points, start_binding, end_binding, start_arrowhead, end_arrowhead, .. } = scene.elements[5].kind else {
+        assert false
+        return
+    }
+    assert points.len() == 2
+    assert approx(points[0].x, 140.0, 1e-6) && approx(points[0].y, 70.0, 1e-6)
+    assert approx(points[1].x, 220.0, 1e-6) && approx(points[1].y, 75.0, 1e-6)
+    assert start_arrowhead == .Some(.Dot)
+    assert end_arrowhead == .Some(.Arrow)
+    let .Some(sb) = start_binding else {
+        assert false
+        return
+    }
+    assert sb.element_id == "rect-1" && sb.mode == .Orbit
+    let .Some(eb) = end_binding else {
+        assert false
+        return
+    }
+    assert eb.element_id == "ellipse-1" && eb.mode == .Inside
+
+    // Check Freedraw
+    let .Freedraw { points: fpts, pressures, simulate_pressure } = scene.elements[6].kind else {
+        assert false
+        return
+    }
+    assert fpts.len() == 4 && pressures.len() == 4 && !simulate_pressure
+
+    // Check Text
+    let .Text { text, font_family, text_align, vertical_align, container_id, .. } = scene.elements[7].kind else {
+        assert false
+        return
+    }
+    assert text == "Hello <Excalidraw> & Co"
+    assert font_family == .Virgil && text_align == .Center && vertical_align == .Middle
+    assert container_id == .Some("rect-1")
+
+    // Check Image
+    let .Image { file_id, scale_y, crop, .. } = scene.elements[8].kind else {
+        assert false
+        return
+    }
+    assert file_id == .Some("file-1") && approx(scale_y, -1.0, 1e-6) && crop.is_some()
+}
+
+test "parse invalid json and malformed roots return typed Error" {
+    let bad_json = try excalidraw.Scene.from_json("{not valid json")
+    assert bad_json.is_err()
+    if bad_json.err() is .Some(e) {
+        assert e.kind == .InvalidJson
+    }
+
+    let array_root = try excalidraw.Scene.from_json("[1, 2, 3]")
+    assert array_root.is_err()
+    if array_root.err() is .Some(e) {
+        assert e.kind == .InvalidRoot
+    }
+
+    let bad_elements = try excalidraw.Scene.from_json("{\"elements\": 42}")
+    assert bad_elements.is_err()
+    if bad_elements.err() is .Some(e) {
+        assert e.kind == .InvalidElements
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bounds Calculation Tests
+// ---------------------------------------------------------------------------
+
+test "scene bounds cover all elements and rotated shapes expand bounds" {
+    let empty = excalidraw.Scene.new()
+    assert empty.bounds().is_none()
+
+    let r1 = excalidraw.Element { id: "a", kind: .Rectangle, x: 10.0, y: 20.0, width: 100.0, height: 40.0 }
+    let b1 = r1.bounds()
+    assert approx(b1.min_x, 10.0, 1e-6) && approx(b1.max_x, 110.0, 1e-6)
+    assert approx(b1.min_y, 20.0, 1e-6) && approx(b1.max_y, 60.0, 1e-6)
+
+    // Rotating a 100x40 rect by 90 degrees swaps width & height around its center (60, 40)
+    let r2 = excalidraw.Element {
+        id: "b"
+        kind: .Rectangle
+        x: 10.0
+        y: 20.0
+        width: 100.0
+        height: 40.0
+        angle: std.f64.HALF_PI
+    }
+    let b2 = r2.bounds()
+    assert approx(b2.width(), 40.0, 1e-6)
+    assert approx(b2.height(), 100.0, 1e-6)
+    assert approx(b2.center().x, 60.0, 1e-6)
+    assert approx(b2.center().y, 40.0, 1e-6)
+
+    let scene = excalidraw.Scene { elements: [r1, r2] }
+    let .Some(sb) = scene.bounds() else {
+        assert false
+        return
+    }
+    assert approx(sb.min_x, 10.0, 1e-6) && approx(sb.max_x, 110.0, 1e-6)
+    assert approx(sb.min_y, -10.0, 1e-6) && approx(sb.max_y, 90.0, 1e-6)
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic Rough Geometry Tests
+// ---------------------------------------------------------------------------
+
+test "identical seeds produce identical rough paths and different seeds diverge" {
+    let rect_a = excalidraw.Element { id: "r", kind: .Rectangle, x: 0.0, y: 0.0, width: 120.0, height: 80.0, seed: 42, roughness: 1.0 }
+    let rect_b = excalidraw.Element { id: "r", kind: .Rectangle, x: 0.0, y: 0.0, width: 120.0, height: 80.0, seed: 42, roughness: 1.0 }
+    let rect_c = excalidraw.Element { id: "r", kind: .Rectangle, x: 0.0, y: 0.0, width: 120.0, height: 80.0, seed: 99, roughness: 1.0 }
+
+    let da = excalidraw.render_element(rect_a)
+    let db = excalidraw.render_element(rect_b)
+    let dc = excalidraw.render_element(rect_c)
+
+    assert da.len() == 1 && db.len() == 1 && dc.len() == 1
+    assert da[0].strokes == db[0].strokes
+    assert da[0].strokes != dc[0].strokes
+
+    let ell_a = excalidraw.Element { id: "e", kind: .Ellipse, x: 0.0, y: 0.0, width: 120.0, height: 80.0, seed: 42, roughness: 1.0 }
+    let ell_b = excalidraw.Element { id: "e", kind: .Ellipse, x: 0.0, y: 0.0, width: 120.0, height: 80.0, seed: 42, roughness: 1.0 }
+    assert excalidraw.render_element(ell_a)[0].strokes == excalidraw.render_element(ell_b)[0].strokes
+}
+
+test "rough rectangle outline has double-stroke cubics and zero roughness is straight" {
+    let rough_rect = excalidraw.Element { id: "r", kind: .Rectangle, x: 0.0, y: 0.0, width: 100.0, height: 50.0, seed: 7, roughness: 1.0 }
+    let d = excalidraw.render_element(rough_rect)[0]
+    let outline = d.strokes[0]
+
+    let moves: u64 = 0
+    let cubics: u64 = 0
+    let cur = excalidraw.Point.zero()
+    let max_bow = 0.0
+    for op in outline.ops {
+        match op {
+            .MoveTo { x, y } => {
+                moves += 1
+                cur = excalidraw.Point.new(x, y)
+            }
+            .LineTo { x, y } => cur = excalidraw.Point.new(x, y)
+            .CubicTo { c1x, c1y, x, y, .. } => {
+                cubics += 1
+                let dev = perp_distance(excalidraw.Point.new(c1x, c1y), cur, excalidraw.Point.new(x, y))
+                max_bow = std.f64.max(max_bow, dev)
+                cur = excalidraw.Point.new(x, y)
+            }
+            _ => {}
+        }
+    }
+    // 4 edges * 2 strokes = 8 MoveTos & 8 CubicTos
+    assert moves == 8 && cubics == 8
+    assert max_bow > 0.2
+
+    // Zero roughness must produce straight unbowed segments
+    let straight_rect = excalidraw.Element { id: "s", kind: .Rectangle, x: 0.0, y: 0.0, width: 100.0, height: 50.0, seed: 3, roughness: 0.0 }
+    let ds = excalidraw.render_element(straight_rect)[0]
+    let sc = excalidraw.Point.zero()
+    let s_max_bow = 0.0
+    for op in ds.strokes[0].ops {
+        match op {
+            .MoveTo { x, y } | .LineTo { x, y } => sc = excalidraw.Point.new(x, y)
+            .CubicTo { c1x, c1y, x, y, .. } => {
+                let dev = perp_distance(excalidraw.Point.new(c1x, c1y), sc, excalidraw.Point.new(x, y))
+                s_max_bow = std.f64.max(s_max_bow, dev)
+                sc = excalidraw.Point.new(x, y)
+            }
+            _ => {}
+        }
+    }
+    assert s_max_bow < 1e-9
+}
+
+test "rough ellipse stays near ideal ellipse and has two passes" {
+    let w = 120.0
+    let h = 80.0
+    let ell = excalidraw.Element { id: "e", kind: .Ellipse, x: 0.0, y: 0.0, width: w, height: h, seed: 11, roughness: 1.0 }
+    let outline = excalidraw.render_element(ell)[0].strokes[0]
+    let moves: u64 = 0
+    for op in outline.ops {
+        if op is .MoveTo { .. } { moves += 1 }
+    }
+    assert moves >= 2
+
+    let cx = w / 2.0
+    let cy = h / 2.0
+    let rx = w / 2.0
+    let ry = h / 2.0
+    for p in outline.to_polygon() {
+        let nx = (p.x - cx) / rx
+        let ny = (p.y - cy) / ry
+        let v = std.f64.sqrt(nx * nx + ny * ny)
+        assert std.f64.abs(v - 1.0) < 0.2
+    }
+}
+
+test "arrowheads generate geometry for Arrow, Bar, Dot, Triangle, Diamond" {
+    let from = excalidraw.Point.new(0.0, 0.0)
+    let to = excalidraw.Point.new(100.0, 0.0)
+    let heads: Vec<excalidraw.Arrowhead> = [.Arrow, .Bar, .Dot, .Triangle, .Diamond]
+    for head in heads {
+        let p1 = excalidraw.rough_arrowhead(from, to, head, 2.0, 1.0, 77)
+        let p2 = excalidraw.rough_arrowhead(from, to, head, 2.0, 1.0, 77)
+        assert !p1.is_empty()
+        assert p1 == p2
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fill Pattern Tests (Solid, Hachure, CrossHatch, Zigzag)
+// ---------------------------------------------------------------------------
+
+test "hachure, cross-hatch, zigzag, and solid fill generation" {
+    let base_rect = excalidraw.Element {
+        id: "f"
+        kind: .Rectangle
+        x: 0.0
+        y: 0.0
+        width: 120.0
+        height: 80.0
+        background_color: "#a5d8ff"
+        seed: 55
+        roughness: 1.0
+    }
+
+    let solid_d = excalidraw.render_element(excalidraw.Element { fill_style: .Solid, ..base_rect.clone() })[0]
+    assert solid_d.fill_strokes.is_empty()
+    assert solid_d.fill_path.is_some()
+
+    let hachure_d = excalidraw.render_element(excalidraw.Element { fill_style: .Hachure, ..base_rect.clone() })[0]
+    let hachure_d2 = excalidraw.render_element(excalidraw.Element { fill_style: .Hachure, ..base_rect.clone() })[0]
+    assert hachure_d.fill_strokes.len() >= 5
+    assert hachure_d.fill_strokes == hachure_d2.fill_strokes
+
+    let cross_d = excalidraw.render_element(excalidraw.Element { fill_style: .CrossHatch, ..base_rect.clone() })[0]
+    assert cross_d.fill_strokes.len() > hachure_d.fill_strokes.len()
+
+    let zig_d = excalidraw.render_element(excalidraw.Element { fill_style: .Zigzag, ..base_rect })[0]
+    assert zig_d.fill_strokes.len() >= 4
+}
+
+// ---------------------------------------------------------------------------
+// Rendering Features: Dashed/Dotted, Bound Text, Arrow Holes, Frame Clips
+// ---------------------------------------------------------------------------
+
+test "dashed and dotted strokes subdivide paths into multiple segments" {
+    let solid = excalidraw.Element { id: "s", kind: .Rectangle, x: 0.0, y: 0.0, width: 100.0, height: 60.0, stroke_style: .Solid, seed: 5 }
+    let dashed = excalidraw.Element { id: "d", kind: .Rectangle, x: 0.0, y: 0.0, width: 100.0, height: 60.0, stroke_style: .Dashed, seed: 5 }
+    let dotted = excalidraw.Element { id: "t", kind: .Rectangle, x: 0.0, y: 0.0, width: 100.0, height: 60.0, stroke_style: .Dotted, seed: 5 }
+
+    let ds = excalidraw.render_element(solid)[0]
+    let dd = excalidraw.render_element(dashed)[0]
+    let dt = excalidraw.render_element(dotted)[0]
+
+    assert dd.strokes[0].len() > ds.strokes[0].len()
+    assert dt.strokes[0].len() > dd.strokes[0].len()
+}
+
+test "bound text inside container and arrow label hole clipping" {
+    let rect = excalidraw.Element {
+        id: "box"
+        kind: .Rectangle
+        x: 0.0
+        y: 0.0
+        width: 120.0
+        height: 80.0
+        bound_elements: [excalidraw.BoundElement { id: "lbl", kind: .Text }]
+    }
+    let label = excalidraw.Element {
+        id: "lbl"
+        kind: .Text { text: "A very long label that wraps inside box", font_size: 16.0, container_id: .Some("box") }
+        x: 0.0
+        y: 0.0
+        width: 0.0
+        height: 0.0
+    }
+    let arrow = excalidraw.Element {
+        id: "arr"
+        kind: .Arrow {
+            points: [excalidraw.Point.new(0.0, 200.0), excalidraw.Point.new(200.0, 200.0)]
+            end_arrowhead: .Some(.Arrow)
+        }
+        x: 0.0
+        y: 200.0
+        width: 200.0
+        height: 0.0
+        bound_elements: [excalidraw.BoundElement { id: "albl", kind: .Text }]
+    }
+    let arrow_lbl = excalidraw.Element {
+        id: "albl"
+        kind: .Text { text: "yes", font_size: 16.0, container_id: .Some("arr") }
+        x: 80.0
+        y: 190.0
+        width: 40.0
+        height: 20.0
+    }
+    let scene = excalidraw.Scene { elements: [rect, label, arrow, arrow_lbl] }
+    let drawables = excalidraw.render_scene(scene)
+
+    // Bound text on `box` got wrapped and centered inside `box`
+    let found_wrapped = false
+    let arrow_line_pieces: u64 = 0
+    for d in drawables {
+        if d.text is .Some(td) && td.text.contains("\n") && td.text_align == .Center {
+            found_wrapped = true
+        }
+        if d.shape == .Line {
+            arrow_line_pieces += 1
+        }
+    }
+    assert found_wrapped
+    // Arrow was split into 2 line segments around the label hole!
+    assert arrow_line_pieces == 2
+}
+
+// ---------------------------------------------------------------------------
+// SVG Export & Real `xml` + `svg` Parser/Renderer Validation
+// ---------------------------------------------------------------------------
+
+test "svg export produces valid XML and rasterizes cleanly with Blood svg package" {
+    let json = """
+    {
+        "type": "excalidraw",
+        "version": 2,
+        "appState": { "theme": "light", "viewBackgroundColor": "#ffffff" },
+        "elements": [
+            {
+                "id": "fr1",
+                "type": "frame",
+                "name": "Architecture <v1>",
+                "x": 0,
+                "y": 0,
+                "width": 360,
+                "height": 220,
+                "strokeColor": "#868e96",
+                "seed": 1
+            },
+            {
+                "id": "r1",
+                "type": "rectangle",
+                "x": 20,
+                "y": 40,
+                "width": 110,
+                "height": 70,
+                "strokeColor": "#1e1e1e",
+                "backgroundColor": "#a5d8ff",
+                "fillStyle": "hachure",
+                "roundness": { "type": 3 },
+                "frameId": "fr1",
+                "opacity": 85,
+                "seed": 42
+            },
+            {
+                "id": "e1",
+                "type": "ellipse",
+                "x": 210,
+                "y": 40,
+                "width": 110,
+                "height": 70,
+                "angle": 0.15,
+                "strokeColor": "#e03131",
+                "backgroundColor": "#ffc9c9",
+                "fillStyle": "cross-hatch",
+                "frameId": "fr1",
+                "seed": 43
+            },
+            {
+                "id": "d1",
+                "type": "diamond",
+                "x": 120,
+                "y": 130,
+                "width": 90,
+                "height": 70,
+                "strokeColor": "#2f9e44",
+                "backgroundColor": "#b2f2bb",
+                "fillStyle": "solid",
+                "frameId": "fr1",
+                "seed": 44
+            },
+            {
+                "id": "a1",
+                "type": "arrow",
+                "x": 130,
+                "y": 75,
+                "width": 80,
+                "height": 0,
+                "points": [[0, 0], [80, 0]],
+                "endArrowhead": "triangle",
+                "startArrowhead": "bar",
+                "strokeColor": "#1e1e1e",
+                "seed": 45
+            },
+            {
+                "id": "t1",
+                "type": "text",
+                "x": 30,
+                "y": 65,
+                "width": 90,
+                "height": 25,
+                "text": "A & B < C",
+                "fontSize": 16,
+                "textAlign": "center",
+                "verticalAlign": "middle",
+                "seed": 46
+            },
+            {
+                "id": "fd1",
+                "type": "freedraw",
+                "x": 25,
+                "y": 150,
+                "width": 60,
+                "height": 30,
+                "points": [[0, 0], [20, 15], [40, 5], [60, 30]],
+                "strokeColor": "#1971c2",
+                "seed": 47
+            }
+        ]
+    }
+    """
+
+    let scene = excalidraw.Scene.from_json(json) catch {
+        _ => {
+            assert false
+            excalidraw.Scene.new()
+        }
+    }
+    let out = excalidraw.to_svg(scene, excalidraw.SvgOptions {
+        padding: 12.0
+        embed_scene_json: .Some(json)
+    })
+
+    // Structural SVG assertions
+    assert out.starts_with("<svg xmlns=\"http://www.w3.org/2000/svg\"")
+    assert out.ends_with("</svg>")
+    assert out.contains("viewBox=")
+    assert out.contains("<clipPath id=\"frame-clip-0\">")
+    assert out.contains("clip-path=\"url(#frame-clip-0)\"")
+    assert out.contains("transform=\"rotate(")
+    assert out.contains("opacity=\"0.85\"")
+    assert out.contains("A &amp; B &lt; C")
+    assert out.contains("Architecture &lt;v1&gt;")
+    assert out.contains("<metadata id=\"excalidraw-scene\">")
+
+    // Validate well-formed XML via Blood's `xml.Scanner`
+    assert_valid_xml(out) catch { _ => assert false }
+
+    // Validate & rasterize with Blood's real `svg` parser/renderer!
+    let svg_bytes: [u8] = out
+    let vp = svg.probe_svg_viewport(svg_bytes, 0, 0) catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+    assert vp.width > 300 && vp.height > 200
+    let surf = svg.render(svg_bytes, 200, 120) catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+    assert surf.width == 200 && surf.height == 120
+}
+
+test "dark mode svg export transforms white background to #121212" {
+    assert excalidraw.dark_mode_hex("#ffffff") == "#121212"
+    let rect = excalidraw.Element { id: "r", kind: .Rectangle, x: 0.0, y: 0.0, width: 80.0, height: 40.0, stroke_color: "#1e1e1e" }
+    let scene = excalidraw.Scene { elements: [rect] }
+    let dark_svg = excalidraw.to_svg(scene, excalidraw.SvgOptions { dark_mode: true })
+    assert dark_svg.contains("fill=\"#121212\"")
+    assert_valid_xml(dark_svg) catch { _ => assert false }
+    let bytes: [u8] = dark_svg
+    let vp = svg.probe_svg_viewport(bytes, 0, 0) catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+    assert vp.width >= 80
+}
+
+test "rotated linear points in json normalize to scene coordinates" {
+    let json = """
+    {
+        "elements": [
+            {
+                "id": "rot-line",
+                "type": "line",
+                "x": 100,
+                "y": 50,
+                "width": 100,
+                "height": 0,
+                "angle": 1.5707963267948966,
+                "points": [[0, 0], [100, 0]]
+            }
+        ]
+    }
+    """
+    let scene = excalidraw.Scene.from_json(json) catch {
+        _ => {
+            assert false
+            excalidraw.Scene.new()
+        }
+    }
+    assert scene.len() == 1
+    let el = scene.elements[0]
+    // After 90 deg rotation around midpoint (150, 50), line runs from (150, 0) to (150, 100)
+    assert approx(el.angle, 0.0, 1e-9)
+    assert approx(el.x, 150.0, 1e-5)
+    assert approx(el.y, 0.0, 1e-5)
+    assert approx(el.height, 100.0, 1e-5)
+    let .Line { points, .. } = el.kind else {
+        assert false
+        return
+    }
+    assert approx(points[0].x, 150.0, 1e-5) && approx(points[0].y, 0.0, 1e-5)
+    assert approx(points[1].x, 150.0, 1e-5) && approx(points[1].y, 100.0, 1e-5)
+}
+
+test "rounded rectangle, rounded diamond, and curved line geometry" {
+    let r_adaptive = excalidraw.Roundness { kind: .AdaptiveRadius, value: .Some(16.0) }
+    assert approx(excalidraw.corner_radius(200.0, .Some(r_adaptive)), 16.0, 1e-6)
+    assert approx(excalidraw.corner_radius(40.0, .Some(r_adaptive)), 10.0, 1e-6)
+
+    let r_prop = excalidraw.Roundness { kind: .ProportionalRadius }
+    let rrect = excalidraw.Element {
+        id: "rr"
+        kind: .Rectangle
+        x: 0.0
+        y: 0.0
+        width: 100.0
+        height: 60.0
+        roundness: .Some(r_prop)
+        seed: 21
+    }
+    let rdiam = excalidraw.Element {
+        id: "rd"
+        kind: .Diamond
+        x: 0.0
+        y: 0.0
+        width: 100.0
+        height: 80.0
+        roundness: .Some(r_prop)
+        seed: 22
+    }
+    let curved = excalidraw.Element {
+        id: "cl"
+        kind: .Line {
+            points: [
+                excalidraw.Point.new(0.0, 0.0),
+                excalidraw.Point.new(50.0, 40.0),
+                excalidraw.Point.new(100.0, 0.0),
+            ]
+        }
+        roundness: .Some(r_prop)
+        seed: 23
+    }
+    assert !excalidraw.render_element(rrect)[0].strokes[0].is_empty()
+    assert !excalidraw.render_element(rdiam)[0].strokes[0].is_empty()
+    assert !excalidraw.render_element(curved)[0].strokes[0].is_empty()
+}
+
+test "color parsing handles hex, bare hex, named colors, transparent, and invalid inputs" {
+    let .Some(hex6) = excalidraw.Rgba.parse("#1e90ff") else {
+        assert false
+        return
+    }
+    assert approx(hex6.r, 30.0 / 255.0, 1e-6) && approx(hex6.g, 144.0 / 255.0, 1e-6) && approx(hex6.b, 1.0, 1e-6)
+    assert excalidraw.Rgba.parse("1e90ff") == .Some(hex6)
+    assert excalidraw.Rgba.parse("dodgerblue") == .Some(hex6)
+    assert excalidraw.Rgba.parse("#fa0").is_some()
+    assert excalidraw.Rgba.parse("#1e90ff80").is_some()
+    let .Some(tr) = excalidraw.Rgba.parse("transparent") else {
+        assert false
+        return
+    }
+    assert approx(tr.a, 0.0, 1e-6)
+    assert excalidraw.Rgba.parse("not-a-color").is_none()
+}
+
+test "text metrics and wrapping handle ascii, newlines, and wide characters" {
+    let wrapped = excalidraw.wrap_text("hello world from blood", 80.0, 20.0)
+    assert wrapped.contains("\n")
+    assert excalidraw.text_height("a\nb\nc", 20.0, 1.25) == 75.0
+    assert excalidraw.text_width("日本", 20.0) > excalidraw.text_width("ab", 20.0)
+}
+
+test "empty scene, single element export, transparent background, and image placeholder svg" {
+    let empty_svg = excalidraw.to_svg(excalidraw.Scene.new(), excalidraw.SvgOptions { include_background: false })
+    assert !empty_svg.contains("<rect")
+    assert_valid_xml(empty_svg) catch { _ => assert false }
+
+    let img_el = excalidraw.Element {
+        id: "img-missing"
+        kind: .Image { file_id: .Some("missing") }
+        x: 10.0
+        y: 10.0
+        width: 80.0
+        height: 50.0
+    }
+    let single_svg = excalidraw.element_to_svg(img_el)
+    assert single_svg.contains("image</text>")
+    assert_valid_xml(single_svg) catch { _ => assert false }
+
+    // Zero seed PRNG returns 0.0 cleanly and deterministically
+    let rng = excalidraw.RoughRng.new(0)
+    assert approx(rng.next(), 0.0, 1e-9)
+}

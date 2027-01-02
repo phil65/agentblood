@@ -1,0 +1,200 @@
+/// HTTP client and ETag disk cache for the models.dev catalog.
+namespace models_dev
+
+/// Where the catalog is.
+pub const URL: str = "https://models.dev/api.json"
+
+/// Maximum response body size (64 MiB; catalog is ~8 MB).
+priv const MAX_BYTES: u64 = 64 * 1024 * 1024
+
+/// Default cache lifetime: 24 hours.
+priv const DEFAULT_MAX_AGE_SECS: i64 = 24 * 60 * 60
+
+/// Default HTTP request timeout: 20 seconds.
+priv const DEFAULT_TIMEOUT_SECS: i64 = 20
+
+/// Why there is no catalog.
+@derive(std.Eq)
+pub enum Error {
+    /// The server can't be reached, or stopped in between.
+    Http { message: str }
+    /// The server answered with an unexpected HTTP status.
+    Status { status: u16 }
+    /// What came is not a valid catalog.
+    Json { message: str }
+}
+
+/// Human-readable description of the error.
+pub fn Error.describe(e: Error) -> str {
+    match e {
+        .Http { message } => "can't load the model catalog: $message"
+        .Status { status } => "can't load the model catalog: HTTP $status"
+        .Json { message } => "can't read the model catalog: $message"
+    }
+}
+
+impl std.Show for Error {
+    fn show(x: Error, mut s: str) {
+        s.push(x.describe())
+    }
+}
+
+/// Loads the catalog and keeps a copy of it on disk.
+pub struct Client {
+    priv url: str
+    priv cache_dir: str
+    priv max_age: std.time.Duration
+    priv timeout: std.time.Duration
+}
+
+/// A client that keeps its copy in `cache_dir`, which is created if needed.
+pub fn Client.new(cache_dir: str) -> Client {
+    Client {
+        url: URL.clone()
+        cache_dir: cache_dir.clone()
+        max_age: std.time.seconds(DEFAULT_MAX_AGE_SECS)
+        timeout: std.time.seconds(DEFAULT_TIMEOUT_SECS)
+    }
+}
+
+/// Load the catalog from somewhere else.
+pub fn Client.with_url(c: Client, url: str) -> Client {
+    Client { url: url.clone(), cache_dir: c.cache_dir.clone(), max_age: c.max_age, timeout: c.timeout }
+}
+
+/// How old the copy can get before the server is asked again. One day if not set.
+pub fn Client.with_max_age(c: Client, max_age: std.time.Duration) -> Client {
+    Client { url: c.url.clone(), cache_dir: c.cache_dir.clone(), max_age, timeout: c.timeout }
+}
+
+/// How long the server has to answer. 20 seconds if not set.
+pub fn Client.with_timeout(c: Client, timeout: std.time.Duration) -> Client {
+    Client { url: c.url.clone(), cache_dir: c.cache_dir.clone(), max_age: c.max_age, timeout }
+}
+
+/// The cached copy if it is recent, else the catalog of now. It is only sent if it has changed.
+/// If the server can't be reached, an old copy is returned with `is_outdated() == true`.
+pub fn Client.load(c: Client) -> Catalog needs { http.Client, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let .Some((etag, copy)) = read_cache(c) else {
+        let .Some(fresh) = fetch(c, .None)? else {
+            fail Error.Status { status: 304u16 }
+        }
+        return fresh
+    }
+    if is_recent(c) {
+        return copy
+    }
+    let fetched: Result<Option<Catalog>, Error> = try fetch(c, .Some(etag))
+    match fetched {
+        .Ok(.Some(fresh)) => fresh
+        .Ok(.None) => copy
+        .Err(_) => {
+            copy.outdated = true
+            copy
+        }
+    }
+}
+
+/// Cache file path: ETag in the first line, then the JSON body.
+priv fn copy_path(c: Client) -> str {
+    std.path.join(c.cache_dir, "models-dev.txt")
+}
+
+priv fn read_cache(c: Client) -> Option<(str, Catalog)> needs { std.sys.Fs } {
+    let bytes: Option<Vec<u8>> = try std.sys.Fs.read(copy_path(c))
+    let .Some(raw) = bytes else { return .None }
+    let nl: Option<u64> = find_newline(raw)
+    let .Some(end) = nl else { return .None }
+    let etag_res: Option<str> = try std.text.from_utf8_slice(raw.view_of()[0..end])
+    let .Some(etag) = etag_res else { return .None }
+    let json_start = end + 1
+    let cat_res: Option<Catalog> = try Catalog.from_json_bytes(raw.view_of()[json_start..raw.len()])
+    let .Some(catalog) = cat_res else { return .None }
+    .Some((etag, catalog))
+}
+
+priv fn find_newline(bytes: Vec<u8>) -> Option<u64> {
+    for i in 0..bytes.len() {
+        if bytes[i] == 10u8 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn is_recent(c: Client) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let st_opt: Option<std.sys.Stat> = try std.sys.Fs.stat(copy_path(c))
+    let .Some(st) = st_opt else { return false }
+    let now = std.sys.Clock.wall()
+    let age = std.time.between(st.modified, now)
+    // A time in the future is not recent.
+    age.ns >= 0 && age.ns < c.max_age.ns
+}
+
+/// `.None` if the server still has the version `etag` (HTTP 304).
+priv fn fetch(c: Client, etag: Option<str>) -> Option<Catalog> needs { http.Client, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let timeout_ms: u64 = if c.timeout.ns <= 0 { 1u64 } else { (c.timeout.ns / 1_000_000).to_u64() }
+    let timeout_ms_eff: u64 = if timeout_ms == 0u64 { 1u64 } else { timeout_ms }
+    let req = http.ClientRequest.get(c.url)
+        .with_max_response_bytes(MAX_BYTES)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: timeout_ms_eff
+            headers_ms: timeout_ms_eff
+            total_ms: timeout_ms_eff
+            idle_ms: timeout_ms_eff
+        })
+    if etag is .Some(tag) {
+        if !tag.is_empty() {
+            req = try {
+                req.with_header("If-None-Match", tag)?
+            } catch {
+                _ => fail Error.Http { message: "invalid If-None-Match header" }
+            }
+        }
+    }
+    let resp = try {
+        http.Client.execute(req)?
+    } catch {
+        e => fail Error.Http { message: e.describe() }
+    }
+    match resp.status {
+        200u16 => ()
+        304u16 => {
+            let _ = touch_cache(c)
+            return .None
+        }
+        status => fail Error.Status { status }
+    }
+    let resp_etag = resp.header("etag") ?? ""
+    let catalog = Catalog.from_json_bytes(resp.bytes())?
+    // Without a copy it works too, only slower the next time.
+    let _ = keep_cache(c, resp_etag, resp.bytes())
+    .Some(catalog)
+}
+
+priv fn touch_cache(c: Client) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    try {
+        std.sys.Fs.set_times(copy_path(c), .Omit, .At { value: now })?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn keep_cache(c: Client, etag: str, body: [u8]) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        std.sys.Fs.make_dir_all(c.cache_dir)?
+        let buf = std.bytes.Bytes.with_capacity(etag.len() + 1 + body.len)
+        buf.push_str(etag)
+        buf.push_byte(10u8)
+        buf.push_bytes(body)
+        let path = copy_path(c)
+        std.sys.Fs.write_atomic(path, buf.view_of())?
+        let now = std.sys.Clock.wall()
+        std.sys.Fs.set_times(path, .Omit, .At { value: now })?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}

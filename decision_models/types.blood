@@ -1,0 +1,640 @@
+/// Core protocol types, error definitions, request/response builders, and shared JSON codec helpers
+/// for decision models.
+namespace decision_models
+
+/// An extension that can be forwarded without interpreting its fields.
+@derive(std.Eq, std.Show)
+pub struct Unknown {
+    pub kind: str
+    pub fields: std.OrderedMap<str, std.json.Value> = std.OrderedMap.new()
+}
+
+/// Constructs an `Unknown` extension with the given wire `"type"` tag and no extra fields.
+pub fn Unknown.new(kind: str) -> Unknown {
+    Unknown { kind: kind.clone() }
+}
+
+/// Adds or replaces an extension field on `u`.
+pub fn Unknown.with_field(move u: Unknown, key: str, move value: std.json.Value) -> Unknown {
+    u.fields.insert(key.clone(), move value)
+    u
+}
+
+/// Media category for an inline base64 asset.
+@derive(std.Copy, std.Eq, std.Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum AssetType {
+    Image,
+    Document,
+}
+
+/// Encoded file format for an inline base64 asset.
+@derive(std.Copy, std.Eq, std.Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Format {
+    Png,
+    Jpg,
+    Jpeg,
+    Webp,
+    Pdf,
+}
+
+/// A base64-encoded media attachment referenced by name in a [[Request]].
+@derive(std.Eq, std.Show, std.Json)
+pub struct Asset {
+    @std.Json(rename: "type", omit_empty)
+    pub kind: Option<AssetType> = .None
+    pub format: Format
+    pub data_base64: str
+}
+
+/// A decision-model request containing a state, named questions, and optional assets and metadata.
+@derive(std.Eq, std.Show)
+pub struct Request {
+    pub model: Option<str> = .None
+    /// Text, a JSON object, or a sequence of text and media parts. May be omitted for assets alone.
+    pub state: Option<std.json.Value> = .None
+    pub questions: std.OrderedMap<str, Question> = std.OrderedMap.new()
+    pub assets: Option<std.OrderedMap<str, Asset>> = .None
+    pub reference_date: Option<str> = .None
+    pub provider: Option<std.OrderedMap<str, std.json.Value>> = .None
+    pub session_id: Option<str> = .None
+    pub trace: Option<std.OrderedMap<str, std.json.Value>> = .None
+    pub user: Option<str> = .None
+    pub extra: std.OrderedMap<str, std.json.Value> = std.OrderedMap.new()
+}
+
+/// Constructs an empty request with no state or questions.
+pub fn Request.empty() -> Request {
+    Request {}
+}
+
+/// Constructs a request whose `state` is plain text.
+pub fn Request.new(state: str) -> Request {
+    Request { state: .Some(.Str { value: state.clone() }) }
+}
+
+/// Constructs a request whose `state` is an arbitrary JSON value (object, array of parts, etc.).
+pub fn Request.from_value(move state: std.json.Value) -> Request {
+    Request { state: .Some(move state) }
+}
+
+/// Adds or replaces a named question on `req`.
+pub fn Request.with_question(move req: Request, name: str, move question: Question) -> Request {
+    req.questions.insert(name.clone(), move question)
+    req
+}
+
+/// Sets the model identifier on `req`, overriding any client default.
+pub fn Request.with_model(move req: Request, model: str) -> Request {
+    req.model = .Some(model.clone())
+    req
+}
+
+/// Adds or replaces a named media asset on `req`.
+pub fn Request.with_asset(move req: Request, name: str, move asset: Asset) -> Request {
+    let assets: std.OrderedMap<str, Asset> = match move req.assets {
+        .Some(existing) => move existing
+        .None => std.OrderedMap.new()
+    }
+    assets.insert(name.clone(), move asset)
+    req.assets = .Some(move assets)
+    req
+}
+
+/// Sets the ISO `YYYY-MM-DD` reference date on `req`.
+pub fn Request.with_reference_date(move req: Request, reference_date: str) -> Request {
+    req.reference_date = .Some(reference_date.clone())
+    req
+}
+
+/// Sets provider-specific routing options on `req`.
+pub fn Request.with_provider(move req: Request, move provider: std.OrderedMap<str, std.json.Value>) -> Request {
+    req.provider = .Some(move provider)
+    req
+}
+
+/// Sets the session identifier on `req`.
+pub fn Request.with_session_id(move req: Request, session_id: str) -> Request {
+    req.session_id = .Some(session_id.clone())
+    req
+}
+
+/// Sets tracing metadata on `req`.
+pub fn Request.with_trace(move req: Request, move trace: std.OrderedMap<str, std.json.Value>) -> Request {
+    req.trace = .Some(move trace)
+    req
+}
+
+/// Sets the end-user identifier on `req`.
+pub fn Request.with_user(move req: Request, user: str) -> Request {
+    req.user = .Some(user.clone())
+    req
+}
+
+/// Adds or replaces an unmodeled top-level field on `req`.
+pub fn Request.with_extra(move req: Request, key: str, move value: std.json.Value) -> Request {
+    req.extra.insert(key.clone(), move value)
+    req
+}
+
+/// Token and cost accounting reported by a backend.
+@derive(std.Eq, std.Show)
+pub struct Usage {
+    pub input_tokens: Option<u64> = .None
+    pub output_tokens: Option<u64> = .None
+    /// USD charged by the backend, if reported.
+    pub cost: Option<f64> = .None
+    pub state_tokens: Option<u64> = .None
+    pub image_tokens: Option<u64> = .None
+    pub schema_tokens: Option<u64> = .None
+    pub passes: Option<u64> = .None
+    pub extra: std.OrderedMap<str, std.json.Value> = std.OrderedMap.new()
+}
+
+/// A decision-model response containing typed answers keyed by question name.
+@derive(std.Eq, std.Show)
+pub struct Response {
+    pub model: str = ""
+    pub answers: std.OrderedMap<str, Answer> = std.OrderedMap.new()
+    pub usage: Option<Usage> = .None
+    pub id: Option<str> = .None
+    pub provider: Option<str> = .None
+    pub truncated: Option<bool> = .None
+    pub state_text: Option<str> = .None
+    pub annotations: Option<Vec<std.json.Value>> = .None
+    pub extra: std.OrderedMap<str, std.json.Value> = std.OrderedMap.new()
+}
+
+/// Metadata describing a decision model discovered from a backend.
+@derive(std.Eq, std.Show)
+pub struct ModelInfo {
+    pub id: str
+    pub name: Option<str> = .None
+    pub context_length: Option<u64> = .None
+    pub input_modalities: Vec<str> = []
+    pub judgments: bool = false
+    pub values: bool = false
+    /// OpenRouter prices are decimal strings per token or request.
+    pub pricing: std.OrderedMap<str, std.json.Value> = std.OrderedMap.new()
+}
+
+/// Typed failure returned by decision-model clients and providers.
+@derive(std.Eq)
+pub enum Error {
+    Unsupported { name: str, accepted_question_types: Vec<str> }
+    InvalidRequest { message: str }
+    InvalidResponse { message: str }
+    Http { status: u16, message: str, accepted_question_types: Vec<str> }
+    RateLimited { message: str }
+    Transport { message: str }
+    MissingConfig { name: str }
+}
+
+impl std.Show for Error {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Unsupported { name, accepted_question_types } => {
+                s.push("unsupported question \"")
+                s.push(name)
+                s.push("\", accepted types: [")
+                s.push(std.text.join(accepted_question_types, ", "))
+                s.push("]")
+            }
+            .InvalidRequest { message } => {
+                s.push("invalid request: ")
+                s.push(message)
+            }
+            .InvalidResponse { message } => {
+                s.push("invalid response: ")
+                s.push(message)
+            }
+            .Http { status, message, .. } => {
+                s.push("HTTP ")
+                std.text.push_u64(mut s, status.to_u64())
+                s.push(": ")
+                s.push(message)
+            }
+            .RateLimited { message } => {
+                s.push("HTTP 429: ")
+                s.push(message)
+            }
+            .Transport { message } => {
+                s.push("transport error: ")
+                s.push(message)
+            }
+            .MissingConfig { name } => {
+                s.push("missing configuration: ")
+                s.push(name)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared JSON codec helpers (package-private)
+// ---------------------------------------------------------------------------
+
+priv fn json_absent(expected: str) -> std.json.Bad {
+    std.json.Bad { at: 0, field: .None, expected: expected.clone(), found: .Missing }
+}
+
+priv fn json_bad(at: u64, field: Option<str>, expected: str, found: std.json.Token) -> std.json.Bad {
+    std.json.Bad { at, field: field.clone(), expected: expected.clone(), found }
+}
+
+priv fn json_token_of(v: std.json.Value) -> std.json.Token {
+    match v {
+        .Null => .Null
+        .Bool { value } => if value { .True } else { .False }
+        .Number { .. } => .Number
+        .Str { .. } => .Str
+        .List { .. } => .OpenList
+        .Object { .. } => .Open
+    }
+}
+
+priv fn json_decode_value_at(bytes: [u8], mut at: u64, depth: u64) -> (u64, std.json.Value) fails { std.json.Bad } {
+    let start = std.json.skip_ws(bytes, at)
+    let val: std.json.Value = std.Json.from_json_at(bytes, mut at, depth)?
+    (start, move val)
+}
+
+priv fn json_expect_object(v: std.json.Value, at: u64, field: Option<str>, expected: str) -> Vec<(str, std.json.Value)> fails { std.json.Bad } {
+    match v {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            let out: Vec<(str, std.json.Value)> = Vec.with_capacity(n)
+            for i in 0..n {
+                out.push((keys.get(i).clone(), values.get(i).clone()))
+            }
+            out
+        }
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } =>
+            fail json_bad(at, field, expected, json_token_of(v))
+    }
+}
+
+priv fn json_expect_str(v: std.json.Value, at: u64, field: Option<str>) -> str fails { std.json.Bad } {
+    match v {
+        .Str { value } => value.clone()
+        .Null | .Bool { .. } | .Number { .. } | .List { .. } | .Object { .. } =>
+            fail json_bad(at, field, "str", json_token_of(v))
+    }
+}
+
+priv fn json_expect_bool(v: std.json.Value, at: u64, field: Option<str>) -> bool fails { std.json.Bad } {
+    match v {
+        .Bool { value } => value
+        .Null | .Number { .. } | .Str { .. } | .List { .. } | .Object { .. } =>
+            fail json_bad(at, field, "bool", json_token_of(v))
+    }
+}
+
+priv fn json_expect_f64(v: std.json.Value, at: u64, field: Option<str>) -> f64 fails { std.json.Bad } {
+    if v.as_f64() is .Some(n) { return n }
+    fail json_bad(at, field, "f64", json_token_of(v))
+}
+
+priv fn json_expect_u64(v: std.json.Value, at: u64, field: Option<str>) -> u64 fails { std.json.Bad } {
+    if v.as_u64() is .Some(n) { return n }
+    fail json_bad(at, field, "u64", json_token_of(v))
+}
+
+priv fn json_expect_u32(v: std.json.Value, at: u64, field: Option<str>) -> u32 fails { std.json.Bad } {
+    if v.as_u64() is .Some(n) && n <= std.u32.MAX.to_u64() {
+        return n.to_u32()
+    }
+    fail json_bad(at, field, "u32", json_token_of(v))
+}
+
+priv fn json_expect_list(v: std.json.Value, at: u64, field: Option<str>) -> Vec<std.json.Value> fails { std.json.Bad } {
+    match v {
+        .List { items } => {
+            let out: Vec<std.json.Value> = Vec.with_capacity(items.len())
+            for i in 0..items.len() {
+                out.push(items.get(i).clone())
+            }
+            out
+        }
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } =>
+            fail json_bad(at, field, "array", json_token_of(v))
+    }
+}
+
+priv fn json_expect_str_vec(v: std.json.Value, at: u64, field: Option<str>) -> Vec<str> fails { std.json.Bad } {
+    let items = json_expect_list(v, at, field)?
+    let out: Vec<str> = Vec.with_capacity(items.len())
+    for item in items {
+        out.push(json_expect_str(item, at, field)?)
+    }
+    out
+}
+
+priv fn json_expect_f64_vec(v: std.json.Value, at: u64, field: Option<str>) -> Vec<f64> fails { std.json.Bad } {
+    let items = json_expect_list(v, at, field)?
+    let out: Vec<f64> = Vec.with_capacity(items.len())
+    for item in items {
+        out.push(json_expect_f64(item, at, field)?)
+    }
+    out
+}
+
+priv fn json_expect_fields_map(v: std.json.Value, at: u64, field: Option<str>) -> std.OrderedMap<str, std.json.Value> fails { std.json.Bad } {
+    let entries = json_expect_object(v, at, field, "object")?
+    let out: std.OrderedMap<str, std.json.Value> = std.OrderedMap.with_capacity(entries.len())
+    for e in entries {
+        out.insert(e.0.clone(), e.1.clone())
+    }
+    out
+}
+
+priv fn json_expect_span(v: std.json.Value, at: u64, field: Option<str>) -> Span fails { std.json.Bad } {
+    let items = json_expect_list(v, at, field)?
+    if items.len() != 2 {
+        fail json_bad(at, field, "Span", .OpenList)
+    }
+    let start = json_expect_u64(items[0], at, field)?
+    let end = json_expect_u64(items[1], at, field)?
+    Span { start, end }
+}
+
+priv fn json_decode_nested<T: std.Json>(v: std.json.Value, at: u64, field: Option<str>) -> T fails { std.json.Bad } {
+    let raw = v.encode()
+    try {
+        std.json.decode<T>(raw)?
+    } catch {
+        std.json.Bad { expected, found, .. } => fail json_bad(at, field, expected, found)
+    }
+}
+
+priv fn writer_fields(mut w: std.json.Writer, fields: std.OrderedMap<str, std.json.Value>) {
+    for i in 0..fields.len() {
+        let .Some(k) = fields.key_view_at(i) else { continue }
+        let .Some(v) = fields.value_view_at(i) else { continue }
+        w.field(k.to_owned(), v.to_owned())
+    }
+}
+
+priv fn writer_finish_into(move w: std.json.Writer, mut out: [u8], mut at: u64) {
+    let text = w.finish()
+    std.json.put(mut out, mut at, text)
+}
+
+priv fn unknown_from_entries(entries: Vec<(str, std.json.Value)>, at: u64) -> Unknown fails { std.json.Bad } {
+    let kind: Option<str> = .None
+    let fields: std.OrderedMap<str, std.json.Value> = std.OrderedMap.new()
+    for e in entries {
+        if e.0 == "type" {
+            kind = .Some(json_expect_str(e.1, at, .Some("type"))?)
+        } else {
+            fields.insert(e.0.clone(), e.1.clone())
+        }
+    }
+    let .Some(tag) = kind else {
+        fail json_bad(at, .Some("type"), "str", .Missing)
+    }
+    Unknown { kind: tag, fields }
+}
+
+priv fn writer_unknown(mut w: std.json.Writer, u: Unknown) {
+    w.begin_object()
+    w.field_str("type", u.kind)
+    writer_fields(mut w, u.fields)
+    w.end_object()
+}
+
+// ---------------------------------------------------------------------------
+// std.Json implementations for core types
+// ---------------------------------------------------------------------------
+
+impl std.Json for Unknown {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w = std.json.Writer.new()
+        writer_unknown(mut w, x)
+        writer_finish_into(move w, mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let (start, val) = json_decode_value_at(bytes, mut at, depth)?
+        let entries = json_expect_object(val, start, .None, "Unknown")?
+        unknown_from_entries(entries, start)?
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail json_absent("Unknown")
+    }
+}
+
+impl std.Json for Usage {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        if x.input_tokens is .Some(v) { w.field_u64("input_tokens", v) }
+        if x.output_tokens is .Some(v) { w.field_u64("output_tokens", v) }
+        if x.cost is .Some(v) { w.field_f64("cost", v) }
+        if x.state_tokens is .Some(v) { w.field_u64("state_tokens", v) }
+        if x.image_tokens is .Some(v) { w.field_u64("image_tokens", v) }
+        if x.schema_tokens is .Some(v) { w.field_u64("schema_tokens", v) }
+        if x.passes is .Some(v) { w.field_u64("passes", v) }
+        writer_fields(mut w, x.extra)
+        w.end_object()
+        writer_finish_into(move w, mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let (start, val) = json_decode_value_at(bytes, mut at, depth)?
+        let entries = json_expect_object(val, start, .None, "Usage")?
+        let out = Usage {}
+        for e in entries {
+            let k = e.0.clone()
+            let v = e.1.clone()
+            match k {
+                "input_tokens" => {
+                    if !v.is_null() { out.input_tokens = .Some(json_expect_u64(v, start, .Some("input_tokens"))?) }
+                }
+                "output_tokens" => {
+                    if !v.is_null() { out.output_tokens = .Some(json_expect_u64(v, start, .Some("output_tokens"))?) }
+                }
+                "cost" => {
+                    if !v.is_null() { out.cost = .Some(json_expect_f64(v, start, .Some("cost"))?) }
+                }
+                "state_tokens" => {
+                    if !v.is_null() { out.state_tokens = .Some(json_expect_u64(v, start, .Some("state_tokens"))?) }
+                }
+                "image_tokens" => {
+                    if !v.is_null() { out.image_tokens = .Some(json_expect_u64(v, start, .Some("image_tokens"))?) }
+                }
+                "schema_tokens" => {
+                    if !v.is_null() { out.schema_tokens = .Some(json_expect_u64(v, start, .Some("schema_tokens"))?) }
+                }
+                "passes" => {
+                    if !v.is_null() { out.passes = .Some(json_expect_u64(v, start, .Some("passes"))?) }
+                }
+                _ => out.extra.insert(move k, move v)
+            }
+        }
+        out
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail json_absent("Usage")
+    }
+}
+
+impl std.Json for Request {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        if x.model is .Some(v) { w.field_str("model", v) }
+        if x.state is .Some(v) { w.field("state", v) }
+        w.field("questions", x.questions)
+        if x.assets is .Some(v) { w.field("assets", v) }
+        if x.reference_date is .Some(v) { w.field_str("reference_date", v) }
+        if x.provider is .Some(v) { w.field("provider", v) }
+        if x.session_id is .Some(v) { w.field_str("session_id", v) }
+        if x.trace is .Some(v) { w.field("trace", v) }
+        if x.user is .Some(v) { w.field_str("user", v) }
+        writer_fields(mut w, x.extra)
+        w.end_object()
+        writer_finish_into(move w, mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let (start, val) = json_decode_value_at(bytes, mut at, depth)?
+        let entries = json_expect_object(val, start, .None, "Request")?
+        let out = Request {}
+        let seen_questions = false
+        for e in entries {
+            let k = e.0.clone()
+            let v = e.1.clone()
+            match k {
+                "model" => {
+                    if !v.is_null() { out.model = .Some(json_expect_str(v, start, .Some("model"))?) }
+                }
+                "state" => {
+                    if !v.is_null() { out.state = .Some(move v) }
+                }
+                "questions" => {
+                    seen_questions = true
+                    out.questions = json_decode_nested<std.OrderedMap<str, Question>>(v, start, .Some("questions"))?
+                }
+                "assets" => {
+                    if !v.is_null() {
+                        out.assets = .Some(json_decode_nested<std.OrderedMap<str, Asset>>(v, start, .Some("assets"))?)
+                    }
+                }
+                "reference_date" => {
+                    if !v.is_null() { out.reference_date = .Some(json_expect_str(v, start, .Some("reference_date"))?) }
+                }
+                "provider" => {
+                    if !v.is_null() { out.provider = .Some(json_expect_fields_map(v, start, .Some("provider"))?) }
+                }
+                "session_id" => {
+                    if !v.is_null() { out.session_id = .Some(json_expect_str(v, start, .Some("session_id"))?) }
+                }
+                "trace" => {
+                    if !v.is_null() { out.trace = .Some(json_expect_fields_map(v, start, .Some("trace"))?) }
+                }
+                "user" => {
+                    if !v.is_null() { out.user = .Some(json_expect_str(v, start, .Some("user"))?) }
+                }
+                _ => out.extra.insert(move k, move v)
+            }
+        }
+        if !seen_questions {
+            fail json_bad(start, .Some("questions"), "object", .Missing)
+        }
+        out
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail json_absent("Request")
+    }
+}
+
+impl std.Json for Response {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("model", x.model)
+        w.field("answers", x.answers)
+        if x.usage is .Some(v) { w.field("usage", v) }
+        if x.id is .Some(v) { w.field_str("id", v) }
+        if x.provider is .Some(v) { w.field_str("provider", v) }
+        if x.truncated is .Some(v) { w.field_bool("truncated", v) }
+        if x.state_text is .Some(v) { w.field_str("state_text", v) }
+        if x.annotations is .Some(v) { w.field("annotations", v) }
+        writer_fields(mut w, x.extra)
+        w.end_object()
+        writer_finish_into(move w, mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let (start, val) = json_decode_value_at(bytes, mut at, depth)?
+        let entries = json_expect_object(val, start, .None, "Response")?
+        let out = Response {}
+        let seen_model = false
+        let seen_answers = false
+        for e in entries {
+            let k = e.0.clone()
+            let v = e.1.clone()
+            match k {
+                "model" => {
+                    seen_model = true
+                    out.model = json_expect_str(v, start, .Some("model"))?
+                }
+                "answers" => {
+                    seen_answers = true
+                    out.answers = json_decode_nested<std.OrderedMap<str, Answer>>(v, start, .Some("answers"))?
+                }
+                "usage" => {
+                    if !v.is_null() { out.usage = .Some(json_decode_nested<Usage>(v, start, .Some("usage"))?) }
+                }
+                "id" => {
+                    if !v.is_null() { out.id = .Some(json_expect_str(v, start, .Some("id"))?) }
+                }
+                "provider" => {
+                    if !v.is_null() { out.provider = .Some(json_expect_str(v, start, .Some("provider"))?) }
+                }
+                "truncated" => {
+                    if !v.is_null() { out.truncated = .Some(json_expect_bool(v, start, .Some("truncated"))?) }
+                }
+                "state_text" => {
+                    if !v.is_null() { out.state_text = .Some(json_expect_str(v, start, .Some("state_text"))?) }
+                }
+                "annotations" => {
+                    if !v.is_null() { out.annotations = .Some(json_expect_list(v, start, .Some("annotations"))?) }
+                }
+                _ => out.extra.insert(move k, move v)
+            }
+        }
+        if !seen_model {
+            fail json_bad(start, .Some("model"), "str", .Missing)
+        }
+        if !seen_answers {
+            fail json_bad(start, .Some("answers"), "object", .Missing)
+        }
+        out
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail json_absent("Response")
+    }
+}

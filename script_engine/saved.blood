@@ -1,0 +1,405 @@
+/// Static saved-program metadata/schema parser and directory discovery.
+///
+/// Declarations are extracted from top-of-file `--- @...` Lua doc comments without
+/// ever executing untrusted script code.
+namespace script_engine
+
+/// Maximum source size accepted for saved program inspection (256 KiB).
+priv const MAX_SAVED_SOURCE_BYTES: u64 = 262_144
+
+/// Parsed metadata and schema declarations for a saved `.lua` script.
+@derive(Eq)
+pub struct ProgramInfo {
+    pub name: str
+    pub path: str
+    pub description: str
+    pub triggers: Vec<str>
+    pub input: Option<std.json.Value>
+    pub options: Option<std.json.Value>
+    pub gives: Option<std.json.Value>
+    pub source_hash: str
+}
+
+/// Discovery result for one `.lua` file: either a valid parsed program or a per-file error.
+@derive(Eq)
+pub enum SavedProgram {
+    Valid { info: ProgramInfo, source: str }
+    Invalid { name: str, path: str, error: Error }
+}
+
+/// Return the script's stem name (without `.lua`).
+pub fn SavedProgram.name(p: SavedProgram) -> str {
+    match p {
+        .Valid { info, .. } => info.name.clone(),
+        .Invalid { name, .. } => name.clone(),
+    }
+}
+
+/// Return the script's filesystem path.
+pub fn SavedProgram.path(p: SavedProgram) -> str {
+    match p {
+        .Valid { info, .. } => info.path.clone(),
+        .Invalid { path, .. } => path.clone(),
+    }
+}
+
+/// Return `true` when the saved program parsed and validated cleanly.
+pub fn SavedProgram.is_valid(p: SavedProgram) -> bool {
+    p is .Valid { .. }
+}
+
+/// Borrow the parsed `ProgramInfo` if valid.
+pub fn SavedProgram.info(p: SavedProgram) -> Option<view ProgramInfo> {
+    match p {
+        .Valid { info, .. } => .Some(info),
+        .Invalid { .. } => .None,
+    }
+}
+
+/// Borrow the parse/validation `Error` if invalid.
+pub fn SavedProgram.error(p: SavedProgram) -> Option<view Error> {
+    match p {
+        .Valid { .. } => .None,
+        .Invalid { error, .. } => .Some(error),
+    }
+}
+
+/// Compute the lowercase SHA-256 hex digest of UTF-8 `source`.
+pub fn source_hash(source: str) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(source))
+    std.enc.hex_32(digest)
+}
+
+/// Parse structured header declarations from `source` without executing any Lua code.
+///
+/// Supported top-of-file directives (single-line or multi-line `---` continuation):
+/// - `--- @meta { "description": "...", "on": ["prompt", "hook"] }` (also accepts `"about"` and scalar `"on": "prompt"`)
+/// - `--- @description <text>`
+/// - `--- @on <trigger1, trigger2>` or `--- @on ["prompt", "hook"]`
+/// - `--- @input { ... }` (JSON Schema)
+/// - `--- @options { ... }` (JSON Schema)
+/// - `--- @gives { ... }` (JSON Schema)
+///
+/// Also validates declared JSON Schemas (including their `default` values) and checks
+/// Lua 5.1 syntax using `lua.compile` with a bounded budget (no execution).
+pub fn parse_program_info(
+    name: str,
+    path: str,
+    source: str,
+) -> ProgramInfo fails { Error } {
+    if source.len() > MAX_SAVED_SOURCE_BYTES {
+        fail Error.metadata("program '$name' exceeds maximum size of $MAX_SAVED_SOURCE_BYTES bytes")
+    }
+    let blocks = extract_directives(source)
+    let description: str = ""
+    let triggers: Vec<str> = []
+    let input: Option<std.json.Value> = .None
+    let options: Option<std.json.Value> = .None
+    let gives: Option<std.json.Value> = .None
+    let seen_meta: bool = false
+
+    for block in blocks {
+        match block.tag {
+            "meta" => {
+                if seen_meta {
+                    fail Error.metadata("duplicate @meta directive")
+                }
+                seen_meta = true
+                let val = parse_json_directive("@meta", block.body)?
+                if !(val is .Object { .. }) {
+                    fail Error.metadata("@meta must be a JSON object")
+                }
+                if val.get_view("description") is .Some(dv) {
+                    let .Some(s) = dv.to_owned().as_str() else {
+                        fail Error.metadata("@meta.description must be a string")
+                    }
+                    description = move s
+                } else if val.get_view("about") is .Some(av) {
+                    let .Some(s) = av.to_owned().as_str() else {
+                        fail Error.metadata("@meta.about must be a string")
+                    }
+                    description = move s
+                }
+                if val.get_view("on") is .Some(ov) {
+                    let parsed_triggers = parse_triggers_value(ov.to_owned())?
+                    for t in move parsed_triggers {
+                        if !triggers.contains(t) {
+                            triggers.push(move t)
+                        }
+                    }
+                }
+            },
+            "description" => {
+                description = block.body.trim()
+            },
+            "on" => {
+                let trimmed = block.body.trim()
+                if trimmed.starts_with("[") || trimmed.starts_with("\"") {
+                    let val = parse_json_directive("@on", trimmed)?
+                    let parsed_triggers = parse_triggers_value(val)?
+                    for t in move parsed_triggers {
+                        if !triggers.contains(t) {
+                            triggers.push(move t)
+                        }
+                    }
+                } else {
+                    for part in trimmed.split(",") {
+                        let t = part.trim()
+                        if !t.is_empty() && !triggers.contains(t) {
+                            triggers.push(move t)
+                        }
+                    }
+                }
+            },
+            "input" => {
+                if input.is_some() {
+                    fail Error.metadata("duplicate @input directive")
+                }
+                let schema = parse_json_directive("@input", block.body)?
+                validate_schema(schema)?
+                validate_schema_defaults(schema, "$", 0)?
+                input = .Some(move schema)
+            },
+            "options" => {
+                if options.is_some() {
+                    fail Error.metadata("duplicate @options directive")
+                }
+                let schema = parse_json_directive("@options", block.body)?
+                validate_schema(schema)?
+                validate_schema_defaults(schema, "$", 0)?
+                options = .Some(move schema)
+            },
+            "gives" => {
+                if gives.is_some() {
+                    fail Error.metadata("duplicate @gives directive")
+                }
+                let schema = parse_json_directive("@gives", block.body)?
+                validate_schema(schema)?
+                gives = .Some(move schema)
+            },
+            _ => {
+                // Ignore unrecognized Lua doc tags such as @param / @return.
+            },
+        }
+    }
+
+    // Syntax-check the Lua source without executing any code.
+    let compile_limits = lua.Limits {
+        max_steps: 200_000
+        max_depth: 200
+        max_tables: 1_024
+        max_mem_bytes: 4_194_304
+    }
+    let _ = try { lua.compile(std.bytes.of_str(source), compile_limits)? } catch {
+        err => fail Error.from_lua(err),
+    }
+
+    ProgramInfo {
+        name: name.clone(),
+        path: path.clone(),
+        description,
+        triggers,
+        input,
+        options,
+        gives,
+        source_hash: source_hash(source),
+    }
+}
+
+/// Validate and fill caller-supplied `args` and `options_args` against a program's
+/// `@input` and `@options` schemas.
+pub fn prepare_args(
+    info: ProgramInfo,
+    args: std.json.Value,
+    options_args: std.json.Value = .Null,
+) -> (std.json.Value, std.json.Value) fails { Error } {
+    let input_val: std.json.Value = if info.input is .Some(schema) {
+        validate_and_fill(schema, args)?
+    } else {
+        args.clone()
+    }
+    let opt_base: std.json.Value = if options_args is .Null {
+        std.json.object().finish()
+    } else {
+        options_args.clone()
+    }
+    let opt_val: std.json.Value = if info.options is .Some(schema) {
+        validate_and_fill(schema, opt_base)?
+    } else {
+        move opt_base
+    }
+    (move input_val, move opt_val)
+}
+
+/// Discover `.lua` saved programs inside `dir`.
+///
+/// Returns an empty list if `dir` does not exist. Per-file read, UTF-8, metadata,
+/// schema, and Lua syntax errors are reported individually as `SavedProgram.Invalid`
+/// without failing the rest of the listing. Results are sorted by script name.
+pub fn discover(dir: str) -> Vec<SavedProgram> needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { .. } => return [],
+    }
+    let lua_names: Vec<str> = []
+    for entry in entries {
+        if entry.kind == .File && entry.name.ends_with(".lua") {
+            lua_names.push(entry.name.clone())
+        }
+    }
+    lua_names.sort()
+    let programs: Vec<SavedProgram> = Vec.with_capacity(lua_names.len())
+    for filename in lua_names {
+        let stem: str = filename[0..(filename.len() - 4)].clone()
+        let full_path: str = std.path.join(dir, filename)
+        let source_res: Result<str, Error> = try {
+            .Ok(std.sys.Fs.read_text(full_path)?)
+        } catch {
+            std.sys.IoError { path: err_path, .. } => {
+                .Err(Error.io("cannot read '$err_path'"))
+            },
+            std.Malformed { at } => {
+                .Err(Error.metadata("'$full_path' is not valid UTF-8 at byte $at"))
+            },
+        }
+        match move source_res {
+            .Err(err) => {
+                programs.push(.Invalid { name: stem, path: full_path, error: err })
+            },
+            .Ok(source) => {
+                match try parse_program_info(stem, full_path, source) {
+                    .Ok(info) => programs.push(.Valid { info, source }),
+                    .Err(err) => programs.push(.Invalid { name: stem, path: full_path, error: err }),
+                }
+            },
+        }
+    }
+    programs
+}
+
+priv struct DirectiveBlock {
+    pub tag: str
+    pub body: str
+}
+
+/// Extract `--- @<tag> ...` header directives from the leading comment block of `source`.
+/// Stops scanning as soon as the first non-comment, non-blank Lua statement line is reached.
+priv fn extract_directives(source: str) -> Vec<DirectiveBlock> {
+    let blocks: Vec<DirectiveBlock> = []
+    let lines = source.lines()
+    let cur_tag: str = ""
+    let cur_body: str = ""
+    let in_directive: bool = false
+    let first_line: bool = true
+
+    for raw_line in lines {
+        let line: str = strip_cr(raw_line)
+        let trimmed: str = line.trim()
+        if first_line {
+            first_line = false
+            if trimmed.starts_with("#!") {
+                continue
+            }
+        }
+        if trimmed.is_empty() {
+            if in_directive {
+                blocks.push(DirectiveBlock { tag: cur_tag.clone(), body: cur_body.clone() })
+                cur_tag = ""
+                cur_body = ""
+                in_directive = false
+            }
+            continue
+        }
+        if trimmed.starts_with("---") {
+            let after_dashes: str = trimmed[3..trimmed.len()].trim()
+            if after_dashes.starts_with("@") {
+                if in_directive {
+                    blocks.push(DirectiveBlock { tag: cur_tag.clone(), body: cur_body.clone() })
+                }
+                let (tag, rest) = split_tag(after_dashes[1..after_dashes.len()])
+                cur_tag = move tag
+                cur_body = move rest
+                in_directive = true
+            } else if in_directive {
+                if !cur_body.is_empty() {
+                    cur_body.push("\n")
+                }
+                cur_body.push(after_dashes)
+            }
+            continue
+        }
+        if trimmed.starts_with("--") {
+            if in_directive {
+                blocks.push(DirectiveBlock { tag: cur_tag.clone(), body: cur_body.clone() })
+                cur_tag = ""
+                cur_body = ""
+                in_directive = false
+            }
+            continue
+        }
+        // Reached executable Lua code; stop scanning header directives.
+        break
+    }
+    if in_directive {
+        blocks.push(DirectiveBlock { tag: cur_tag, body: cur_body })
+    }
+    blocks
+}
+
+priv fn strip_cr(line: str) -> str {
+    if line.ends_with("\r") {
+        line[0..(line.len() - 1)].clone()
+    } else {
+        line.clone()
+    }
+}
+
+priv fn split_tag(s: str) -> (str, str) {
+    let i: u64 = 0
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b == ' ' || b == '\t' {
+            break
+        }
+        i += 1
+    }
+    let tag: str = s[0..i].clone()
+    let rest: str = s[i..s.len()].trim()
+    (move tag, move rest)
+}
+
+priv fn parse_json_directive(directive: str, body: str) -> std.json.Value fails { Error } {
+    let trimmed = body.trim()
+    if trimmed.is_empty() {
+        fail Error.metadata("$directive requires a JSON value")
+    }
+    try { std.json.Value.parse(trimmed)? } catch {
+        std.json.Bad { .. } => fail Error.metadata("$directive contains invalid JSON"),
+    }
+}
+
+priv fn parse_triggers_value(val: std.json.Value) -> Vec<str> fails { Error } {
+    match val {
+        .Str { value: s } => {
+            if s.is_empty() {
+                fail Error.metadata("@meta.on trigger name must not be empty")
+            }
+            [s.clone()]
+        },
+        .List { items } => {
+            let out: Vec<str> = Vec.with_capacity(items.len())
+            for i in 0..items.len() {
+                let .Str { value: s } = items.get(i) else {
+                    fail Error.metadata("@meta.on list entries must be strings")
+                }
+                if s.is_empty() {
+                    fail Error.metadata("@meta.on trigger name must not be empty")
+                }
+                out.push(s.clone())
+            }
+            out
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Object { .. } => {
+            fail Error.metadata("@meta.on must be a string or an array of strings")
+        },
+    }
+}

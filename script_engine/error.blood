@@ -1,0 +1,80 @@
+/// Typed error definitions for `script_engine`.
+namespace script_engine
+
+/// Category of failure returned by `script_engine` operations.
+@derive(Copy, Eq, Show)
+pub enum Error.Kind {
+    Syntax
+    Runtime
+    Limit
+    Host
+    Conversion
+    Metadata
+    Schema
+    Io
+}
+
+/// Recoverable failure returned by parsing, schema validation, value conversion,
+/// or sandboxed Lua execution.
+@derive(Eq)
+pub struct Error {
+    pub kind: Error.Kind
+    pub message: str
+}
+
+impl std.Show for Error {
+    fn show(e: Self, mut s: str) {
+        s.push(e.message)
+    }
+}
+
+/// Construct a Lua syntax error.
+pub fn Error.syntax(message: str) -> Error {
+    Error { kind: .Syntax, message: message.clone() }
+}
+
+/// Construct a Lua runtime error.
+pub fn Error.runtime(message: str) -> Error {
+    Error { kind: .Runtime, message: message.clone() }
+}
+
+/// Construct a resource-limit error (step, depth, table, or memory budget exceeded).
+pub fn Error.limit(message: str) -> Error {
+    Error { kind: .Limit, message: message.clone() }
+}
+
+/// Construct a host-function failure.
+pub fn Error.host(message: str) -> Error {
+    Error { kind: .Host, message: message.clone() }
+}
+
+/// Construct a JSON <-> Lua value conversion error.
+pub fn Error.conversion(message: str) -> Error {
+    Error { kind: .Conversion, message: message.clone() }
+}
+
+/// Construct a saved-program metadata or directive parse error.
+pub fn Error.metadata(message: str) -> Error {
+    Error { kind: .Metadata, message: message.clone() }
+}
+
+/// Construct a JSON Schema definition or validation error.
+pub fn Error.schema(message: str) -> Error {
+    Error { kind: .Schema, message: message.clone() }
+}
+
+/// Construct a filesystem I/O error.
+pub fn Error.io(message: str) -> Error {
+    Error { kind: .Io, message: message.clone() }
+}
+
+/// Convert a `lua.Error` into a `script_engine.Error`, preserving its category.
+pub fn Error.from_lua(err: lua.Error) -> Error {
+    let kind: Error.Kind = match err.kind {
+        .Syntax => .Syntax,
+        .Runtime => .Runtime,
+        .Limit => .Limit,
+        .Host => .Host,
+    }
+    Error { kind, message: err.message.clone() }
+}

@@ -1,0 +1,780 @@
+/// Seeded rough.js-compatible hand-drawn geometry and scanline fill pattern generator.
+namespace excalidraw
+
+priv const MAX_ELLIPSE_STEPS: f64 = 200.0
+priv const MAX_FILL_LINES: f64 = 500.0
+priv const MAX_ZIGZAG_STEPS: f64 = 10_000.0
+priv const MAX_FILL_CROSSINGS: f64 = 200_000.0
+priv const DEFAULT_PROPORTIONAL_RADIUS: f64 = 0.25
+priv const DEFAULT_ADAPTIVE_RADIUS: f64 = 32.0
+
+// ---------------------------------------------------------------------------
+// Deterministic Seeded PRNGs
+// ---------------------------------------------------------------------------
+
+/// Park-Miller LCG matching rough.js (`seed = (seed * 48271) & 0x7fffffff`).
+@derive(Copy, Eq)
+pub struct RoughRng {
+    pub seed: i64
+}
+
+pub fn RoughRng.new(seed: i64) -> RoughRng {
+    RoughRng { seed }
+}
+
+@overflow(wrap)
+pub fn RoughRng.next(mut r: RoughRng) -> f64 {
+    if r.seed == 0 {
+        return 0.0
+    }
+    let s32 = r.seed.to_i32() * 48271i32
+    let masked = s32 & 0x7fff_ffffi32
+    r.seed = masked.to_i64()
+    r.seed.to_f64() / 2_147_483_648.0
+}
+
+/// Deterministic xorshift64 PRNG used for scanline hachure and zigzag jitter.
+@derive(Copy, Eq)
+pub struct HachureRng {
+    pub state: u64
+}
+
+pub fn HachureRng.new(seed: i64) -> HachureRng {
+    let s = seed.to_u64()
+    HachureRng { state: if s == 0 { 1 } else { s } }
+}
+
+@overflow(wrap)
+pub fn HachureRng.next(mut r: HachureRng) -> f64 {
+    let x = r.state
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    r.state = x
+    (x & 0xFFFF).to_f64() / 65535.0
+}
+
+pub fn HachureRng.range(mut r: HachureRng, lo: f64, hi: f64) -> f64 {
+    lo + r.next() * (hi - lo)
+}
+
+// ---------------------------------------------------------------------------
+// RoughOptions
+// ---------------------------------------------------------------------------
+
+/// Configuration and PRNG state for rough.js-compatible hand-drawn geometry.
+@derive(Copy)
+pub struct RoughOptions {
+    pub roughness: f64 = 1.0
+    pub seed: i64 = 1
+    pub max_randomness_offset: f64 = 2.0
+    pub bowing: f64 = 1.0
+    pub curve_tightness: f64 = 0.0
+    pub curve_fitting: f64 = 0.95
+    pub curve_step_count: f64 = 9.0
+    pub disable_multi_stroke: bool = false
+    pub preserve_vertices: bool = false
+    priv rng: RoughRng = RoughRng { seed: 1 }
+}
+
+pub fn RoughOptions.new(roughness: f64, seed: i64) -> RoughOptions {
+    RoughOptions {
+        roughness
+        seed
+        rng: RoughRng.new(seed)
+    }
+}
+
+@overflow(wrap)
+pub fn RoughOptions.second_pass(o: RoughOptions) -> RoughOptions {
+    let next_seed = if o.seed != 0 { o.seed + 1 } else { 0 }
+    RoughOptions {
+        seed: next_seed
+        rng: RoughRng.new(next_seed)
+        ..o
+    }
+}
+
+priv fn rand_unit(mut o: RoughOptions) -> f64 {
+    o.rng.next()
+}
+
+priv fn offset_range(lo: f64, hi: f64, mut o: RoughOptions, roughness_gain: f64) -> f64 {
+    o.roughness * roughness_gain * (rand_unit(mut o) * (hi - lo) + lo)
+}
+
+priv fn offset_sym(x: f64, mut o: RoughOptions, roughness_gain: f64) -> f64 {
+    offset_range(-x, x, mut o, roughness_gain)
+}
+
+// ---------------------------------------------------------------------------
+// Core Rough Strokes
+// ---------------------------------------------------------------------------
+
+priv fn rough_line_pass(
+    x1: f64,
+    y1: f64,
+    x2: f64,
+    y2: f64,
+    mut o: RoughOptions,
+    move_to: bool,
+    overlay: bool,
+    mut out: Path,
+) {
+    let dx_raw = x1 - x2
+    let dy_raw = y1 - y2
+    let length_sq = dx_raw * dx_raw + dy_raw * dy_raw
+    let length = std.f64.sqrt(length_sq)
+    let roughness_gain = if length < 200.0 {
+        1.0
+    } else if length > 500.0 {
+        0.4
+    } else {
+        -0.0016668 * length + 1.233334
+    }
+    let off = o.max_randomness_offset
+    if off * off * 100.0 > length_sq {
+        off = length / 10.0
+    }
+    let half_off = off / 2.0
+    let diverge = 0.2 + rand_unit(mut o) * 0.2
+
+    let mid_x = offset_sym(o.bowing * o.max_randomness_offset * (y2 - y1) / 200.0, mut o, roughness_gain)
+    let mid_y = offset_sym(o.bowing * o.max_randomness_offset * (x1 - x2) / 200.0, mut o, roughness_gain)
+    let active_off = if overlay { half_off } else { off }
+
+    if move_to {
+        let sx = if o.preserve_vertices { 0.0 } else { offset_sym(active_off, mut o, roughness_gain) }
+        let sy = if o.preserve_vertices { 0.0 } else { offset_sym(active_off, mut o, roughness_gain) }
+        out.move_to(x1 + sx, y1 + sy)
+    }
+
+    let c1x = mid_x + x1 + (x2 - x1) * diverge + offset_sym(active_off, mut o, roughness_gain)
+    let c1y = mid_y + y1 + (y2 - y1) * diverge + offset_sym(active_off, mut o, roughness_gain)
+    let c2x = mid_x + x1 + 2.0 * (x2 - x1) * diverge + offset_sym(active_off, mut o, roughness_gain)
+    let c2y = mid_y + y1 + 2.0 * (y2 - y1) * diverge + offset_sym(active_off, mut o, roughness_gain)
+    let ex = if o.preserve_vertices { x2 } else { x2 + offset_sym(active_off, mut o, roughness_gain) }
+    let ey = if o.preserve_vertices { y2 } else { y2 + offset_sym(active_off, mut o, roughness_gain) }
+    out.cubic_to(c1x, c1y, c2x, c2y, ex, ey)
+}
+
+/// Generates a rough.js double-stroke wobbly line segment between `(x1, y1)` and `(x2, y2)`.
+pub fn rough_double_line(x1: f64, y1: f64, x2: f64, y2: f64, mut o: RoughOptions) -> Path {
+    let out = Path.new()
+    rough_line_pass(x1, y1, x2, y2, mut o, true, false, mut out)
+    if !o.disable_multi_stroke {
+        rough_line_pass(x1, y1, x2, y2, mut o, true, true, mut out)
+    }
+    out
+}
+
+/// Generates a rough polyline (open or closed) across `points`.
+pub fn rough_linear_path(points: [Point], close: bool, mut o: RoughOptions) -> Path {
+    let len = points.len()
+    let out = Path.new()
+    if len > 2 {
+        for i in 1..len {
+            let a = points[i - 1]
+            let b = points[i]
+            out.extend(rough_double_line(a.x, a.y, b.x, b.y, mut o))
+        }
+        if close {
+            let last = points[len - 1]
+            let first = points[0]
+            out.extend(rough_double_line(last.x, last.y, first.x, first.y, mut o))
+        }
+    } else if len == 2 {
+        out.extend(rough_double_line(points[0].x, points[0].y, points[1].x, points[1].y, mut o))
+    }
+    out
+}
+
+/// Generates a closed rough polygon outline.
+pub fn rough_polygon(points: [Point], mut o: RoughOptions) -> Path {
+    rough_linear_path(points, true, mut o)
+}
+
+priv fn curve_raw(points: [Point], mut o: RoughOptions) -> Path {
+    let len = points.len()
+    let out = Path.new()
+    if len > 3 {
+        let s = 1.0 - o.curve_tightness
+        out.move_to(points[1].x, points[1].y)
+        let i: u64 = 1
+        while i + 2 < len {
+            let p = points[i]
+            let prev = points[i - 1]
+            let next = points[i + 1]
+            let next2 = points[i + 2]
+            let c1x = p.x + (s * next.x - s * prev.x) / 6.0
+            let c1y = p.y + (s * next.y - s * prev.y) / 6.0
+            let c2x = next.x + (s * p.x - s * next2.x) / 6.0
+            let c2y = next.y + (s * p.y - s * next2.y) / 6.0
+            out.cubic_to(c1x, c1y, c2x, c2y, next.x, next.y)
+            i += 1
+        }
+    } else if len == 3 {
+        out.move_to(points[1].x, points[1].y)
+        out.cubic_to(points[1].x, points[1].y, points[2].x, points[2].y, points[2].x, points[2].y)
+    } else if len == 2 {
+        out.extend(rough_double_line(points[0].x, points[0].y, points[1].x, points[1].y, mut o))
+    }
+    out
+}
+
+priv fn curve_with_offset(points: [Point], off: f64, mut o: RoughOptions) -> Path {
+    let ps: Vec<Point> = Vec.with_capacity(points.len() + 3)
+    let first = points[0]
+    ps.push(Point.new(first.x + offset_sym(off, mut o, 1.0), first.y + offset_sym(off, mut o, 1.0)))
+    ps.push(Point.new(first.x + offset_sym(off, mut o, 1.0), first.y + offset_sym(off, mut o, 1.0)))
+    for i in 1..points.len() {
+        let p = points[i]
+        ps.push(Point.new(p.x + offset_sym(off, mut o, 1.0), p.y + offset_sym(off, mut o, 1.0)))
+        if i + 1 == points.len() {
+            ps.push(Point.new(p.x + offset_sym(off, mut o, 1.0), p.y + offset_sym(off, mut o, 1.0)))
+        }
+    }
+    curve_raw(ps, mut o)
+}
+
+/// Generates a smooth rough.js curve through `points` (with optional second stroke pass).
+pub fn rough_curve(points: [Point], mut o: RoughOptions) -> Path {
+    if points.len() == 0 {
+        return Path.new()
+    }
+    let out = curve_with_offset(points, 1.0 * (1.0 + o.roughness * 0.2), mut o)
+    if !o.disable_multi_stroke {
+        let overlay = o.second_pass()
+        out.extend(curve_with_offset(points, 1.5 * (1.0 + o.roughness * 0.22), mut overlay))
+    }
+    out
+}
+
+/// Generates a rough cubic Bezier segment from `current` to `(x, y)`.
+pub fn rough_cubic(
+    c1x: f64,
+    c1y: f64,
+    c2x: f64,
+    c2y: f64,
+    x: f64,
+    y: f64,
+    current: Point,
+    mut o: RoughOptions,
+) -> Path {
+    let out = Path.new()
+    let ro0 = o.max_randomness_offset
+    let ro1 = o.max_randomness_offset + 0.3
+    let iterations: u64 = if o.disable_multi_stroke { 1 } else { 2 }
+    for i in 0..iterations {
+        let ro = if i == 0 { ro0 } else { ro1 }
+        if i == 0 {
+            out.move_to(current.x, current.y)
+        } else if o.preserve_vertices {
+            out.move_to(current.x, current.y)
+        } else {
+            out.move_to(
+                current.x + offset_sym(ro0, mut o, 1.0),
+                current.y + offset_sym(ro0, mut o, 1.0),
+            )
+        }
+        let fx = if o.preserve_vertices { x } else { x + offset_sym(ro, mut o, 1.0) }
+        let fy = if o.preserve_vertices { y } else { y + offset_sym(ro, mut o, 1.0) }
+        out.cubic_to(
+            c1x + offset_sym(ro, mut o, 1.0),
+            c1y + offset_sym(ro, mut o, 1.0),
+            c2x + offset_sym(ro, mut o, 1.0),
+            c2y + offset_sym(ro, mut o, 1.0),
+            fx,
+            fy,
+        )
+    }
+    out
+}
+
+/// Exact quadratic-to-cubic degree elevation, matching rough.js `quadraticCurveTo`.
+pub fn quad_to_cubic(p0: Point, c: Point, p2: Point) -> (f64, f64, f64, f64) {
+    (
+        p0.x + (2.0 / 3.0) * (c.x - p0.x),
+        p0.y + (2.0 / 3.0) * (c.y - p0.y),
+        p2.x + (2.0 / 3.0) * (c.x - p2.x),
+        p2.y + (2.0 / 3.0) * (c.y - p2.y),
+    )
+}
+
+/// Generates a rough quadratic Bezier segment from `current` to `(x, y)` via `(cx, cy)`.
+pub fn rough_quad(cx: f64, cy: f64, x: f64, y: f64, current: Point, mut o: RoughOptions) -> Path {
+    let (c1x, c1y, c2x, c2y) = quad_to_cubic(current, Point.new(cx, cy), Point.new(x, y))
+    rough_cubic(c1x, c1y, c2x, c2y, x, y, current, mut o)
+}
+
+// ---------------------------------------------------------------------------
+// Shape Outlines (Rectangle, Rounded Rect, Diamond, Ellipse)
+// ---------------------------------------------------------------------------
+
+/// Computes the Excalidraw corner radius for `dim` and optional `roundness`.
+pub fn corner_radius(dim: f64, roundness: Option<Roundness>) -> f64 {
+    let .Some(r) = roundness else { return 0.0 }
+    match r.kind {
+        .Legacy | .ProportionalRadius => dim * DEFAULT_PROPORTIONAL_RADIUS
+        .AdaptiveRadius => {
+            let fixed = std.f64.max(r.value ?? DEFAULT_ADAPTIVE_RADIUS, 0.0)
+            if dim <= fixed / DEFAULT_PROPORTIONAL_RADIUS {
+                dim * DEFAULT_PROPORTIONAL_RADIUS
+            } else {
+                fixed
+            }
+        }
+    }
+}
+
+/// Clean geometric path for a rectangle (with optional rounded corners) used for solid fills and hatching.
+pub fn rect_fill_path(x: f64, y: f64, w: f64, h: f64, roundness: Option<Roundness>) -> Path {
+    let r = corner_radius(std.f64.min(w, h), roundness)
+    let rr = std.f64.max(std.f64.min(r, std.f64.min(std.f64.abs(w) / 2.0, std.f64.abs(h) / 2.0)), 0.0)
+    let p = Path.new()
+    let x2 = x + w
+    let y2 = y + h
+    if rr > 0.0 {
+        p.move_to(x + rr, y)
+        p.line_to(x2 - rr, y)
+        p.quad_to(x2, y, x2, y + rr)
+        p.line_to(x2, y2 - rr)
+        p.quad_to(x2, y2, x2 - rr, y2)
+        p.line_to(x + rr, y2)
+        p.quad_to(x, y2, x, y2 - rr)
+        p.line_to(x, y + rr)
+        p.quad_to(x, y, x + rr, y)
+        p.close()
+    } else {
+        p.move_to(x, y)
+        p.line_to(x2, y)
+        p.line_to(x2, y2)
+        p.line_to(x, y2)
+        p.close()
+    }
+    p
+}
+
+/// Generates the rough outline of a rectangle with optional roundness.
+pub fn rough_rectangle_outline(
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    roundness: Option<Roundness>,
+    mut o: RoughOptions,
+) -> Path {
+    if roundness is .Some(_) {
+        let r = corner_radius(std.f64.min(w, h), roundness)
+        let rr = std.f64.max(std.f64.min(r, std.f64.min(w / 2.0, h / 2.0)), 0.0)
+        let x2 = x + w
+        let y2 = y + h
+        let out = Path.new()
+        let cur = Point.new(x + rr, y)
+
+        out.extend(rough_double_line(cur.x, cur.y, x2 - rr, y, mut o))
+        cur = Point.new(x2 - rr, y)
+        out.extend(rough_quad(x2, y, x2, y + rr, cur, mut o))
+        cur = Point.new(x2, y + rr)
+
+        out.extend(rough_double_line(cur.x, cur.y, x2, y2 - rr, mut o))
+        cur = Point.new(x2, y2 - rr)
+        out.extend(rough_quad(x2, y2, x2 - rr, y2, cur, mut o))
+        cur = Point.new(x2 - rr, y2)
+
+        out.extend(rough_double_line(cur.x, cur.y, x + rr, y2, mut o))
+        cur = Point.new(x + rr, y2)
+        out.extend(rough_quad(x, y2, x, y2 - rr, cur, mut o))
+        cur = Point.new(x, y2 - rr)
+
+        out.extend(rough_double_line(cur.x, cur.y, x, y + rr, mut o))
+        cur = Point.new(x, y + rr)
+        out.extend(rough_quad(x, y, x + rr, y, cur, mut o))
+        out
+    } else {
+        let pts = [
+            Point.new(x, y),
+            Point.new(x + w, y),
+            Point.new(x + w, y + h),
+            Point.new(x, y + h),
+        ]
+        rough_polygon(pts, mut o)
+    }
+}
+
+/// Generates the rough outline of a diamond with optional roundness.
+pub fn rough_diamond_outline(
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    roundness: Option<Roundness>,
+    mut o: RoughOptions,
+) -> Path {
+    let top = Point.new(x + w / 2.0, y)
+    let right = Point.new(x + w, y + h / 2.0)
+    let bottom = Point.new(x + w / 2.0, y + h)
+    let left = Point.new(x, y + h / 2.0)
+    if roundness is .Some(_) {
+        let vr = corner_radius(std.f64.abs(top.x - left.x), roundness)
+        let hr = corner_radius(std.f64.abs(right.y - top.y), roundness)
+        let out = Path.new()
+        let cur = Point.new(top.x + vr, top.y + hr)
+
+        out.extend(rough_double_line(cur.x, cur.y, right.x - vr, right.y - hr, mut o))
+        cur = Point.new(right.x - vr, right.y - hr)
+        out.extend(rough_cubic(right.x, right.y, right.x, right.y, right.x - vr, right.y + hr, cur, mut o))
+        cur = Point.new(right.x - vr, right.y + hr)
+
+        out.extend(rough_double_line(cur.x, cur.y, bottom.x + vr, bottom.y - hr, mut o))
+        cur = Point.new(bottom.x + vr, bottom.y - hr)
+        out.extend(rough_cubic(bottom.x, bottom.y, bottom.x, bottom.y, bottom.x - vr, bottom.y - hr, cur, mut o))
+        cur = Point.new(bottom.x - vr, bottom.y - hr)
+
+        out.extend(rough_double_line(cur.x, cur.y, left.x + vr, left.y + hr, mut o))
+        cur = Point.new(left.x + vr, left.y + hr)
+        out.extend(rough_cubic(left.x, left.y, left.x, left.y, left.x + vr, left.y - hr, cur, mut o))
+        cur = Point.new(left.x + vr, left.y - hr)
+
+        out.extend(rough_double_line(cur.x, cur.y, top.x - vr, top.y + hr, mut o))
+        cur = Point.new(top.x - vr, top.y + hr)
+        out.extend(rough_cubic(top.x, top.y, top.x, top.y, top.x + vr, top.y + hr, cur, mut o))
+        out
+    } else {
+        rough_polygon([top, right, bottom, left], mut o)
+    }
+}
+
+priv fn compute_ellipse_points(
+    increment: f64,
+    cx: f64,
+    cy: f64,
+    rx: f64,
+    ry: f64,
+    off: f64,
+    overlap: f64,
+    mut o: RoughOptions,
+) -> Vec<Point> {
+    let pts: Vec<Point> = []
+    if o.roughness == 0.0 {
+        let inc = increment / 4.0
+        pts.push(Point.new(cx + rx * std.f64.cos(-inc), cy + ry * std.f64.sin(-inc)))
+        let angle = 0.0
+        while angle <= std.f64.TAU {
+            pts.push(Point.new(cx + rx * std.f64.cos(angle), cy + ry * std.f64.sin(angle)))
+            angle += inc
+        }
+        pts.push(Point.new(cx + rx, cy))
+        pts.push(Point.new(cx + rx * std.f64.cos(inc), cy + ry * std.f64.sin(inc)))
+    } else {
+        let rad_offset = offset_sym(0.5, mut o, 1.0) - std.f64.HALF_PI
+        pts.push(Point.new(
+            offset_sym(off, mut o, 1.0) + cx + 0.9 * rx * std.f64.cos(rad_offset - increment),
+            offset_sym(off, mut o, 1.0) + cy + 0.9 * ry * std.f64.sin(rad_offset - increment),
+        ))
+        let end_angle = std.f64.TAU + rad_offset - 0.01
+        let angle = rad_offset
+        while angle < end_angle {
+            pts.push(Point.new(
+                offset_sym(off, mut o, 1.0) + cx + rx * std.f64.cos(angle),
+                offset_sym(off, mut o, 1.0) + cy + ry * std.f64.sin(angle),
+            ))
+            angle += increment
+        }
+        let tail = rad_offset + std.f64.TAU
+        pts.push(Point.new(
+            offset_sym(off, mut o, 1.0) + cx + rx * std.f64.cos(tail + overlap * 0.5),
+            offset_sym(off, mut o, 1.0) + cy + ry * std.f64.sin(tail + overlap * 0.5),
+        ))
+        pts.push(Point.new(
+            offset_sym(off, mut o, 1.0) + cx + 0.98 * rx * std.f64.cos(rad_offset + overlap),
+            offset_sym(off, mut o, 1.0) + cy + 0.98 * ry * std.f64.sin(rad_offset + overlap),
+        ))
+        pts.push(Point.new(
+            offset_sym(off, mut o, 1.0) + cx + 0.9 * rx * std.f64.cos(rad_offset + overlap * 0.5),
+            offset_sym(off, mut o, 1.0) + cy + 0.9 * ry * std.f64.sin(rad_offset + overlap * 0.5),
+        ))
+    }
+    pts
+}
+
+/// Generates the rough outline of an ellipse centered at `(cx, cy)` with dimensions `(w, h)`.
+pub fn rough_ellipse_outline(cx: f64, cy: f64, w: f64, h: f64, mut o: RoughOptions) -> Path {
+    let rx0 = std.f64.abs(w / 2.0)
+    let ry0 = std.f64.abs(h / 2.0)
+    let psq = std.f64.sqrt(std.f64.TAU * std.f64.sqrt((rx0 * rx0 + ry0 * ry0) / 2.0))
+    let raw_steps = std.f64.max(o.curve_step_count, (o.curve_step_count / std.f64.sqrt(200.0)) * psq)
+    let step_count = std.f64.ceil(std.f64.min(raw_steps, MAX_ELLIPSE_STEPS))
+    let increment = std.f64.TAU / step_count
+    let fit_rand = 1.0 - o.curve_fitting
+    let rx = rx0 + offset_sym(rx0 * fit_rand, mut o, 1.0)
+    let ry = ry0 + offset_sym(ry0 * fit_rand, mut o, 1.0)
+
+    let inner = offset_range(0.4, 1.0, mut o, 1.0)
+    let overlap = increment * offset_range(0.1, inner, mut o, 1.0)
+    let ap1 = compute_ellipse_points(increment, cx, cy, rx, ry, 1.0, overlap, mut o)
+    let out = curve_raw(ap1, mut o)
+    if !o.disable_multi_stroke && o.roughness != 0.0 {
+        let ap2 = compute_ellipse_points(increment, cx, cy, rx, ry, 1.5, 0.0, mut o)
+        out.extend(curve_raw(ap2, mut o))
+    }
+    out
+}
+
+/// Generates rough geometry for an arrowhead pointing from `from` toward `to`.
+@overflow(wrap)
+pub fn rough_arrowhead(
+    from: Point,
+    to: Point,
+    head: Arrowhead,
+    stroke_width: f64,
+    roughness: f64,
+    seed: i64,
+) -> Path {
+    let dir = to.sub(from).normalized()
+    let normal = Point.new(-dir.y, dir.x)
+    let size = std.f64.max(stroke_width * 6.0, 12.0)
+    let head_seed = seed + 500
+    let preserve = roughness < 2.0
+
+    match head {
+        .Bar => {
+            let base = to.sub(dir.scale(size * 0.5))
+            let left = base.add(normal.scale(size * 0.5))
+            let right = base.sub(normal.scale(size * 0.5))
+            let o = RoughOptions {
+                disable_multi_stroke: true
+                preserve_vertices: preserve
+                curve_fitting: 0.95
+                ..RoughOptions.new(std.f64.min(roughness, 1.0), head_seed)
+            }
+            rough_double_line(left.x, left.y, right.x, right.y, mut o)
+        }
+        .Circle | .CircleOutline | .Dot => {
+            let center = to.sub(dir.scale(size * 0.3))
+            let radius = if head == .Dot { size * 0.25 } else { size * 0.3 }
+            let o = RoughOptions {
+                disable_multi_stroke: true
+                preserve_vertices: preserve
+                curve_fitting: 1.0
+                ..RoughOptions.new(std.f64.min(roughness, 0.5), head_seed)
+            }
+            rough_ellipse_outline(center.x, center.y, radius * 2.0, radius * 2.0, mut o)
+        }
+        .Diamond | .DiamondOutline => {
+            let c = to.sub(dir.scale(size * 0.6))
+            let up = c.add(normal.scale(size * 0.4))
+            let down = c.sub(normal.scale(size * 0.4))
+            let back = c.sub(dir.scale(size * 0.4))
+            let front = c.add(dir.scale(size * 0.4))
+            let o = RoughOptions {
+                disable_multi_stroke: true
+                preserve_vertices: preserve
+                curve_fitting: 0.95
+                ..RoughOptions.new(std.f64.min(roughness, 1.0), head_seed)
+            }
+            rough_polygon([up, front, down, back], mut o)
+        }
+        .Arrow => {
+            let base = to.sub(dir.scale(size))
+            let left = base.add(normal.scale(size * 0.45))
+            let right = base.sub(normal.scale(size * 0.45))
+            let o = RoughOptions {
+                disable_multi_stroke: true
+                preserve_vertices: preserve
+                curve_fitting: 0.95
+                ..RoughOptions.new(std.f64.min(roughness, 1.0), head_seed)
+            }
+            let out = rough_double_line(left.x, left.y, to.x, to.y, mut o)
+            out.extend(rough_double_line(right.x, right.y, to.x, to.y, mut o))
+            out
+        }
+        .Triangle | .TriangleOutline => {
+            let base = to.sub(dir.scale(size))
+            let left = base.add(normal.scale(size * 0.45))
+            let right = base.sub(normal.scale(size * 0.45))
+            let o = RoughOptions {
+                disable_multi_stroke: true
+                preserve_vertices: preserve
+                curve_fitting: 0.95
+                ..RoughOptions.new(std.f64.min(roughness, 1.0), head_seed)
+            }
+            rough_polygon([to, left, right], mut o)
+        }
+        _ => {
+            // Cardinality / crowfoot variants: open chevron strokes
+            let base = to.sub(dir.scale(size))
+            let left = base.add(normal.scale(size * 0.45))
+            let right = base.sub(normal.scale(size * 0.45))
+            let o = RoughOptions {
+                disable_multi_stroke: true
+                preserve_vertices: preserve
+                curve_fitting: 0.95
+                ..RoughOptions.new(std.f64.min(roughness, 1.0), head_seed)
+            }
+            let out = rough_double_line(left.x, left.y, to.x, to.y, mut o)
+            out.extend(rough_double_line(right.x, right.y, to.x, to.y, mut o))
+            out
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scanline Fill Patterns (Hachure, CrossHatch, Zigzag)
+// ---------------------------------------------------------------------------
+
+priv fn compute_fill_gap(gap: f64, extent: f64, edge_count: u64) -> f64 {
+    let edges = std.f64.max(edge_count.to_f64(), 1.0)
+    let max_lines = std.f64.clamp(MAX_FILL_CROSSINGS / edges, 1.0, MAX_FILL_LINES)
+    std.f64.max(gap, extent / max_lines)
+}
+
+priv fn sort_f64(mut xs: Vec<f64>) {
+    xs.sort_by { a, b =>
+        if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    }
+}
+
+/// Generates parallel scanline hachure strokes clipped to `poly` at `angle_deg` degrees.
+pub fn hachure_polygon(
+    poly: [Point],
+    gap: f64,
+    angle_deg: f64,
+    seed: i64,
+    jitter: f64,
+) -> Vec<Path> {
+    let out: Vec<Path> = []
+    if poly.len() < 3 || gap <= 0.0 || std.f64.is_nan(gap) {
+        return out
+    }
+    let rad = angle_deg * std.f64.PI / 180.0
+    let (s, c) = std.f64.sin_cos(rad)
+
+    let pts: Vec<Point> = Vec.with_capacity(poly.len())
+    let vmin = std.f64.INFINITY
+    let vmax = std.f64.NEG_INFINITY
+    for p in poly {
+        let rx = p.x * c + p.y * s
+        let ry = -p.x * s + p.y * c
+        vmin = std.f64.min(vmin, ry)
+        vmax = std.f64.max(vmax, ry)
+        pts.push(Point.new(rx, ry))
+    }
+
+    let step = compute_fill_gap(gap, vmax - vmin, pts.len())
+    let rng = HachureRng.new(seed)
+    let v = vmin + step * 0.5
+    let n = pts.len()
+    while v < vmax {
+        let jv = v + rng.range(-jitter, jitter)
+        let xs: Vec<f64> = []
+        for i in 0..n {
+            let a = pts[i]
+            let b = pts[(i + 1) % n]
+            if (a.y <= jv && b.y > jv) || (b.y <= jv && a.y > jv) {
+                let t = (jv - a.y) / (b.y - a.y)
+                xs.push(a.x + (b.x - a.x) * t)
+            }
+        }
+        sort_f64(mut xs)
+        let k: u64 = 0
+        while k + 1 < xs.len() {
+            let x0 = xs[k]
+            let x1 = xs[k + 1]
+            if x1 - x0 >= 1.0 {
+                let p0 = Point.new(x0 * c - jv * s, x0 * s + jv * c)
+                let p1 = Point.new(x1 * c - jv * s, x1 * s + jv * c)
+                let seg = Path.with_capacity(2)
+                seg.move_to(p0.x, p0.y)
+                seg.line_to(p1.x, p1.y)
+                out.push(move seg)
+            }
+            k += 2
+        }
+        v += step
+    }
+    out
+}
+
+/// Generates two orthogonal passes of scanline hachure strokes over `poly`.
+@overflow(wrap)
+pub fn cross_hatch_polygon(
+    poly: [Point],
+    gap: f64,
+    angle_deg: f64,
+    seed: i64,
+    jitter: f64,
+) -> Vec<Path> {
+    let sets = hachure_polygon(poly, gap, angle_deg, seed, jitter)
+    for p in hachure_polygon(poly, gap, angle_deg + 90.0, seed + 50, jitter) {
+        sets.push(p.clone())
+    }
+    sets
+}
+
+/// Generates horizontal zigzag fill strokes clipped to `poly`.
+@overflow(wrap)
+pub fn zigzag_polygon(poly: [Point], roughness: f64, seed: i64) -> Vec<Path> {
+    let out: Vec<Path> = []
+    if poly.len() < 3 {
+        return out
+    }
+    let .Some(b) = Bounds.from_points(poly) else { return out }
+    let rng = HachureRng.new(seed + 200)
+    let w = b.width()
+    let h = b.height()
+    let base_gap = compute_fill_gap(7.0 + roughness * 3.0, h, poly.len())
+    let gap = std.f64.max(base_gap, std.f64.max(w / MAX_ZIGZAG_STEPS, std.f64.sqrt((w / MAX_ZIGZAG_STEPS) * h)))
+    let y = b.min_y + gap * 0.5
+    let flip = false
+    let n = poly.len()
+    while y < b.max_y {
+        let jy = y + rng.range(-roughness, roughness)
+        let xs: Vec<f64> = []
+        for i in 0..n {
+            let a = poly[i]
+            let pt_b = poly[(i + 1) % n]
+            if (a.y <= jy && pt_b.y > jy) || (pt_b.y <= jy && a.y > jy) {
+                let t = (jy - a.y) / (pt_b.y - a.y)
+                xs.push(a.x + (pt_b.x - a.x) * t)
+            }
+        }
+        sort_f64(mut xs)
+        let k: u64 = 0
+        while k + 1 < xs.len() {
+            let x0 = xs[k]
+            let x1 = xs[k + 1]
+            if x1 - x0 >= 2.0 {
+                let line = Path.new()
+                line.move_to(x0, jy)
+                let xx = x0
+                while xx < x1 {
+                    let nx = std.f64.min(xx + gap, x1)
+                    let mid = jy + if flip { -gap / 2.0 } else { gap / 2.0 }
+                    line.line_to(nx, mid)
+                    line.line_to(nx, jy)
+                    xx = nx
+                }
+                out.push(move line)
+            }
+            k += 2
+        }
+        flip = !flip
+        y += gap
+    }
+    out
+}
+
+/// Generates fill stroke paths for `poly` according to `style`.
+/// Returns an empty vector for `FillStyle.Solid` (which uses the solid `fill_path` directly).
+@overflow(wrap)
+pub fn generate_fill(poly: [Point], style: FillStyle, roughness: f64, seed: i64) -> Vec<Path> {
+    let gap = 6.0 + roughness * 3.0
+    let jitter = roughness * 0.7
+    match style {
+        .Hachure => hachure_polygon(poly, gap, -41.0, seed + 100, jitter)
+        .CrossHatch => cross_hatch_polygon(poly, gap, -41.0, seed + 100, jitter)
+        .Zigzag => zigzag_polygon(poly, roughness, seed)
+        .Solid => []
+    }
+}

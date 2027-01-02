@@ -1,0 +1,199 @@
+/// Bidirectional conversion between `std.json.Value` and `lua.Value`.
+namespace script_engine
+
+/// Maximum nesting depth permitted during JSON <-> Lua conversion.
+priv const MAX_CONVERT_DEPTH: u64 = 128
+
+/// Maximum exact integer representable without loss in IEEE-754 binary64 (2^53).
+priv const MAX_SAFE_INT: f64 = 9007199254740992.0
+
+/// Convert a `std.json.Value` into a `lua.Value`.
+///
+/// JSON arrays become 1-based Lua tables (`1..=n`), JSON objects become string-keyed
+/// Lua tables, JSON numbers become Lua `Num` (f64), booleans and strings map directly,
+/// and `Null` becomes `Nil`.
+pub fn to_lua(value: std.json.Value) -> lua.Value {
+    to_lua_depth(value, 0)
+}
+
+priv fn to_lua_depth(value: std.json.Value, depth: u64) -> lua.Value {
+    if depth >= MAX_CONVERT_DEPTH {
+        return .Nil
+    }
+    match value {
+        .Null => .Nil,
+        .Bool { value: b } => .Bool(b),
+        .Number { value: num } => {
+            let n: f64 = try { std.json.decode<f64>(num.text)? } catch { std.json.Bad { .. } => 0.0 }
+            .Num(n)
+        },
+        .Str { value: s } => lua.Value.from_str(s),
+        .List { items } => {
+            let entries: Vec<lua.Entry> = Vec.with_capacity(items.len())
+            for i in 0..items.len() {
+                let item = to_lua_depth(items.get(i), depth + 1)
+                entries.push(lua.Entry {
+                    key: lua.Value.from_i64((i + 1).to_i64()),
+                    value: move item,
+                })
+            }
+            .Table(move entries)
+        },
+        .Object { keys, values } => {
+            let len: u64 = std.num.min<u64>(keys.len(), values.len())
+            let entries: Vec<lua.Entry> = Vec.with_capacity(len)
+            for i in 0..len {
+                let v = to_lua_depth(values.get(i), depth + 1)
+                entries.push(lua.Entry {
+                    key: lua.Value.from_str(keys.get(i)),
+                    value: move v,
+                })
+            }
+            .Table(move entries)
+        },
+    }
+}
+
+/// Convert a `lua.Value` into a `std.json.Value`.
+///
+/// Non-empty Lua tables whose keys form a dense 1-based integer sequence `1..=n`
+/// convert to JSON arrays in index order; empty tables and tables with string or
+/// sparse keys convert to JSON objects. Exact integer Lua numbers within the safe
+/// binary64 integer range convert to integer JSON numbers (e.g. `42`, not `42.0`).
+/// Non-finite numbers (NaN/Infinity), invalid UTF-8 strings, and Lua functions fail
+/// with `Error.Kind.Conversion`.
+pub fn from_lua(value: lua.Value) -> std.json.Value fails { Error } {
+    from_lua_depth(value, 0)?
+}
+
+priv fn from_lua_depth(value: lua.Value, depth: u64) -> std.json.Value fails { Error } {
+    if depth >= MAX_CONVERT_DEPTH {
+        fail Error.conversion("value nesting exceeds maximum depth ($MAX_CONVERT_DEPTH)")
+    }
+    match value {
+        .Nil => .Null,
+        .Bool(b) => .Bool { value: b },
+        .Num(x) => lua_num_to_json(x)?,
+        .Str(bs) => {
+            let s: str = try { std.text.from_utf8_slice(bs)? } catch {
+                std.Malformed { .. } => fail Error.conversion("Lua string is not valid UTF-8"),
+            }
+            .Str { value: move s }
+        },
+        .Table(entries) => lua_table_to_json(entries, depth)?,
+        .Function => fail Error.conversion("Lua function cannot be converted to JSON"),
+    }
+}
+
+priv fn lua_num_to_json(x: f64) -> std.json.Value fails { Error } {
+    if !std.f64.is_finite(x) {
+        fail Error.conversion("non-finite Lua number cannot be represented in JSON")
+    }
+    if std.f64.trunc(x) == x && x >= -MAX_SAFE_INT && x <= MAX_SAFE_INT {
+        // Normalize -0.0 to 0.
+        let n: i64 = if x == 0.0 { 0 } else { x.to_i64() }
+        std.json.Value.from_i64(n)
+    } else {
+        std.json.Value.from_f64(x)
+    }
+}
+
+priv fn lua_table_to_json(entries: [lua.Entry], depth: u64) -> std.json.Value fails { Error } {
+    let n: u64 = entries.len()
+    if n == 0 {
+        return std.json.object().finish()
+    }
+    // Check whether all keys form a dense 1-based sequence 1..=n (in any order).
+    let seen: Vec<bool> = Vec.filled(n, false)
+    let order: Vec<u64> = Vec.filled(n, 0)
+    let is_array = for i in 0..n {
+        if lua.Value.as_i64(entries[i].key) is .Some(k) {
+            if k >= 1 && k.to_u64() <= n {
+                let idx: u64 = (k - 1).to_u64()
+                if seen[idx] {
+                    break false
+                }
+                seen[idx] = true
+                order[idx] = i
+            } else {
+                break false
+            }
+        } else {
+            break false
+        }
+    } else {
+        true
+    }
+    if is_array {
+        let items: Vec<std.json.Value> = Vec.with_capacity(n)
+        for idx in 0..n {
+            let entry_idx: u64 = order[idx]
+            items.push(from_lua_depth(entries[entry_idx].value, depth + 1)?)
+        }
+        return .List { items: move items.items }
+    }
+    let obj = std.json.object()
+    for i in 0..n {
+        if entries[i].key is .Nil {
+            continue
+        }
+        let key: str = lua_key_to_str(entries[i].key)?
+        let val = from_lua_depth(entries[i].value, depth + 1)?
+        obj.push(key, val)
+    }
+    obj.finish()
+}
+
+priv fn lua_key_to_str(key: lua.Value) -> str fails { Error } {
+    match key {
+        .Str(bs) => try { std.text.from_utf8_slice(bs)? } catch {
+            std.Malformed { .. } => fail Error.conversion("Lua table key is not valid UTF-8"),
+        },
+        .Num(x) => {
+            let jv = lua_num_to_json(x)?
+            jv.encode()
+        },
+        .Bool(b) => if b { "true" } else { "false" },
+        .Nil => fail Error.conversion("Lua table key cannot be nil"),
+        .Table(_) => fail Error.conversion("Lua table cannot be used as a JSON object key"),
+        .Function => fail Error.conversion("Lua function cannot be used as a JSON object key"),
+    }
+}
+
+/// Convert a slice of `std.json.Value` arguments into `Vec<lua.Value>`.
+pub fn to_lua_args(args: [std.json.Value]) -> Vec<lua.Value> {
+    let out: Vec<lua.Value> = Vec.with_capacity(args.len())
+    for i in 0..args.len() {
+        out.push(to_lua(args[i]))
+    }
+    out
+}
+
+/// Convert a slice of `lua.Value` arguments into `Vec<std.json.Value>`.
+pub fn from_lua_args(args: [lua.Value]) -> Vec<std.json.Value> fails { Error } {
+    let out: Vec<std.json.Value> = Vec.with_capacity(args.len())
+    for i in 0..args.len() {
+        out.push(from_lua(args[i])?)
+    }
+    out
+}
+
+/// Format a `lua.Value` into a human-readable string for `log(...)` output.
+priv fn format_lua_arg(value: lua.Value) -> str fails { Error } {
+    match value {
+        .Nil => "nil",
+        .Bool(b) => if b { "true" } else { "false" },
+        .Str(bs) => try { std.text.from_utf8_slice(bs)? } catch {
+            std.Malformed { .. } => fail Error.conversion("Lua string is not valid UTF-8"),
+        },
+        .Num(x) => {
+            let jv = lua_num_to_json(x)?
+            jv.encode()
+        },
+        .Table(_) => {
+            let jv = from_lua(value)?
+            jv.encode()
+        },
+        .Function => "<function>",
+    }
+}

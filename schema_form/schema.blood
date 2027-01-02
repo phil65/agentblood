@@ -1,0 +1,655 @@
+/// A JSON Schema extracted as a tree of form fields.
+namespace schema_form
+
+/// A `format` that is checked. Others are only annotations, as in JSON Schema.
+@derive(std.Copy, std.Eq, std.Show)
+pub enum Format {
+    Email
+    Uri
+    /// `YYYY-MM-DD`.
+    Date
+    /// RFC 3339, e.g. `2026-11-30T14:00:00+01:00`.
+    DateTime
+}
+
+/// One selectable option of a choice field.
+@derive(std.Eq)
+pub struct Choice {
+    pub value: std.json.Value
+    pub label: str
+    pub description: Option<str> = .None
+}
+
+/// One field of a form: a property of an object, the item of a list, or the whole schema.
+@derive(std.Eq)
+pub struct Field {
+    /// Name of the property, empty for an item and for the whole schema.
+    pub name: str
+    /// The schema's `title`, else the name.
+    pub label: str
+    pub description: Option<str> = .None
+    /// Whether the key must be present in the object.
+    pub required: bool = false
+    /// An empty input can stand for `null` even when the key is required.
+    pub nullable: bool = false
+    pub default_value: Option<std.json.Value> = .None
+    pub kind: Kind
+}
+
+/// What is entered in a field, with its limits.
+@derive(std.Eq)
+pub enum Kind {
+    Text {
+        min_length: Option<u64> = .None
+        max_length: Option<u64> = .None
+        format: Option<Format> = .None
+    }
+    Integer {
+        minimum: Option<i64> = .None
+        maximum: Option<i64> = .None
+    }
+    Number {
+        minimum: Option<f64> = .None
+        maximum: Option<f64> = .None
+    }
+    Boolean
+    /// One of several.
+    Choice {
+        options: Vec<Choice>
+    }
+    /// Several of several.
+    Choices {
+        options: Vec<Choice>
+        min_items: Option<u64> = .None
+        max_items: Option<u64> = .None
+    }
+    /// An object with its properties.
+    Group {
+        fields: Vec<Field>
+    }
+    /// An array with a row for each item.
+    List {
+        item: Box<Field>
+        min_items: Option<u64> = .None
+        max_items: Option<u64> = .None
+    }
+    /// Anything else, entered as JSON text.
+    Json
+}
+
+/// Extracts the root [[Field]] from a JSON Schema value.
+pub fn Field.from_schema(root: std.json.Value) -> Field {
+    let doc = SchemaDoc { root: root.clone(), path: Vec.new() }
+    extract_field(mut doc, "", "", root, true)
+}
+
+/// Whether the user must enter a non-blank value for this field.
+pub fn Field.needs_input(f: Field) -> bool {
+    f.required && !f.nullable
+}
+
+priv struct SchemaDoc {
+    pub root: std.json.Value
+    /// Canonical JSON Pointers currently active on the resolution stack.
+    /// Siblings may reuse the same definition; only ancestors trigger cycle fallback.
+    pub path: Vec<str>
+}
+
+priv fn extract_field(mut doc: SchemaDoc, name: str, start_ptr: str, start_schema: std.json.Value, required: bool) -> Field {
+    let depth = doc.path.len()
+    let label: Option<str> = .None
+    let description: Option<str> = .None
+    let default_value: Option<std.json.Value> = .None
+    let nullable = false
+    let cur_ptr = start_ptr.clone()
+    let cur = start_schema.clone()
+
+    let kind: Kind = loop {
+        if doc.path.contains(cur_ptr) {
+            break .Json
+        }
+        doc.path.push(cur_ptr.clone())
+
+        // An annotation at the use site takes precedence over one in the definition.
+        if label.is_none() {
+            label = get_str(cur, "title")
+        }
+        if description.is_none() {
+            description = get_str(cur, "description")
+        }
+        if default_value.is_none() {
+            if cur.get_view("default") is .Some(d) {
+                default_value = .Some(d.to_owned())
+            }
+        }
+
+        if cur.get_view(r"$ref") is .Some(ref_val) {
+            let ref_str = ref_val.as_str()
+            if ref_str is .Some(rs) {
+                if resolve_local_ref(doc.root, rs) is .Some((target_ptr, target_val)) {
+                    cur_ptr = target_ptr
+                    cur = target_val
+                    continue
+                }
+            }
+            break .Json
+        }
+
+        if find_nullable_branch(cur) is .Some((branch_key, branch_ix, inner)) {
+            nullable = true
+            cur_ptr = "$cur_ptr/$branch_key/$branch_ix"
+            cur = inner
+            continue
+        }
+
+        let ty_str: Option<str> = if cur.get_view("type") is .Some(ty_val) {
+            if non_null_pair(ty_val) is .Some((_, inner_ty)) {
+                nullable = true
+                inner_ty.as_str()
+            } else {
+                ty_val.as_str()
+            }
+        } else {
+            .None
+        }
+        break kind_from_schema(mut doc, cur_ptr, cur, ty_str)
+    }
+
+    while doc.path.len() > depth {
+        let _ = (try doc.path.pop()).ok()
+    }
+
+    Field {
+        name: name.clone()
+        label: label ?? name.clone()
+        description
+        required
+        nullable
+        default_value
+        kind
+    }
+}
+
+priv fn find_nullable_branch(schema: std.json.Value) -> Option<(str, u64, std.json.Value)> {
+    if schema.get_view("anyOf") is .Some(v) {
+        if non_null_pair(v) is .Some((ix, inner)) {
+            return .Some(("anyOf", ix, inner))
+        }
+    }
+    if schema.get_view("oneOf") is .Some(v) {
+        if non_null_pair(v) is .Some((ix, inner)) {
+            return .Some(("oneOf", ix, inner))
+        }
+    }
+    .None
+}
+
+/// The non-null half of a 2-element array of type names or schemas, in either order.
+priv fn non_null_pair(pair: view std.json.Value) -> Option<(u64, std.json.Value)> {
+    match pair {
+        .List { items } => {
+            if items.len() != 2 {
+                return .None
+            }
+            let a = items.get(0)
+            let b = items.get(1)
+            let a_null = is_null_branch(a)
+            let b_null = is_null_branch(b)
+            if a_null && !b_null {
+                .Some((1, b.clone()))
+            } else if !a_null && b_null {
+                .Some((0, a.clone()))
+            } else {
+                .None
+            }
+        }
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => .None
+    }
+}
+
+priv fn is_null_branch(v: view std.json.Value) -> bool {
+    if v.as_str() == .Some("null") {
+        return true
+    }
+    if v.get_view("type") is .Some(t) {
+        return t.as_str() == .Some("null")
+    }
+    false
+}
+
+priv fn kind_from_schema(mut doc: SchemaDoc, cur_ptr: str, schema: std.json.Value, ty: Option<str>) -> Kind {
+    if extract_choices(schema) is .Some(options) {
+        return .Choice { options }
+    }
+    if has_any_key(schema, ["anyOf", "oneOf", "allOf", "const"]) {
+        return .Json
+    }
+    match ty {
+        .Some("string") => .Text {
+            min_length: extract_count(schema, "minLength", true)
+            max_length: extract_count(schema, "maxLength", false)
+            format: match get_str(schema, "format") {
+                .Some("email") => .Some(.Email)
+                .Some("uri") => .Some(.Uri)
+                .Some("date") => .Some(.Date)
+                .Some("date-time") => .Some(.DateTime)
+                _ => .None
+            }
+        }
+        .Some("integer") => .Integer {
+            minimum: extract_integer(schema, "minimum", true)
+            maximum: extract_integer(schema, "maximum", false)
+        }
+        .Some("number") => .Number {
+            minimum: get_f64(schema, "minimum")
+            maximum: get_f64(schema, "maximum")
+        }
+        .Some("boolean") => .Boolean
+        .Some("array") => {
+            if schema.get_view("prefixItems").is_some() {
+                return .Json
+            }
+            let .Some(items_view) = schema.get_view("items") else {
+                return .Json
+            }
+            if !items_view.is_object() {
+                return .Json
+            }
+            let min_items = extract_count(schema, "minItems", true)
+            let max_items = extract_count(schema, "maxItems", false)
+            let item = extract_field(mut doc, "", "$cur_ptr/items", items_view.to_owned(), true)
+            if !item.nullable {
+                if item.kind is .Choice { options } {
+                    return .Choices { options: options.clone(), min_items, max_items }
+                }
+            }
+            .List { item: Box.new(move item), min_items, max_items }
+        }
+        .None => {
+            if schema.get_view("type").is_some() {
+                return .Json
+            }
+            extract_group(mut doc, cur_ptr, schema)
+        }
+        .Some("object") => extract_group(mut doc, cur_ptr, schema)
+        .Some(_) => .Json
+    }
+}
+
+priv fn extract_group(mut doc: SchemaDoc, cur_ptr: str, schema: std.json.Value) -> Kind {
+    let .Some(props_view) = schema.get_view("properties") else {
+        return .Json
+    }
+    let props = props_view.to_owned()
+    match props {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            if n == 0 {
+                if schema.get_view("additionalProperties") is .Some(ap) {
+                    if ap.as_bool() != .Some(false) {
+                        return .Json
+                    }
+                }
+            }
+            let required_names = extract_required_set(schema)
+            let fields: Vec<Field> = Vec.new()
+            for i in 0..n {
+                let prop_name = keys.get(i).clone()
+                let prop_schema = values.get(i).clone()
+                let prop_ptr = "$cur_ptr/properties/${escape_pointer(prop_name)}"
+                let req = required_names.contains(prop_name)
+                fields.push(extract_field(mut doc, prop_name, prop_ptr, prop_schema, req))
+            }
+            .Group { fields }
+        }
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => .Json
+    }
+}
+
+priv fn extract_required_set(schema: std.json.Value) -> Set<str> {
+    let out: Set<str> = Set.new()
+    if schema.get_view("required") is .Some(req_view) {
+        if req_view is .List { items } {
+            for i in 0..items.len() {
+                if items.get(i).as_str() is .Some(name) {
+                    let _ = out.insert(move name)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The options of a choice schema: `oneOf` or `anyOf` of `const` with optional `title`, or `enum`.
+priv fn extract_choices(schema: std.json.Value) -> Option<Vec<Choice>> {
+    let titled_key: Option<str> = if schema.get_view("oneOf") is .Some(v) && v.is_array() {
+        .Some("oneOf")
+    } else if schema.get_view("anyOf") is .Some(v) && v.is_array() {
+        .Some("anyOf")
+    } else {
+        .None
+    }
+    if titled_key is .Some(key) {
+        if schema.get_view(key) is .Some(arr) {
+            if arr is .List { items } {
+                if items.len() == 0 {
+                    return .None
+                }
+                let out: Vec<Choice> = Vec.new()
+                for i in 0..items.len() {
+                    let entry = items.get(i)
+                    let .Some(const_view) = entry.get_view("const") else {
+                        return .None
+                    }
+                    let val = const_view.to_owned()
+                    let entry_owned = entry.clone()
+                    let label = get_str(entry_owned, "title") ?? shown(val)
+                    let description = get_str(entry_owned, "description")
+                    out.push(Choice { value: val, label, description })
+                }
+                return .Some(out)
+            }
+        }
+    }
+    if schema.get_view("enum") is .Some(en) {
+        if en is .List { items } {
+            if items.len() == 0 {
+                return .None
+            }
+            let out: Vec<Choice> = Vec.new()
+            for i in 0..items.len() {
+                let val = items.get(i).clone()
+                let label = shown(val)
+                out.push(Choice { value: val, label, description: .None })
+            }
+            return .Some(out)
+        }
+    }
+    .None
+}
+
+priv fn has_any_key(schema: std.json.Value, keys: [str]) -> bool {
+    for k in keys {
+        if schema.get_view(k).is_some() {
+            return true
+        }
+    }
+    false
+}
+
+priv fn extract_count(schema: std.json.Value, key: str, ceil: bool) -> Option<u64> {
+    let .Some(v) = schema.get_view(key) else {
+        return .None
+    }
+    if v.as_u64() is .Some(u) {
+        return .Some(u)
+    }
+    if v.as_f64() is .Some(f) {
+        if std.f64.is_finite(f) && f >= 0.0 {
+            let rounded = if ceil { std.f64.ceil(f) } else { std.f64.floor(f) }
+            if rounded >= 0.0 {
+                return .Some(rounded.to_u64())
+            }
+        }
+    }
+    .None
+}
+
+priv fn extract_integer(schema: std.json.Value, key: str, ceil: bool) -> Option<i64> {
+    let .Some(v) = schema.get_view(key) else {
+        return .None
+    }
+    if v.as_i64() is .Some(n) {
+        return .Some(n)
+    }
+    if v.as_f64() is .Some(f) {
+        if std.f64.is_finite(f) {
+            let rounded = if ceil { std.f64.ceil(f) } else { std.f64.floor(f) }
+            return .Some(rounded.to_i64())
+        }
+    }
+    .None
+}
+
+priv fn get_f64(schema: std.json.Value, key: str) -> Option<f64> {
+    let .Some(v) = schema.get_view(key) else {
+        return .None
+    }
+    v.as_f64()
+}
+
+priv fn get_str(schema: std.json.Value, key: str) -> Option<str> {
+    let .Some(v) = schema.get_view(key) else {
+        return .None
+    }
+    v.as_str()
+}
+
+/// A value as text: a string as it is, anything else as compact JSON.
+priv fn shown(value: std.json.Value) -> str {
+    match value {
+        .Str { value: text } => text.clone()
+        .Null | .Bool { .. } | .Number { .. } | .List { .. } | .Object { .. } => value.encode()
+    }
+}
+
+/// Escapes a property name as a single RFC 6901 JSON Pointer step.
+priv fn escape_pointer(name: str) -> str {
+    name.replace("~", "~0").replace("/", "~1")
+}
+
+/// Unescapes a single RFC 6901 JSON Pointer token (`~1` -> `/`, `~0` -> `~`).
+priv fn unescape_pointer(token: str) -> Option<str> {
+    let out = ""
+    let b: [u8] = token
+    let i: u64 = 0
+    let start: u64 = 0
+    while i < b.len {
+        if b[i] == '~' {
+            if i + 1 >= b.len {
+                return .None
+            }
+            if i > start {
+                out.push(token[start..i])
+            }
+            let next = b[i + 1]
+            if next == '0' {
+                out.push("~")
+            } else if next == '1' {
+                out.push("/")
+            } else {
+                return .None
+            }
+            i += 2
+            start = i
+        } else {
+            i += 1
+        }
+    }
+    if start < b.len {
+        out.push(token[start..b.len])
+    }
+    .Some(out)
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        .Some(b - '0')
+    } else if b >= 'a' && b <= 'f' {
+        .Some(b - 'a' + 10)
+    } else if b >= 'A' && b <= 'F' {
+        .Some(b - 'A' + 10)
+    } else {
+        .None
+    }
+}
+
+/// Percent-decodes a URI fragment into a UTF-8 string.
+priv fn decode_uri_fragment(fragment: str) -> Option<str> {
+    let b: [u8] = fragment
+    let out = std.bytes.Bytes.with_capacity(b.len)
+    let i: u64 = 0
+    while i < b.len {
+        if b[i] == '%' {
+            if i + 2 >= b.len {
+                return .None
+            }
+            let .Some(hi) = hex_val(b[i + 1]) else { return .None }
+            let .Some(lo) = hex_val(b[i + 2]) else { return .None }
+            out.push_byte((hi << 4) | lo)
+            i += 3
+        } else {
+            out.push_byte(b[i])
+            i += 1
+        }
+    }
+    try { .Some(out.to_str()?) } catch { std.Malformed { .. } => .None }
+}
+
+/// Resolves a local JSON Schema `$ref` (`#...`) against `root`, returning its canonical pointer and value.
+priv fn resolve_local_ref(root: std.json.Value, reference: str) -> Option<(str, std.json.Value)> {
+    if !reference.starts_with("#") {
+        return .None
+    }
+    let fragment = reference[1..reference.len()].clone()
+    let .Some(pointer) = decode_uri_fragment(fragment) else {
+        return .None
+    }
+    resolve_pointer(root, pointer)
+}
+
+/// Resolves an RFC 6901 JSON Pointer against `root`, returning canonical pointer + target value.
+priv fn resolve_pointer(root: std.json.Value, pointer: str) -> Option<(str, std.json.Value)> {
+    if pointer.is_empty() {
+        return .Some(("", root.clone()))
+    }
+    if !pointer.starts_with("/") {
+        return .None
+    }
+    let rest = pointer[1..pointer.len()].clone()
+    let tokens = rest.split("/")
+    let cur = root.clone()
+    let canon = ""
+    for tok in tokens {
+        let .Some(step) = unescape_pointer(tok) else {
+            return .None
+        }
+        canon.push("/")
+        canon.push(escape_pointer(step))
+        match cur {
+            .Object { .. } => {
+                let .Some(next) = cur.get_view(step) else {
+                    return .None
+                }
+                cur = next.to_owned()
+            }
+            .List { items } => {
+                let .Some(ix) = parse_array_index(step) else {
+                    return .None
+                }
+                if ix >= items.len() {
+                    return .None
+                }
+                cur = items.get(ix).clone()
+            }
+            .Null | .Bool { .. } | .Number { .. } | .Str { .. } => return .None
+        }
+    }
+    .Some((canon, cur))
+}
+
+priv fn parse_array_index(token: str) -> Option<u64> {
+    if token.is_empty() {
+        return .None
+    }
+    if token == "0" {
+        return .Some(0)
+    }
+    if token.byte(0) == '0' {
+        return .None
+    }
+    try { .Some(std.num.parse_u64(token)?) } catch {
+        std.Malformed { .. } => .None
+        std.Overflow { .. } => .None
+    }
+}
+
+/// Semantic JSON equality per JSON Schema (numeric value equality and key-order-independent objects).
+priv fn json_eq(a: std.json.Value, b: std.json.Value) -> bool {
+    match a {
+        .Null => b.is_null()
+        .Bool { value: ba } => b.as_bool() == .Some(ba)
+        .Str { value: sa } => match b {
+            .Str { value: sb } => sa == sb
+            .Null | .Bool { .. } | .Number { .. } | .List { .. } | .Object { .. } => false
+        }
+        .Number { .. } => {
+            if !b.is_number() {
+                return false
+            }
+            if a.as_i64() is .Some(ia) && b.as_i64() is .Some(ib) {
+                return ia == ib
+            }
+            if a.as_u64() is .Some(ua) && b.as_u64() is .Some(ub) {
+                return ua == ub
+            }
+            if a.as_f64() is .Some(fa) && b.as_f64() is .Some(fb) {
+                return fa == fb
+            }
+            a == b
+        }
+        .List { items: la } => {
+            match b {
+                .List { items: lb } => {
+                    if la.len() != lb.len() {
+                        return false
+                    }
+                    for i in 0..la.len() {
+                        if !json_eq(la.get(i), lb.get(i)) {
+                            return false
+                        }
+                    }
+                    true
+                }
+                .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => false
+            }
+        }
+        .Object { keys: ka, values: va } => {
+            match b {
+                .Object { keys: kb, values: vb } => {
+                    let map_a = object_last_map(ka, va)
+                    let map_b = object_last_map(kb, vb)
+                    if map_a.len() != map_b.len() {
+                        return false
+                    }
+                    for k in map_a.keys_view() {
+                        let .Some(va_i) = map_a.get_view(k) else { return false }
+                        let .Some(vb_i) = map_b.get_view(k) else { return false }
+                        if !json_eq(va_i.to_owned(), vb_i.to_owned()) {
+                            return false
+                        }
+                    }
+                    true
+                }
+                .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => false
+            }
+        }
+    }
+}
+
+priv fn object_last_map(keys: buf<str>, values: buf<std.json.Value>) -> Map<str, std.json.Value> {
+    let out: Map<str, std.json.Value> = Map.new()
+    let n = std.num.min<u64>(keys.len(), values.len())
+    for i in 0..n {
+        out.insert(keys.get(i).clone(), values.get(i).clone())
+    }
+    out
+}
+
+/// Formats an `f64` for user-facing messages (`1.0` -> `"1"`, `2.5` -> `"2.5"`).
+priv fn format_f64_clean(x: f64) -> str {
+    if std.f64.is_finite(x) && x == std.f64.trunc(x) && x >= -9007199254740992.0 && x <= 9007199254740992.0 {
+        return "${x.to_i64()}"
+    }
+    "$x"
+}

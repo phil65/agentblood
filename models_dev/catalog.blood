@@ -1,0 +1,138 @@
+/// All models of all providers in the models.dev catalog, with ID and name lookup.
+namespace models_dev
+
+/// All models of all providers.
+pub struct Catalog {
+    priv providers: std.OrderedMap<str, Provider> = std.OrderedMap.new()
+    /// The provider that is the maker of a model, by the model's ID.
+    priv makers: Map<str, str> = Map.new()
+    priv outdated: bool = false
+}
+
+/// Parses `https://models.dev/api.json` from a UTF-8 string.
+/// Models and providers in a shape this version does not know are left out.
+pub fn Catalog.from_json(text: str) -> Catalog fails { Error } {
+    Catalog.from_json_bytes(std.bytes.of_str(text))?
+}
+
+/// Parses `https://models.dev/api.json` from raw UTF-8 JSON bytes.
+/// Models and providers in a shape this version does not know are left out.
+pub fn Catalog.from_json_bytes(bytes: [u8]) -> Catalog fails { Error } {
+    let cur = std.json.Cursor.new(bytes)
+    let entries: Vec<(str, Provider)> = []
+    try {
+        while cur.next_field()? is .Some(field) {
+            let key = field.key_str()?
+            let parsed: Option<Provider> = try decode_provider(field.value)
+            if parsed is .Some(provider) {
+                entries.push((move key, move provider))
+            }
+        }
+    } catch {
+        e => fail Error.Json { message: e.format() }
+    }
+    if !cur.at_end() {
+        fail Error.Json { message: "trailing data after catalog JSON" }
+    }
+    entries.sort_by(|a, b| std.text.cmp(a.0, b.0))
+    let providers: std.OrderedMap<str, Provider> = std.OrderedMap.with_capacity(entries.len())
+    let makers: Map<str, str> = Map.new()
+    for pair in entries {
+        let pkey = pair.0.clone()
+        let provider = pair.1.clone()
+        for i in 0..provider.models.len() {
+            let .Some(mkey_v) = provider.models.key_view_at(i) else { continue }
+            let .Some(model_v) = provider.models.value_view_at(i) else { continue }
+            if model_v.canonical_model_id is .Some(canonical) {
+                if split_once(canonical, "/") is .Some((cp, cm)) {
+                    if cp == pkey && cm == mkey_v.to_owned() {
+                        makers.insert(mkey_v.to_owned(), pkey.clone())
+                    }
+                }
+            }
+        }
+        providers.insert(move pkey, move provider)
+    }
+    Catalog { providers, makers, outdated: false }
+}
+
+/// Whether this is an old copy, because the server could not be asked for a newer one.
+pub fn Catalog.is_outdated(c: Catalog) -> bool {
+    c.outdated
+}
+
+/// The providers, in the order of their IDs.
+pub fn Catalog.providers(c: Catalog) -> Vec<Provider> {
+    c.providers.values()
+}
+
+/// A provider by its ID.
+pub fn Catalog.provider(c: Catalog, id: str) -> Option<Provider> {
+    c.providers.get_cloned(id)
+}
+
+/// A model as `provider` serves it.
+pub fn Catalog.model(c: Catalog, provider: str, id: str) -> Option<Model> {
+    let .Some(p) = c.providers.get_view(provider) else { return .None }
+    p.models.get_cloned(id)
+}
+
+/// Every model of every provider, in provider-ID and model-ID order.
+pub fn Catalog.models(c: Catalog) -> Vec<(Provider, Model)> {
+    let out: Vec<(Provider, Model)> = []
+    for i in 0..c.providers.len() {
+        let .Some(pv) = c.providers.value_view_at(i) else { continue }
+        let p = pv.to_owned()
+        for k in 0..p.models.len() {
+            let .Some(mv) = p.models.value_view_at(k) else { continue }
+            out.push((p.clone(), mv.to_owned()))
+        }
+    }
+    out
+}
+
+/// The model called `id`: `provider/model`, or only `model`, which is then the one of its
+/// maker, not of someone who resells it.
+pub fn Catalog.find(c: Catalog, id: str) -> Option<Model> {
+    // A model's ID can have slashes too, at gateways.
+    if split_once(id, "/") is .Some((p, mid)) {
+        if c.model(p, mid) is .Some(m) {
+            return .Some(m)
+        }
+    }
+    let .Some(maker) = c.makers.lookup(id) else { return .None }
+    c.model(maker, id)
+}
+
+/// The model people call `name`, which can lack the first words: "Opus 5.5" is "Claude Opus
+/// 5.5". Only its maker's, and `.None` if the name fits several.
+pub fn Catalog.find_by_name(c: Catalog, name: str) -> Option<Model> {
+    let trimmed = name.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let found: Option<Model> = .None
+    let count: u64 = 0
+    for mid in c.makers.keys_view() {
+        let .Some(provider) = c.makers.lookup(mid) else { continue }
+        let .Some(model) = c.model(provider, mid) else { continue }
+        let before: Option<str> = try std.text.strip_suffix(model.name, trimmed)
+        if before is .Some(prefix) {
+            if prefix.is_empty() || prefix.ends_with(" ") {
+                count += 1
+                if count > 1 {
+                    return .None
+                }
+                found = .Some(model)
+            }
+        }
+    }
+    found
+}
+
+priv fn split_once(s: str, sep: str) -> Option<(str, str)> {
+    let idx: Option<u64> = try s.find(sep)
+    let .Some(i) = idx else { return .None }
+    let after = i + sep.len()
+    .Some((s[0..i].clone(), s[after..s.len()].clone()))
+}

@@ -1,0 +1,284 @@
+/// Sandboxed Lua 5.1 script execution with host function dispatch and event tracing.
+namespace script_engine
+
+/// Host embedding service providing custom callable functions (such as `ask_agent`,
+/// `decide`, or `tool`) to sandboxed Lua scripts.
+///
+/// Built-ins `show(...)`, `log(...)`, and `print(...)` are always handled by the engine.
+pub service Host default Host.Null {
+    /// Return the global function names exposed to Lua scripts by this host.
+    fn functions() -> Vec<str>
+    /// Invoke a host function with JSON arguments and return a JSON result.
+    fn call(name: str, args: [std.json.Value]) -> std.json.Value fails { Error }
+}
+
+/// Default no-op `Host` exposing no custom host functions.
+pub layer Host.Null: Host {
+    fn functions() -> Vec<str> { [] }
+    fn call(name: str, _args: [std.json.Value]) -> std.json.Value fails { Error } {
+        fail Error.host("no host registered for function '$name'")
+    }
+}
+
+/// Execution options and sandbox resource budgets for `run`.
+pub struct RunOptions {
+    pub max_steps: u64 = 1_000_000
+    pub max_depth: u64 = 200
+    pub max_tables: u64 = 65_536
+    pub max_mem_bytes: u64 = 16_777_216
+    pub args: std.json.Value = .Null
+    pub globals: Vec<(str, std.json.Value)> = []
+    pub host_functions: Vec<str> = []
+    pub trace: bool = true
+    pub seed: Option<u64> = .None
+}
+
+/// Structured trace event recorded during script execution.
+@derive(Eq)
+pub enum TraceEvent {
+    Call { id: u64, name: str, args: Vec<std.json.Value> }
+    Result { id: u64, ok: bool, value: std.json.Value }
+    Show { title: str, data: std.json.Value }
+    Log { message: str }
+    Error { message: str }
+}
+
+/// Result of executing a script: returned JSON value, chronological trace events, and logs.
+@derive(Eq)
+pub struct RunResult {
+    pub value: std.json.Value
+    pub trace: Vec<TraceEvent>
+    pub logs: Vec<str>
+}
+
+priv struct RunState {
+    pub next_id: u64
+    pub trace_enabled: bool
+    pub trace: Vec<TraceEvent>
+    pub logs: Vec<str>
+}
+
+priv fn release_run_state(move s: std.sync.Shared<std.sync.Mutex<RunState>>) {
+    std.sync.Shared.release_mutex(move s)
+}
+
+priv layer LuaBridge(
+    move state: std.sync.Shared<std.sync.Mutex<RunState>>,
+): lua.Host needs { Host } {
+    defer release_run_state(move state)
+
+    fn call(name: str, args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+        if name == "show" {
+            handle_show(state, args)?
+            return []
+        }
+        if name == "log" {
+            handle_log(state, args)?
+            return []
+        }
+        let json_args: Vec<std.json.Value> = try { from_lua_args(args)? } catch {
+            Error { message, .. } => fail lua.Error.host(message),
+        }
+        let call_id: u64 = std.sync.Shared.with_mutex(state) { mut st =>
+            let id: u64 = st.next_id
+            st.next_id += 1
+            if st.trace_enabled {
+                st.trace.push(.Call { id, name: name.clone(), args: json_args.clone() })
+            }
+            id
+        }
+        let res: Result<std.json.Value, Error> = try {
+            .Ok(Host.call(name, json_args)?)
+        } catch {
+            err => .Err(err),
+        }
+        match move res {
+            .Ok(val) => {
+                std.sync.Shared.with_mutex(state) { mut st =>
+                    if st.trace_enabled {
+                        st.trace.push(.Result { id: call_id, ok: true, value: val.clone() })
+                    }
+                }
+                [to_lua(val)]
+            },
+            .Err(err) => {
+                std.sync.Shared.with_mutex(state) { mut st =>
+                    if st.trace_enabled {
+                        st.trace.push(.Result {
+                            id: call_id,
+                            ok: false,
+                            value: .Str { value: err.message.clone() },
+                        })
+                        st.trace.push(.Error { message: err.message.clone() })
+                    }
+                }
+                if err.kind == .Limit {
+                    fail lua.Error { kind: .Limit, message: err.message }
+                }
+                fail lua.Error.host(err.message)
+            },
+        }
+    }
+
+    fn print(line: str) {
+        std.sync.Shared.with_mutex(state) { mut st =>
+            st.logs.push(line.clone())
+            if st.trace_enabled {
+                st.trace.push(.Log { message: line.clone() })
+            }
+        }
+    }
+}
+
+priv fn handle_show(
+    state: view std.sync.Shared<std.sync.Mutex<RunState>>,
+    args: [lua.Value],
+) fails { lua.Error } {
+    let (title, data): (str, std.json.Value) = if args.len() == 0 {
+        ("", .Null)
+    } else if args.len() == 1 {
+        let d = try { from_lua(args[0])? } catch {
+            Error { message, .. } => fail lua.Error.host(message),
+        }
+        ("", move d)
+    } else {
+        let t: str = try { format_lua_arg(args[0])? } catch {
+            Error { message, .. } => fail lua.Error.host(message),
+        }
+        let d = try { from_lua(args[1])? } catch {
+            Error { message, .. } => fail lua.Error.host(message),
+        }
+        (move t, move d)
+    }
+    std.sync.Shared.with_mutex(state) { mut st =>
+        if st.trace_enabled {
+            st.trace.push(.Show { title: move title, data: move data })
+        }
+    }
+}
+
+priv fn handle_log(
+    state: view std.sync.Shared<std.sync.Mutex<RunState>>,
+    args: [lua.Value],
+) fails { lua.Error } {
+    let parts: Vec<str> = Vec.with_capacity(args.len())
+    for i in 0..args.len() {
+        let part: str = try { format_lua_arg(args[i])? } catch {
+            Error { message, .. } => fail lua.Error.host(message),
+        }
+        parts.push(move part)
+    }
+    let message: str = std.text.join(parts, " ")
+    std.sync.Shared.with_mutex(state) { mut st =>
+        st.logs.push(message.clone())
+        if st.trace_enabled {
+            st.trace.push(.Log { message: move message })
+        }
+    }
+}
+
+/// Execute Lua `source` inside a fresh sandboxed VM with the caller's `Host` service.
+pub fn run(
+    source: str,
+    options: RunOptions = RunOptions {},
+) -> RunResult needs { Host } fails { Error } {
+    let limits = lua.Limits {
+        max_steps: options.max_steps
+        max_depth: options.max_depth
+        max_tables: options.max_tables
+        max_mem_bytes: options.max_mem_bytes
+    }
+    let vm: lua.Vm = try { lua.Vm.with_limits(limits)? } catch {
+        err => fail Error.from_lua(err),
+    }
+    if options.seed is .Some(seed) {
+        vm.set_seed(seed)
+    }
+    // Bind `args` and any caller-supplied global values.
+    try {
+        vm.set_global("args", to_lua(options.args))?
+        for entry in options.globals {
+            vm.set_global(entry.0, to_lua(entry.1))?
+        }
+        // Register built-ins and host functions.
+        vm.register_fn("show")?
+        vm.register_fn("log")?
+        let registered: Vec<str> = ["show", "log"]
+        for name in Host.functions() {
+            if !registered.contains(name) {
+                vm.register_fn(name)?
+                registered.push(name.clone())
+            }
+        }
+        for name in options.host_functions {
+            if !registered.contains(name) {
+                vm.register_fn(name)?
+                registered.push(name.clone())
+            }
+        }
+    } catch {
+        err => fail Error.from_lua(err),
+    }
+
+    let state = std.sync.Shared.new_mutex(RunState {
+        next_id: 1,
+        trace_enabled: options.trace,
+        trace: [],
+        logs: [],
+    })
+    defer release_run_state(move state)
+
+    let bridge_state = state.share()
+    let lua_val: lua.Value = provide { LuaBridge(move bridge_state) } {
+        try { vm.eval_with_host(std.bytes.of_str(source))? } catch {
+            err => fail Error.from_lua(err),
+        }
+    }
+    let json_val: std.json.Value = from_lua(lua_val)?
+    let (trace, logs) = std.sync.Shared.with_mutex(state) { mut st =>
+        (std.mem.take(mut st.trace), std.mem.take(mut st.logs))
+    }
+    RunResult { value: move json_val, trace, logs }
+}
+
+/// Pure convenience entrypoint: evaluate sandboxed Lua `source` with `args` and no custom host.
+pub fn eval(
+    source: str,
+    args: std.json.Value = .Null,
+) -> std.json.Value fails { Error } {
+    provide { Host.Null } {
+        let res = run(source, RunOptions { args: args.clone(), trace: false })?
+        res.value
+    }
+}
+
+/// Validate and fill inputs/options for a discovered `SavedProgram`, then execute it.
+pub fn run_program(
+    program: SavedProgram,
+    options: RunOptions = RunOptions {},
+    option_values: std.json.Value = .Null,
+) -> RunResult needs { Host } fails { Error } {
+    let .Valid { info, source } = program else {
+        let .Invalid { error, .. } = program else {
+            fail Error.metadata("invalid saved program")
+        }
+        fail error.clone()
+    }
+    let (filled_args, filled_opts) = prepare_args(info, options.args, option_values)?
+    let globals: Vec<(str, std.json.Value)> = [
+        (g.0.clone(), g.1.clone()) for g in options.globals
+    ]
+    globals.push(("set", move filled_opts))
+    let run_opts = RunOptions {
+        max_steps: options.max_steps,
+        max_depth: options.max_depth,
+        max_tables: options.max_tables,
+        max_mem_bytes: options.max_mem_bytes,
+        args: move filled_args,
+        globals,
+        host_functions: [n.clone() for n in options.host_functions],
+        trace: options.trace,
+        seed: options.seed,
+    }
+    run(source, run_opts)?
+}

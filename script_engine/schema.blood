@@ -1,0 +1,725 @@
+/// Pure-Blood JSON Schema validator and default-value filler for script inputs and options.
+namespace script_engine
+
+priv const MAX_SCHEMA_DEPTH: u64 = 64
+
+/// Check that `schema` is a well-formed JSON Schema (boolean or object with valid keywords).
+pub fn validate_schema(schema: std.json.Value) fails { Error } {
+    validate_schema_at(schema, "$", 0)?
+}
+
+/// Validate `value` against `schema` (also checking that `schema` itself is well-formed).
+pub fn validate(schema: std.json.Value, value: std.json.Value) fails { Error } {
+    validate_schema(schema)?
+    validate_at(schema, value, "$", 0)?
+}
+
+/// Recursively apply `"default"` values declared in `schema` to missing object properties
+/// (and to a top-level `Null` value when the schema defines a `"default"`).
+pub fn fill_defaults(schema: std.json.Value, value: std.json.Value) -> std.json.Value {
+    fill_defaults_depth(schema, value, 0)
+}
+
+/// Apply schema `"default"` values to missing properties in `args` and validate the resulting
+/// value against `schema`.
+pub fn validate_and_fill(
+    schema: std.json.Value,
+    args: std.json.Value,
+) -> std.json.Value fails { Error } {
+    validate_schema(schema)?
+    let filled = fill_defaults(schema, args)
+    validate_at(schema, filled, "$", 0)?
+    filled
+}
+
+/// Validate that any `"default"` declarations inside `schema` (and nested `properties` / `items`)
+/// satisfy their own sub-schemas.
+priv fn validate_schema_defaults(schema: std.json.Value, path: str, depth: u64) fails { Error } {
+    if depth >= MAX_SCHEMA_DEPTH {
+        fail Error.schema("$path: schema nesting exceeds maximum depth ($MAX_SCHEMA_DEPTH)")
+    }
+    if !(schema is .Object { .. }) {
+        return
+    }
+    if schema.get_view("default") is .Some(def_val) {
+        validate_at(schema, def_val.to_owned(), path, 0)?
+    }
+    if schema.get_view("properties") is .Some(props_v) {
+        let props = props_v.to_owned()
+        if props is .Object { keys, values } {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let k = keys.get(i)
+                validate_schema_defaults(values.get(i), "$path.$k", depth + 1)?
+            }
+        }
+    }
+    if schema.get_view("items") is .Some(items_v) {
+        validate_schema_defaults(items_v.to_owned(), "$path[]", depth + 1)?
+    }
+}
+
+priv fn validate_schema_at(schema: std.json.Value, path: str, depth: u64) fails { Error } {
+    if depth >= MAX_SCHEMA_DEPTH {
+        fail Error.schema("$path: schema nesting exceeds maximum depth ($MAX_SCHEMA_DEPTH)")
+    }
+    match schema {
+        .Bool { .. } => return,
+        .Object { .. } => {},
+        .Null | .Number { .. } | .Str { .. } | .List { .. } => {
+            fail Error.schema("$path: schema must be an object or boolean")
+        },
+    }
+    if schema.get_view("type") is .Some(t_v) {
+        let t = t_v.to_owned()
+        match t {
+            .Str { value: name } => {
+                if !is_known_type(name) {
+                    fail Error.schema("$path: unknown schema type '$name'")
+                }
+            },
+            .List { items } => {
+                if items.len() == 0 {
+                    fail Error.schema("$path: schema 'type' list must not be empty")
+                }
+                for i in 0..items.len() {
+                    if items.get(i) is .Str { value: name } {
+                        if !is_known_type(name) {
+                            fail Error.schema("$path: unknown schema type '$name'")
+                        }
+                    } else {
+                        fail Error.schema("$path: schema 'type' list entries must be strings")
+                    }
+                }
+            },
+            .Null | .Bool { .. } | .Number { .. } | .Object { .. } => {
+                fail Error.schema("$path: schema 'type' must be a string or list of strings")
+            },
+        }
+    }
+    if schema.get_view("required") is .Some(req_v) {
+        let req = req_v.to_owned()
+        if req is .List { items } {
+            for i in 0..items.len() {
+                if !(items.get(i) is .Str { .. }) {
+                    fail Error.schema("$path: schema 'required' entries must be strings")
+                }
+            }
+        } else {
+            fail Error.schema("$path: schema 'required' must be an array of strings")
+        }
+    }
+    if schema.get_view("enum") is .Some(en_v) {
+        let en = en_v.to_owned()
+        if en is .List { items } {
+            if items.len() == 0 {
+                fail Error.schema("$path: schema 'enum' must not be empty")
+            }
+        } else {
+            fail Error.schema("$path: schema 'enum' must be an array")
+        }
+    }
+    if schema.get_view("properties") is .Some(props_v) {
+        let props = props_v.to_owned()
+        if props is .Object { keys, values } {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let k = keys.get(i)
+                validate_schema_at(values.get(i), "$path.properties.$k", depth + 1)?
+            }
+        } else {
+            fail Error.schema("$path: schema 'properties' must be an object")
+        }
+    }
+    if schema.get_view("additionalProperties") is .Some(ap_v) {
+        validate_schema_at(ap_v.to_owned(), "$path.additionalProperties", depth + 1)?
+    }
+    if schema.get_view("items") is .Some(it_v) {
+        validate_schema_at(it_v.to_owned(), "$path.items", depth + 1)?
+    }
+    if schema.get_view("prefixItems") is .Some(pi_v) {
+        let pi = pi_v.to_owned()
+        if pi is .List { items } {
+            for i in 0..items.len() {
+                validate_schema_at(items.get(i), "$path.prefixItems[$i]", depth + 1)?
+            }
+        } else {
+            fail Error.schema("$path: schema 'prefixItems' must be an array of schemas")
+        }
+    }
+    validate_schema_list(schema, "allOf", path, depth)?
+    validate_schema_list(schema, "anyOf", path, depth)?
+    validate_schema_list(schema, "oneOf", path, depth)?
+    if schema.get_view("not") is .Some(not_v) {
+        validate_schema_at(not_v.to_owned(), "$path.not", depth + 1)?
+    }
+    validate_num_keyword(schema, "minimum", path)?
+    validate_num_keyword(schema, "maximum", path)?
+    validate_num_keyword(schema, "exclusiveMinimum", path)?
+    validate_num_keyword(schema, "exclusiveMaximum", path)?
+    validate_positive_num_keyword(schema, "multipleOf", path)?
+    validate_u64_keyword(schema, "minLength", path)?
+    validate_u64_keyword(schema, "maxLength", path)?
+    validate_u64_keyword(schema, "minItems", path)?
+    validate_u64_keyword(schema, "maxItems", path)?
+    validate_u64_keyword(schema, "minProperties", path)?
+    validate_u64_keyword(schema, "maxProperties", path)?
+}
+
+priv fn validate_schema_list(
+    schema: std.json.Value,
+    keyword: str,
+    path: str,
+    depth: u64,
+) fails { Error } {
+    if schema.get_view(keyword) is .Some(list_v) {
+        let list = list_v.to_owned()
+        if list is .List { items } {
+            if items.len() == 0 {
+                fail Error.schema("$path: schema '$keyword' must not be empty")
+            }
+            for i in 0..items.len() {
+                validate_schema_at(items.get(i), "$path.$keyword[$i]", depth + 1)?
+            }
+        } else {
+            fail Error.schema("$path: schema '$keyword' must be an array of schemas")
+        }
+    }
+}
+
+priv fn validate_num_keyword(schema: std.json.Value, keyword: str, path: str) fails { Error } {
+    if schema.get_view(keyword) is .Some(v) {
+        if v.to_owned().as_f64().is_none() {
+            fail Error.schema("$path: schema '$keyword' must be a number")
+        }
+    }
+}
+
+priv fn validate_positive_num_keyword(
+    schema: std.json.Value,
+    keyword: str,
+    path: str,
+) fails { Error } {
+    if schema.get_view(keyword) is .Some(v) {
+        let .Some(n) = v.to_owned().as_f64() else {
+            fail Error.schema("$path: schema '$keyword' must be a positive number")
+        }
+        if !(n > 0.0) {
+            fail Error.schema("$path: schema '$keyword' must be strictly positive")
+        }
+    }
+}
+
+priv fn validate_u64_keyword(schema: std.json.Value, keyword: str, path: str) fails { Error } {
+    if schema.get_view(keyword) is .Some(v) {
+        if v.to_owned().as_u64().is_none() {
+            fail Error.schema("$path: schema '$keyword' must be a non-negative integer")
+        }
+    }
+}
+
+priv fn is_known_type(name: str) -> bool {
+    match name {
+        "null" | "boolean" | "object" | "array" | "number" | "string" | "integer" => true,
+        _ => false,
+    }
+}
+
+priv fn fill_defaults_depth(
+    schema: std.json.Value,
+    value: std.json.Value,
+    depth: u64,
+) -> std.json.Value {
+    if depth >= MAX_SCHEMA_DEPTH {
+        return value.clone()
+    }
+    if !(schema is .Object { .. }) {
+        return value.clone()
+    }
+    let current: std.json.Value = if value is .Null {
+        if schema.get_view("default") is .Some(def_v) {
+            def_v.to_owned()
+        } else {
+            .Null
+        }
+    } else {
+        value.clone()
+    }
+    match current {
+        .Object { keys, values } => {
+            if schema.get_view("properties") is .Some(props_v) {
+                let props = props_v.to_owned()
+                if props is .Object { keys: pkeys, values: pvals } {
+                    let obj = std.json.object()
+                    let val_len: u64 = std.num.min<u64>(keys.len(), values.len())
+                    let seen_keys: Vec<str> = []
+                    // Preserve caller-provided keys, recursively filling nested defaults.
+                    for i in 0..val_len {
+                        let k = keys.get(i)
+                        let v = values.get(i)
+                        let filled_v = if props.get_view(k) is .Some(ps_v) {
+                            fill_defaults_depth(ps_v.to_owned(), v, depth + 1)
+                        } else {
+                            v
+                        }
+                        seen_keys.push(k.clone())
+                        obj.push(k, filled_v)
+                    }
+                    // Insert defaults for omitted properties.
+                    let prop_len: u64 = std.num.min<u64>(pkeys.len(), pvals.len())
+                    for i in 0..prop_len {
+                        let pk = pkeys.get(i)
+                        if seen_keys.contains(pk) {
+                            continue
+                        }
+                        let ps = pvals.get(i)
+                        if ps.get_view("default") is .Some(def_v) {
+                            let filled_def = fill_defaults_depth(ps, def_v.to_owned(), depth + 1)
+                            obj.push(pk, filled_def)
+                        }
+                    }
+                    return obj.finish()
+                }
+            }
+            current
+        },
+        .List { items } => {
+            let has_items = schema.get_view("items").is_some()
+            let has_prefix = schema.get_view("prefixItems").is_some()
+            if !has_items && !has_prefix {
+                return current
+            }
+            let out: Vec<std.json.Value> = Vec.with_capacity(items.len())
+            for i in 0..items.len() {
+                let elem = items.get(i)
+                let filled_elem = fill_array_elem(schema, elem, i, depth + 1)
+                out.push(move filled_elem)
+            }
+            .List { items: move out.items }
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } => current,
+    }
+}
+
+priv fn fill_array_elem(
+    schema: std.json.Value,
+    elem: std.json.Value,
+    index: u64,
+    depth: u64,
+) -> std.json.Value {
+    if schema.get_view("prefixItems") is .Some(pi_v) {
+        let pi = pi_v.to_owned()
+        if pi is .List { items: pitems } {
+            if index < pitems.len() {
+                return fill_defaults_depth(pitems.get(index), elem, depth)
+            }
+        }
+    }
+    if schema.get_view("items") is .Some(it_v) {
+        return fill_defaults_depth(it_v.to_owned(), elem, depth)
+    }
+    elem.clone()
+}
+
+priv fn validate_at(
+    schema: std.json.Value,
+    value: std.json.Value,
+    path: str,
+    depth: u64,
+) fails { Error } {
+    if depth >= MAX_SCHEMA_DEPTH {
+        fail Error.schema("$path: validation nesting exceeds maximum depth ($MAX_SCHEMA_DEPTH)")
+    }
+    if schema is .Bool { value: allowed } {
+        if !allowed {
+            fail Error.schema("$path: value rejected by false schema")
+        }
+        return
+    }
+    if !(schema is .Object { .. }) {
+        fail Error.schema("$path: schema must be an object or boolean")
+    }
+    // 1. type
+    if schema.get_view("type") is .Some(t_v) {
+        check_type(t_v.to_owned(), value, path)?
+    }
+    // 2. const
+    if schema.get_view("const") is .Some(c_v) {
+        let expected = c_v.to_owned()
+        if !json_semantic_eq(value, expected) {
+            let exp_s = expected.encode()
+            let got_s = value.encode()
+            fail Error.schema("$path: expected constant $exp_s, got $got_s")
+        }
+    }
+    // 3. enum
+    if schema.get_view("enum") is .Some(en_v) {
+        let en = en_v.to_owned()
+        if en is .List { items } {
+            let matched = for i in 0..items.len() {
+                if json_semantic_eq(value, items.get(i)) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !matched {
+                let got_s = value.encode()
+                fail Error.schema("$path: value $got_s is not in enum")
+            }
+        }
+    }
+    // 4. type-specific keywords
+    match value {
+        .Number { .. } => validate_number(schema, value, path)?,
+        .Str { value: s } => validate_string(schema, s, path)?,
+        .List { .. } => validate_array(schema, value, path, depth)?,
+        .Object { .. } => validate_object(schema, value, path, depth)?,
+        .Null | .Bool { .. } => {},
+    }
+    // 5. combinators: allOf, anyOf, oneOf, not
+    if schema.get_view("allOf") is .Some(all_v) {
+        let all = all_v.to_owned()
+        if all is .List { items } {
+            for i in 0..items.len() {
+                validate_at(items.get(i), value, path, depth + 1)?
+            }
+        }
+    }
+    if schema.get_view("anyOf") is .Some(any_v) {
+        let any = any_v.to_owned()
+        if any is .List { items } {
+            let ok = for i in 0..items.len() {
+                if (try validate_at(items.get(i), value, path, depth + 1)).is_ok() {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !ok {
+                fail Error.schema("$path: value did not match any schema in 'anyOf'")
+            }
+        }
+    }
+    if schema.get_view("oneOf") is .Some(one_v) {
+        let one = one_v.to_owned()
+        if one is .List { items } {
+            let matches: u64 = 0
+            for i in 0..items.len() {
+                if (try validate_at(items.get(i), value, path, depth + 1)).is_ok() {
+                    matches += 1
+                }
+            }
+            if matches != 1 {
+                fail Error.schema("$path: expected value to match exactly 1 schema in 'oneOf', matched $matches")
+            }
+        }
+    }
+    if schema.get_view("not") is .Some(not_v) {
+        if (try validate_at(not_v.to_owned(), value, path, depth + 1)).is_ok() {
+            fail Error.schema("$path: value matched forbidden 'not' schema")
+        }
+    }
+}
+
+priv fn check_type(expected: std.json.Value, value: std.json.Value, path: str) fails { Error } {
+    match expected {
+        .Str { value: name } => {
+            if !value_matches_type(value, name) {
+                let got = json_type_name(value)
+                fail Error.schema("$path: expected type '$name', got '$got'")
+            }
+        },
+        .List { items } => {
+            for i in 0..items.len() {
+                if items.get(i) is .Str { value: name } {
+                    if value_matches_type(value, name) {
+                        return
+                    }
+                }
+            }
+            let got = json_type_name(value)
+            let exp_s = expected.encode()
+            fail Error.schema("$path: expected type in $exp_s, got '$got'")
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Object { .. } => {},
+    }
+}
+
+priv fn value_matches_type(value: std.json.Value, expected: str) -> bool {
+    match expected {
+        "null" => value is .Null,
+        "boolean" => value is .Bool { .. },
+        "string" => value is .Str { .. },
+        "array" => value is .List { .. },
+        "object" => value is .Object { .. },
+        "number" => value is .Number { .. },
+        "integer" => {
+            if value.as_i64().is_some() {
+                return true
+            }
+            if value.as_f64() is .Some(x) {
+                return std.f64.is_finite(x) && std.f64.trunc(x) == x
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn json_type_name(value: std.json.Value) -> str {
+    match value {
+        .Null => "null",
+        .Bool { .. } => "boolean",
+        .Number { .. } => if value_matches_type(value, "integer") { "integer" } else { "number" },
+        .Str { .. } => "string",
+        .List { .. } => "array",
+        .Object { .. } => "object",
+    }
+}
+
+priv fn validate_number(
+    schema: std.json.Value,
+    value: std.json.Value,
+    path: str,
+) fails { Error } {
+    let .Some(x) = value.as_f64() else {
+        fail Error.schema("$path: invalid numeric value")
+    }
+    if schema.get_view("minimum") is .Some(v) {
+        if v.to_owned().as_f64() is .Some(min_val) {
+            if x < min_val {
+                fail Error.schema("$path: $x is less than minimum $min_val")
+            }
+        }
+    }
+    if schema.get_view("maximum") is .Some(v) {
+        if v.to_owned().as_f64() is .Some(max_val) {
+            if x > max_val {
+                fail Error.schema("$path: $x is greater than maximum $max_val")
+            }
+        }
+    }
+    if schema.get_view("exclusiveMinimum") is .Some(v) {
+        if v.to_owned().as_f64() is .Some(min_val) {
+            if x <= min_val {
+                fail Error.schema("$path: $x must be greater than $min_val")
+            }
+        }
+    }
+    if schema.get_view("exclusiveMaximum") is .Some(v) {
+        if v.to_owned().as_f64() is .Some(max_val) {
+            if x >= max_val {
+                fail Error.schema("$path: $x must be less than $max_val")
+            }
+        }
+    }
+    if schema.get_view("multipleOf") is .Some(v) {
+        if v.to_owned().as_f64() is .Some(step) {
+            if step > 0.0 {
+                let q = x / step
+                let nearest = std.f64.round(q)
+                let diff = std.f64.abs(q - nearest)
+                if diff > 1e-9 {
+                    fail Error.schema("$path: $x is not a multiple of $step")
+                }
+            }
+        }
+    }
+}
+
+priv fn validate_string(schema: std.json.Value, s: str, path: str) fails { Error } {
+    let char_count: u64 = count_chars(s)
+    if schema.get_view("minLength") is .Some(v) {
+        if v.to_owned().as_u64() is .Some(min_len) {
+            if char_count < min_len {
+                fail Error.schema("$path: string length $char_count is less than minLength $min_len")
+            }
+        }
+    }
+    if schema.get_view("maxLength") is .Some(v) {
+        if v.to_owned().as_u64() is .Some(max_len) {
+            if char_count > max_len {
+                fail Error.schema("$path: string length $char_count exceeds maxLength $max_len")
+            }
+        }
+    }
+}
+
+priv fn count_chars(s: str) -> u64 {
+    let n: u64 = 0
+    for _c in s.chars() {
+        n += 1
+    }
+    n
+}
+
+priv fn validate_array(
+    schema: std.json.Value,
+    value: std.json.Value,
+    path: str,
+    depth: u64,
+) fails { Error } {
+    let .List { items } = value else { return }
+    let len: u64 = items.len()
+    if schema.get_view("minItems") is .Some(v) {
+        if v.to_owned().as_u64() is .Some(min_n) {
+            if len < min_n {
+                fail Error.schema("$path: array length $len is less than minItems $min_n")
+            }
+        }
+    }
+    if schema.get_view("maxItems") is .Some(v) {
+        if v.to_owned().as_u64() is .Some(max_n) {
+            if len > max_n {
+                fail Error.schema("$path: array length $len exceeds maxItems $max_n")
+            }
+        }
+    }
+    if schema.get_view("uniqueItems") is .Some(v) {
+        if v.to_owned().as_bool() is .Some(true) {
+            for i in 0..len {
+                for j in (i + 1)..len {
+                    if json_semantic_eq(items.get(i), items.get(j)) {
+                        fail Error.schema("$path: duplicate array item at indices $i and $j")
+                    }
+                }
+            }
+        }
+    }
+    let prefix_len: u64 = 0
+    if schema.get_view("prefixItems") is .Some(pi_v) {
+        let pi = pi_v.to_owned()
+        if pi is .List { items: pschemas } {
+            prefix_len = pschemas.len()
+            let check_n: u64 = std.num.min<u64>(len, prefix_len)
+            for i in 0..check_n {
+                validate_at(pschemas.get(i), items.get(i), "$path[$i]", depth + 1)?
+            }
+        }
+    }
+    if schema.get_view("items") is .Some(it_v) {
+        let item_schema = it_v.to_owned()
+        for i in prefix_len..len {
+            validate_at(item_schema, items.get(i), "$path[$i]", depth + 1)?
+        }
+    }
+}
+
+priv fn validate_object(
+    schema: std.json.Value,
+    value: std.json.Value,
+    path: str,
+    depth: u64,
+) fails { Error } {
+    let .Object { keys, values } = value else { return }
+    let n: u64 = std.num.min<u64>(keys.len(), values.len())
+    if schema.get_view("minProperties") is .Some(v) {
+        if v.to_owned().as_u64() is .Some(min_p) {
+            if n < min_p {
+                fail Error.schema("$path: object has $n properties, fewer than minProperties $min_p")
+            }
+        }
+    }
+    if schema.get_view("maxProperties") is .Some(v) {
+        if v.to_owned().as_u64() is .Some(max_p) {
+            if n > max_p {
+                fail Error.schema("$path: object has $n properties, more than maxProperties $max_p")
+            }
+        }
+    }
+    if schema.get_view("required") is .Some(req_v) {
+        let req = req_v.to_owned()
+        if req is .List { items } {
+            for i in 0..items.len() {
+                if items.get(i) is .Str { value: prop } {
+                    if value.get_view(prop).is_none() {
+                        fail Error.schema("$path.$prop: missing required property")
+                    }
+                }
+            }
+        }
+    }
+    let props_opt: Option<std.json.Value> = if schema.get_view("properties") is .Some(pv) {
+        .Some(pv.to_owned())
+    } else {
+        .None
+    }
+    let addl_opt: Option<std.json.Value> = if schema.get_view("additionalProperties") is .Some(av) {
+        .Some(av.to_owned())
+    } else {
+        .None
+    }
+    for i in 0..n {
+        let k = keys.get(i)
+        let v = values.get(i)
+        let mut_found: bool = false
+        if props_opt is .Some(props) {
+            if props.get_view(k) is .Some(ps_v) {
+                mut_found = true
+                validate_at(ps_v.to_owned(), v, "$path.$k", depth + 1)?
+            }
+        }
+        if !mut_found {
+            if addl_opt is .Some(addl) {
+                if addl is .Bool { value: allowed } {
+                    if !allowed {
+                        fail Error.schema("$path.$k: additional property is not allowed")
+                    }
+                } else {
+                    validate_at(addl, v, "$path.$k", depth + 1)?
+                }
+            }
+        }
+    }
+}
+
+/// Semantic JSON equality (numeric value comparison and key-order-independent object comparison).
+priv fn json_semantic_eq(a: std.json.Value, b: std.json.Value) -> bool {
+    match a {
+        .Null => b is .Null,
+        .Bool { value: x } => if b is .Bool { value: y } { x == y } else { false },
+        .Str { value: x } => if b is .Str { value: y } { x == y } else { false },
+        .Number { .. } => {
+            if !(b is .Number { .. }) {
+                return false
+            }
+            if a.as_i64() is .Some(ai) {
+                if b.as_i64() is .Some(bi) {
+                    return ai == bi
+                }
+            }
+            let .Some(af) = a.as_f64() else { return false }
+            let .Some(bf) = b.as_f64() else { return false }
+            af == bf
+        },
+        .List { items: xs } => {
+            let .List { items: ys } = b else { return false }
+            if xs.len() != ys.len() {
+                return false
+            }
+            for i in 0..xs.len() {
+                if !json_semantic_eq(xs.get(i), ys.get(i)) {
+                    return false
+                }
+            }
+            true
+        },
+        .Object { keys: ak, values: av } => {
+            let .Object { keys: bk, values: bv } = b else { return false }
+            let an: u64 = std.num.min<u64>(ak.len(), av.len())
+            let bn: u64 = std.num.min<u64>(bk.len(), bv.len())
+            if an != bn {
+                return false
+            }
+            for i in 0..an {
+                let k = ak.get(i)
+                let .Some(other_v) = b.get_view(k) else { return false }
+                if !json_semantic_eq(av.get(i), other_v.to_owned()) {
+                    return false
+                }
+            }
+            true
+        },
+    }
+}

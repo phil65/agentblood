@@ -1,0 +1,8 @@
+/// `decision_models`: typed protocol models, JSON codecs, and HTTP clients for decision models.
+Package {
+    name: "decision_models"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

@@ -1,0 +1,1295 @@
+/// Excalidraw `.excalidraw` scene data model, lenient JSON parser, bounds, color, and text metrics.
+namespace excalidraw
+
+// ---------------------------------------------------------------------------
+// Error
+// ---------------------------------------------------------------------------
+
+/// Category of failure when parsing an Excalidraw scene.
+@derive(Copy, Eq, Show)
+pub enum Error.Kind {
+    InvalidJson
+    InvalidRoot
+    InvalidElements
+}
+
+/// Typed error returned by `Scene.from_json`.
+@derive(Eq, Show)
+pub struct Error {
+    pub kind: Error.Kind
+    pub message: str
+}
+
+// ---------------------------------------------------------------------------
+// Geometry: Point & Bounds
+// ---------------------------------------------------------------------------
+
+/// A 2D point in scene coordinates.
+@derive(Copy, Eq)
+pub struct Point {
+    pub x: f64
+    pub y: f64
+}
+
+pub fn Point.new(x: f64, y: f64) -> Point {
+    Point { x, y }
+}
+
+pub fn Point.zero() -> Point {
+    Point { x: 0.0, y: 0.0 }
+}
+
+pub fn Point.add(a: Point, b: Point) -> Point {
+    Point { x: a.x + b.x, y: a.y + b.y }
+}
+
+pub fn Point.sub(a: Point, b: Point) -> Point {
+    Point { x: a.x - b.x, y: a.y - b.y }
+}
+
+pub fn Point.scale(p: Point, factor: f64) -> Point {
+    Point { x: p.x * factor, y: p.y * factor }
+}
+
+pub fn Point.dot(a: Point, b: Point) -> f64 {
+    a.x * b.x + a.y * b.y
+}
+
+pub fn Point.cross(a: Point, b: Point) -> f64 {
+    a.x * b.y - a.y * b.x
+}
+
+pub fn Point.length(p: Point) -> f64 {
+    std.f64.hypot(p.x, p.y)
+}
+
+pub fn Point.distance(a: Point, b: Point) -> f64 {
+    std.f64.hypot(a.x - b.x, a.y - b.y)
+}
+
+pub fn Point.normalized(p: Point) -> Point {
+    let len = p.length()
+    if len <= 1e-12 {
+        Point.zero()
+    } else {
+        Point { x: p.x / len, y: p.y / len }
+    }
+}
+
+pub fn Point.lerp(a: Point, b: Point, t: f64) -> Point {
+    Point {
+        x: a.x + (b.x - a.x) * t
+        y: a.y + (b.y - a.y) * t
+    }
+}
+
+pub fn Point.midpoint(a: Point, b: Point) -> Point {
+    a.lerp(b, 0.5)
+}
+
+pub fn Point.rotate(p: Point, angle: f64, pivot: Point) -> Point {
+    let (s, c) = std.f64.sin_cos(angle)
+    let dx = p.x - pivot.x
+    let dy = p.y - pivot.y
+    Point {
+        x: pivot.x + dx * c - dy * s
+        y: pivot.y + dx * s + dy * c
+    }
+}
+
+/// Axis-aligned bounding box in scene coordinates.
+@derive(Copy, Eq)
+pub struct Bounds {
+    pub min_x: f64
+    pub min_y: f64
+    pub max_x: f64
+    pub max_y: f64
+}
+
+pub fn Bounds.new(min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> Bounds {
+    Bounds { min_x, min_y, max_x, max_y }
+}
+
+pub fn Bounds.from_points(points: [Point]) -> Option<Bounds> {
+    if points.len() == 0 {
+        return .None
+    }
+    let min_x = points[0].x
+    let min_y = points[0].y
+    let max_x = points[0].x
+    let max_y = points[0].y
+    for i in 1..points.len() {
+        let p = points[i]
+        min_x = std.f64.min(min_x, p.x)
+        min_y = std.f64.min(min_y, p.y)
+        max_x = std.f64.max(max_x, p.x)
+        max_y = std.f64.max(max_y, p.y)
+    }
+    .Some(Bounds { min_x, min_y, max_x, max_y })
+}
+
+pub fn Bounds.width(b: Bounds) -> f64 {
+    b.max_x - b.min_x
+}
+
+pub fn Bounds.height(b: Bounds) -> f64 {
+    b.max_y - b.min_y
+}
+
+pub fn Bounds.center(b: Bounds) -> Point {
+    Point {
+        x: (b.min_x + b.max_x) / 2.0
+        y: (b.min_y + b.max_y) / 2.0
+    }
+}
+
+pub fn Bounds.contains(b: Bounds, p: Point) -> bool {
+    p.x >= b.min_x && p.x <= b.max_x && p.y >= b.min_y && p.y <= b.max_y
+}
+
+pub fn Bounds.intersects(a: Bounds, b: Bounds) -> bool {
+    a.min_x <= b.max_x && a.max_x >= b.min_x && a.min_y <= b.max_y && a.max_y >= b.min_y
+}
+
+pub fn Bounds.union(a: Bounds, b: Bounds) -> Bounds {
+    Bounds {
+        min_x: std.f64.min(a.min_x, b.min_x)
+        min_y: std.f64.min(a.min_y, b.min_y)
+        max_x: std.f64.max(a.max_x, b.max_x)
+        max_y: std.f64.max(a.max_y, b.max_y)
+    }
+}
+
+pub fn Bounds.expand(b: Bounds, delta: f64) -> Bounds {
+    Bounds {
+        min_x: b.min_x - delta
+        min_y: b.min_y - delta
+        max_x: b.max_x + delta
+        max_y: b.max_y + delta
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Style & Element Enumerations
+// ---------------------------------------------------------------------------
+
+/// Outline dash pattern.
+@derive(Copy, Eq, Show)
+pub enum StrokeStyle {
+    Solid
+    Dashed
+    Dotted
+}
+
+/// Interior fill pattern.
+@derive(Copy, Eq, Show)
+pub enum FillStyle {
+    Hachure
+    CrossHatch
+    Solid
+    Zigzag
+}
+
+/// Arrowhead shape at the start or end of a linear element.
+@derive(Copy, Eq, Show)
+pub enum Arrowhead {
+    Arrow
+    Bar
+    Dot
+    Triangle
+    Circle
+    CircleOutline
+    TriangleOutline
+    Diamond
+    DiamondOutline
+    CardinalityOne
+    CardinalityMany
+    CardinalityOneOrMany
+    CardinalityExactlyOne
+    CardinalityZeroOrOne
+    CardinalityZeroOrMany
+    CrowfootOne
+    CrowfootMany
+    CrowfootOneOrMany
+}
+
+/// Corner rounding algorithm used by Excalidraw.
+@derive(Copy, Eq, Show)
+pub enum RoundnessType {
+    Legacy
+    ProportionalRadius
+    AdaptiveRadius
+}
+
+/// Optional corner roundness on a shape or curve.
+@derive(Copy, Eq)
+pub struct Roundness {
+    pub kind: RoundnessType
+    pub value: Option<f64> = .None
+}
+
+/// Horizontal alignment for text elements.
+@derive(Copy, Eq, Show)
+pub enum TextAlign {
+    Left
+    Center
+    Right
+}
+
+/// Vertical alignment for text elements.
+@derive(Copy, Eq, Show)
+pub enum VerticalAlign {
+    Top
+    Middle
+    Bottom
+}
+
+/// Excalidraw font family identifier.
+@derive(Copy, Eq, Show)
+pub enum FontFamily {
+    Virgil
+    Helvetica
+    Cascadia
+    Assistant
+    Excalifont
+    ComicShanns
+    Liberation
+    Nunito
+    Lilita
+    Xiaolai
+}
+
+pub fn FontFamily.css_name(f: FontFamily) -> str {
+    match f {
+        .Virgil => "Virgil, sans-serif"
+        .Helvetica => "Helvetica, sans-serif"
+        .Cascadia => "Cascadia, monospace"
+        .Assistant => "Assistant, sans-serif"
+        .Excalifont => "Excalifont, sans-serif"
+        .ComicShanns => "ComicShanns, cursive"
+        .Liberation => "Liberation Sans, sans-serif"
+        .Nunito => "Nunito, sans-serif"
+        .Lilita => "Lilita One, sans-serif"
+        .Xiaolai => "Xiaolai, sans-serif"
+    }
+}
+
+/// Scene theme mode.
+@derive(Copy, Eq, Show)
+pub enum Theme {
+    Light
+    Dark
+}
+
+/// How an arrow endpoint attaches to a target element.
+@derive(Copy, Eq, Show)
+pub enum BindMode {
+    Inside
+    Orbit
+    Skip
+}
+
+/// Reference from a container or arrow to a bound child element.
+@derive(Copy, Eq, Show)
+pub enum BoundElementKind {
+    Arrow
+    Text
+}
+
+@derive(Eq)
+pub struct BoundElement {
+    pub id: str
+    pub kind: BoundElementKind
+}
+
+/// Endpoint binding on a line or arrow element.
+@derive(Eq)
+pub struct Binding {
+    pub element_id: str
+    pub focus: f64 = 0.0
+    pub gap: f64 = 0.0
+    pub fixed_point: Option<Point> = .None
+    pub mode: BindMode = .Orbit
+}
+
+/// Crop rectangle for an image element.
+@derive(Copy, Eq)
+pub struct ImageCrop {
+    pub x: f64
+    pub y: f64
+    pub width: f64
+    pub height: f64
+    pub natural_width: f64
+    pub natural_height: f64
+}
+
+/// Embedded binary file entry from the `files` map of an `.excalidraw` document.
+@derive(Eq)
+pub struct BinaryFileData {
+    pub id: str
+    pub mime_type: str
+    pub data_url: str
+    pub created: f64 = 0.0
+}
+
+// ---------------------------------------------------------------------------
+// Element & Scene
+// ---------------------------------------------------------------------------
+
+/// Kind-specific payload of an Excalidraw element.
+@derive(Eq)
+pub enum ElementKind {
+    Rectangle
+    Ellipse
+    Diamond
+    Line {
+        points: Vec<Point>
+        start_binding: Option<Binding> = .None
+        end_binding: Option<Binding> = .None
+        start_arrowhead: Option<Arrowhead> = .None
+        end_arrowhead: Option<Arrowhead> = .None
+        polygon: bool = false
+    }
+    Arrow {
+        points: Vec<Point>
+        start_binding: Option<Binding> = .None
+        end_binding: Option<Binding> = .None
+        start_arrowhead: Option<Arrowhead> = .None
+        end_arrowhead: Option<Arrowhead> = .None
+        elbowed: bool = false
+    }
+    Freedraw {
+        points: Vec<Point>
+        pressures: Vec<f64> = []
+        simulate_pressure: bool = true
+    }
+    Text {
+        text: str
+        font_size: f64 = 20.0
+        font_family: FontFamily = .Virgil
+        text_align: TextAlign = .Left
+        vertical_align: VerticalAlign = .Top
+        container_id: Option<str> = .None
+        original_text: str = ""
+        auto_resize: bool = true
+        line_height: f64 = 1.25
+    }
+    Frame {
+        name: Option<str> = .None
+    }
+    Image {
+        file_id: Option<str> = .None
+        scale_x: f64 = 1.0
+        scale_y: f64 = 1.0
+        crop: Option<ImageCrop> = .None
+    }
+}
+
+/// A single Excalidraw scene element.
+@derive(Eq)
+pub struct Element {
+    pub id: str
+    pub kind: ElementKind
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub width: f64 = 0.0
+    pub height: f64 = 0.0
+    pub angle: f64 = 0.0
+    pub stroke_color: str = "#1e1e1e"
+    pub background_color: str = "transparent"
+    pub fill_style: FillStyle = .Hachure
+    pub stroke_width: f64 = 2.0
+    pub stroke_style: StrokeStyle = .Solid
+    pub roundness: Option<Roundness> = .None
+    pub roughness: f64 = 1.0
+    pub opacity: f64 = 100.0
+    pub seed: i64 = 1
+    pub version: i64 = 1
+    pub version_nonce: i64 = 0
+    pub index: Option<str> = .None
+    pub is_deleted: bool = false
+    pub group_ids: Vec<str> = []
+    pub frame_id: Option<str> = .None
+    pub bound_elements: Vec<BoundElement> = []
+    pub updated: i64 = 0
+    pub link: Option<str> = .None
+    pub locked: bool = false
+}
+
+pub fn Element.is_linear(e: Element) -> bool {
+    match e.kind {
+        .Line { .. } | .Arrow { .. } => true
+        _ => false
+    }
+}
+
+pub fn Element.is_frame(e: Element) -> bool {
+    e.kind is .Frame { .. }
+}
+
+pub fn Element.is_text(e: Element) -> bool {
+    e.kind is .Text { .. }
+}
+
+/// Angle to rotate this element when drawing, and the pivot point to rotate about.
+/// Points of lines, arrows, and freedraw strokes are already transformed into scene space.
+pub fn Element.turn(e: Element) -> (f64, Point) {
+    let pivot = Point {
+        x: e.x + e.width / 2.0
+        y: e.y + e.height / 2.0
+    }
+    match e.kind {
+        .Line { .. } | .Arrow { .. } | .Freedraw { .. } => (0.0, pivot)
+        _ => (e.angle, pivot)
+    }
+}
+
+/// Axis-aligned bounding box of `e`, accounting for rotation.
+pub fn Element.bounds(e: Element) -> Bounds {
+    let w = e.width
+    let h = e.height
+    let center = Point { x: e.x + w / 2.0, y: e.y + h / 2.0 }
+    if e.angle != 0.0 {
+        let corners = [
+            Point.new(e.x, e.y).rotate(e.angle, center),
+            Point.new(e.x + w, e.y).rotate(e.angle, center),
+            Point.new(e.x + w, e.y + h).rotate(e.angle, center),
+            Point.new(e.x, e.y + h).rotate(e.angle, center),
+        ]
+        Bounds.from_points(corners) ?? Bounds.new(e.x, e.y, e.x + w, e.y + h)
+    } else {
+        Bounds.new(e.x, e.y, e.x + w, e.y + h)
+    }
+}
+
+/// Scene-level editor and view state.
+@derive(Eq)
+pub struct AppState {
+    pub theme: Theme = .Light
+    pub view_background_color: str = "#ffffff"
+    pub scroll_x: f64 = 0.0
+    pub scroll_y: f64 = 0.0
+    pub zoom: f64 = 1.0
+    pub grid_size: Option<f64> = .None
+}
+
+/// A parsed Excalidraw scene, preserving element z-order.
+pub struct Scene {
+    pub elements: Vec<Element> = []
+    pub app_state: AppState = AppState {}
+    pub files: Map<str, BinaryFileData> = Map.new()
+}
+
+pub fn Scene.new() -> Scene {
+    Scene {}
+}
+
+pub fn Scene.len(s: Scene) -> u64 {
+    s.elements.len()
+}
+
+pub fn Scene.is_empty(s: Scene) -> bool {
+    s.elements.is_empty()
+}
+
+/// Returns the index of the element with `id`, if present.
+pub fn Scene.index_of(s: Scene, id: str) -> Option<u64> {
+    for i in 0..s.elements.len() {
+        if s.elements[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Computes the union bounding box of all non-deleted elements in the scene.
+pub fn Scene.bounds(s: Scene) -> Option<Bounds> {
+    let acc: Option<Bounds> = .None
+    for e in s.elements {
+        if e.is_deleted { continue }
+        let b = e.bounds()
+        acc = if acc is .Some(prev) { .Some(prev.union(b)) } else { .Some(b) }
+    }
+    acc
+}
+
+// ---------------------------------------------------------------------------
+// Color Helpers (reusing Blood's `svg.parse_color`)
+// ---------------------------------------------------------------------------
+
+/// Straight RGBA color with channels in `[0.0, 1.0]`.
+@derive(Copy, Eq)
+pub struct Rgba {
+    pub r: f64
+    pub g: f64
+    pub b: f64
+    pub a: f64
+}
+
+pub fn Rgba.new(r: f64, g: f64, b: f64, a: f64) -> Rgba {
+    Rgba { r, g, b, a }
+}
+
+pub fn Rgba.from_u8(r: u8, g: u8, b: u8, a: u8) -> Rgba {
+    Rgba {
+        r: r.to_f64() / 255.0
+        g: g.to_f64() / 255.0
+        b: b.to_f64() / 255.0
+        a: a.to_f64() / 255.0
+    }
+}
+
+pub fn is_transparent(color: str) -> bool {
+    let trimmed = color.trim()
+    trimmed.is_empty() || std.text.eq_ignore_ascii_case(trimmed, "transparent") || std.text.eq_ignore_ascii_case(trimmed, "none")
+}
+
+/// Parses an Excalidraw CSS color (`#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`, bare hex,
+/// `rgb(...)`, `rgba(...)`, `transparent`, `none`, or any SVG/CSS named color).
+pub fn Rgba.parse(color: str) -> Option<Rgba> {
+    let trimmed = color.trim()
+    if is_transparent(trimmed) {
+        return .Some(Rgba.new(0.0, 0.0, 0.0, 0.0))
+    }
+    let bytes: [u8] = trimmed
+    let span = svg.Span { start: 0, end: bytes.len() }
+    if svg.parse_color(bytes, span) is .Some(c) {
+        return .Some(Rgba.from_u8(c.r, c.g, c.b, c.a))
+    }
+    // Excalidraw occasionally stores hex values without a leading `#`.
+    if bytes.len() == 3 || bytes.len() == 4 || bytes.len() == 6 || bytes.len() == 8 {
+        let prefixed = "#$trimmed"
+        let pbytes: [u8] = prefixed
+        let pspan = svg.Span { start: 0, end: pbytes.len() }
+        if svg.parse_color(pbytes, pspan) is .Some(c) {
+            return .Some(Rgba.from_u8(c.r, c.g, c.b, c.a))
+        }
+    }
+    .None
+}
+
+/// Parses `color` or falls back to opaque black.
+pub fn Rgba.from_color_or_black(color: str) -> Rgba {
+    Rgba.parse(color) ?? Rgba.new(0.0, 0.0, 0.0, 1.0)
+}
+
+/// Upstream dark-mode filter (`invert(93%) hue-rotate(180deg)`), mapping `#ffffff` to `#121212`.
+pub fn dark_mode_rgb(r: u8, g: u8, b: u8) -> (u8, u8, u8) {
+    let percent = 0.93
+    let ir = std.f64.clamp(std.f64.round(r.to_f64() * (1.0 - percent) + (255.0 - r.to_f64()) * percent), 0.0, 255.0) / 255.0
+    let ig = std.f64.clamp(std.f64.round(g.to_f64() * (1.0 - percent) + (255.0 - g.to_f64()) * percent), 0.0, 255.0) / 255.0
+    let ib = std.f64.clamp(std.f64.round(b.to_f64() * (1.0 - percent) + (255.0 - b.to_f64()) * percent), 0.0, 255.0) / 255.0
+
+    let (sin, cos) = std.f64.sin_cos(std.f64.PI)
+    let m0 = 0.213 + cos * 0.787 - sin * 0.213
+    let m1 = 0.715 - cos * 0.715 - sin * 0.715
+    let m2 = 0.072 - cos * 0.072 + sin * 0.928
+    let m3 = 0.213 - cos * 0.213 + sin * 0.143
+    let m4 = 0.715 + cos * 0.285 + sin * 0.140
+    let m5 = 0.072 - cos * 0.072 - sin * 0.283
+    let m6 = 0.213 - cos * 0.213 - sin * 0.787
+    let m7 = 0.715 - cos * 0.715 + sin * 0.715
+    let m8 = 0.072 + cos * 0.928 + sin * 0.072
+
+    let out_r = std.f64.round(std.f64.clamp(ir * m0 + ig * m1 + ib * m2, 0.0, 1.0) * 255.0).to_u8()
+    let out_g = std.f64.round(std.f64.clamp(ir * m3 + ig * m4 + ib * m5, 0.0, 1.0) * 255.0).to_u8()
+    let out_b = std.f64.round(std.f64.clamp(ir * m6 + ig * m7 + ib * m8, 0.0, 1.0) * 255.0).to_u8()
+    (out_r, out_g, out_b)
+}
+
+priv fn hex_digit(n: u8) -> u8 {
+    if n < 10 { '0' + n } else { 'a' + (n - 10) }
+}
+
+/// Formats an RGB triple as `#rrggbb`.
+pub fn format_hex_rgb(r: u8, g: u8, b: u8) -> str {
+    let out = std.bytes.Bytes.with_capacity(7)
+    out.push_byte('#')
+    out.push_byte(hex_digit((r >> 4) & 0x0F))
+    out.push_byte(hex_digit(r & 0x0F))
+    out.push_byte(hex_digit((g >> 4) & 0x0F))
+    out.push_byte(hex_digit(g & 0x0F))
+    out.push_byte(hex_digit((b >> 4) & 0x0F))
+    out.push_byte(hex_digit(b & 0x0F))
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Applies the dark-mode color filter to a color string, returning `#rrggbb`.
+pub fn dark_mode_hex(color: str) -> str {
+    let rgba = Rgba.from_color_or_black(color)
+    let r = std.f64.round(std.f64.clamp(rgba.r * 255.0, 0.0, 255.0)).to_u8()
+    let g = std.f64.round(std.f64.clamp(rgba.g * 255.0, 0.0, 255.0)).to_u8()
+    let b = std.f64.round(std.f64.clamp(rgba.b * 255.0, 0.0, 255.0)).to_u8()
+    let (dr, dg, db) = dark_mode_rgb(r, g, b)
+    format_hex_rgb(dr, dg, db)
+}
+
+// ---------------------------------------------------------------------------
+// Text Metrics & Wrapping
+// ---------------------------------------------------------------------------
+
+priv fn is_wide_scalar(u: u32) -> bool {
+    (u >= 0x1100 && u <= 0x115F)
+        || (u >= 0x2E80 && u <= 0x303E)
+        || (u >= 0x3041 && u <= 0x33FF)
+        || (u >= 0x3400 && u <= 0x4DBF)
+        || (u >= 0x4E00 && u <= 0x9FFF)
+        || (u >= 0xA000 && u <= 0xA4CF)
+        || (u >= 0xAC00 && u <= 0xD7A3)
+        || (u >= 0xF900 && u <= 0xFAFF)
+        || (u >= 0xFE30 && u <= 0xFE4F)
+        || (u >= 0xFF00 && u <= 0xFF60)
+        || (u >= 0xFFE0 && u <= 0xFFE6)
+        || (u >= 0x20000 && u <= 0x3FFFD)
+}
+
+/// Approximate advance width of a single Unicode character at `font_size`.
+pub fn char_advance(ch: std.text.Char, font_size: f64) -> f64 {
+    let u: u32 = ch
+    if is_wide_scalar(u) { font_size } else { font_size * 0.6 }
+}
+
+priv fn measure_line(line: str, font_size: f64) -> f64 {
+    let width = 0.0
+    for ch in line.chars() {
+        width += char_advance(ch, font_size)
+    }
+    width
+}
+
+/// Approximate width of the widest line in `text`.
+pub fn text_width(text: str, font_size: f64) -> f64 {
+    let best = 0.0
+    for line in text.split("\n") {
+        best = std.f64.max(best, measure_line(line, font_size))
+    }
+    best
+}
+
+/// Approximate height of `text` for the given font size and line-height multiplier.
+pub fn text_height(text: str, font_size: f64, line_height: f64) -> f64 {
+    let count = text.split("\n").len()
+    let lines = if count == 0 { 1.0 } else { count.to_f64() }
+    lines * font_size * line_height
+}
+
+priv fn is_ws_char(ch: std.text.Char) -> bool {
+    let u: u32 = ch
+    u == 0x20 || u == 0x09 || u == 0x0A || u == 0x0D || u == 0x0B || u == 0x0C
+}
+
+priv fn wrap_line(line: str, max_width: f64, font_size: f64) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur_chars: Vec<std.text.Char> = []
+    let cur_width = 0.0
+    let last_space: Option<u64> = .None
+
+    for ch in line.chars() {
+        let adv = char_advance(ch, font_size)
+        if !is_ws_char(ch) && !cur_chars.is_empty() && cur_width + adv > max_width {
+            if last_space is .Some(sp) && sp > 0 {
+                let head = chars_to_str(cur_chars, 0, sp)
+                let tail_chars: Vec<std.text.Char> = []
+                let tail_w = 0.0
+                for j in (sp + 1)..cur_chars.len() {
+                    let tc = cur_chars[j]
+                    tail_chars.push(tc)
+                    tail_w += char_advance(tc, font_size)
+                }
+                out.push(std.text.trim_end(head))
+                cur_chars = tail_chars
+                cur_width = tail_w
+                last_space = .None
+            } else {
+                out.push(chars_to_str(cur_chars, 0, cur_chars.len()))
+                cur_chars.clear()
+                cur_width = 0.0
+            }
+        }
+        let u: u32 = ch
+        if u == 0x20 {
+            last_space = .Some(cur_chars.len())
+        }
+        cur_chars.push(ch)
+        cur_width += adv
+    }
+
+    let tail = std.text.trim_end(chars_to_str(cur_chars, 0, cur_chars.len()))
+    if !tail.is_empty() || out.is_empty() {
+        out.push(tail)
+    }
+    out
+}
+
+priv fn chars_to_str(chars: [std.text.Char], from: u64, to: u64) -> str {
+    let s = ""
+    for i in from..to {
+        std.text.push_char(mut s, chars[i])
+    }
+    s
+}
+
+/// Word-wraps `text` to fit within `max_width` at `font_size`.
+pub fn wrap_text(text: str, max_width: f64, font_size: f64) -> str {
+    if !std.f64.is_finite(max_width) || max_width <= 0.0 || font_size <= 0.0 {
+        return text.clone()
+    }
+    let lines: Vec<str> = []
+    for hard in text.split("\n") {
+        for wrapped in wrap_line(hard, max_width, font_size) {
+            lines.push(wrapped.clone())
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+// ---------------------------------------------------------------------------
+// Lenient `.excalidraw` JSON Parser
+// ---------------------------------------------------------------------------
+
+/// Parses an `.excalidraw` JSON document leniently.
+///
+/// Skips deleted elements (`isDeleted: true`) and unrecognized element types,
+/// preserves z-order, groups, frames, bindings, and transforms linear/freedraw
+/// relative points into scene coordinates.
+pub fn Scene.from_json(text: str) -> Scene fails { Error } {
+    let doc = std.json.Doc.parse(text) catch {
+        e => fail Error { kind: .InvalidJson, message: e.format() }
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        fail Error { kind: .InvalidRoot, message: "Excalidraw document root must be a JSON object" }
+    }
+
+    let app_state = if root.get("appState") is .Some(st) {
+        parse_app_state(st)
+    } else {
+        AppState {}
+    }
+
+    let files: Map<str, BinaryFileData> = Map.new()
+    if root.get("files") is .Some(fn_node) && fn_node.is_object() {
+        let fit = fn_node.fields()
+        loop {
+            let .Some(field) = fit.next(fn_node) else { break }
+            let key = field.key_str()
+            if fn_node.get(key) is .Some(v) && v.is_object() {
+                if parse_binary_file(key, v) is .Some(bf) {
+                    files.insert(move key, move bf)
+                }
+            }
+        }
+    }
+
+    let elements: Vec<Element> = []
+    if root.get("elements") is .Some(els_node) {
+        if !els_node.is_array() {
+            fail Error { kind: .InvalidElements, message: "Excalidraw `elements` field must be a JSON array" }
+        }
+        let it = els_node.elems()
+        loop {
+            let .Some(el_node) = it.next(els_node) else { break }
+            if parse_element(el_node) is .Some(el) {
+                if !el.is_deleted {
+                    elements.push(move el)
+                }
+            }
+        }
+    }
+
+    Scene { elements, app_state, files }
+}
+
+priv fn node_f64(obj: std.json.DocNode, key: str, fallback: f64) -> f64 {
+    let .Some(v) = obj.get(key) else { return fallback }
+    if v.as_f64() is .Some(n) && std.f64.is_finite(n) { return n }
+    if v.as_i64() is .Some(i) { return i.to_f64() }
+    fallback
+}
+
+priv fn node_opt_f64(obj: std.json.DocNode, key: str) -> Option<f64> {
+    let .Some(v) = obj.get(key) else { return .None }
+    if v.is_null() { return .None }
+    if v.as_f64() is .Some(n) && std.f64.is_finite(n) { return .Some(n) }
+    if v.as_i64() is .Some(i) { return .Some(i.to_f64()) }
+    .None
+}
+
+priv fn node_i64(obj: std.json.DocNode, key: str, fallback: i64) -> i64 {
+    let .Some(v) = obj.get(key) else { return fallback }
+    if v.as_i64() is .Some(i) { return i }
+    if v.as_f64() is .Some(n) && std.f64.is_finite(n) { return n.to_i64() }
+    fallback
+}
+
+priv fn node_bool(obj: std.json.DocNode, key: str, fallback: bool) -> bool {
+    let .Some(v) = obj.get(key) else { return fallback }
+    v.as_bool() ?? fallback
+}
+
+priv fn node_str(obj: std.json.DocNode, key: str, fallback: str) -> str {
+    let .Some(v) = obj.get(key) else { return fallback.clone() }
+    v.as_str() ?? fallback.clone()
+}
+
+priv fn node_opt_str(obj: std.json.DocNode, key: str) -> Option<str> {
+    let .Some(v) = obj.get(key) else { return .None }
+    if v.is_null() { return .None }
+    v.as_str()
+}
+
+priv fn parse_app_state(node: std.json.DocNode) -> AppState {
+    if !node.is_object() {
+        return AppState {}
+    }
+    let theme_str = node_str(node, "theme", "light")
+    let theme: Theme = if std.text.eq_ignore_ascii_case(theme_str, "dark") { .Dark } else { .Light }
+    let bg = node_str(node, "viewBackgroundColor", "#ffffff")
+    let scroll_x = node_f64(node, "scrollX", 0.0)
+    let scroll_y = node_f64(node, "scrollY", 0.0)
+    let zoom = if node.get("zoom") is .Some(zn) {
+        if zn.is_object() {
+            node_f64(zn, "value", 1.0)
+        } else {
+            zn.as_f64() ?? 1.0
+        }
+    } else {
+        1.0
+    }
+    let grid_size = node_opt_f64(node, "gridSize")
+    AppState {
+        theme
+        view_background_color: bg
+        scroll_x
+        scroll_y
+        zoom
+        grid_size
+    }
+}
+
+priv fn parse_binary_file(key: str, node: std.json.DocNode) -> Option<BinaryFileData> {
+    let data_url = node_opt_str(node, "dataURL") ?? return .None
+    let id = node_str(node, "id", key)
+    let mime_type = node_str(node, "mimeType", "application/octet-stream")
+    let created = node_f64(node, "created", 0.0)
+    .Some(BinaryFileData { id, mime_type, data_url, created })
+}
+
+priv fn parse_fill_style(s: str) -> FillStyle {
+    match std.text.ascii_lower_str(s) {
+        "solid" => .Solid
+        "cross-hatch" => .CrossHatch
+        "zigzag" => .Zigzag
+        _ => .Hachure
+    }
+}
+
+priv fn parse_stroke_style(s: str) -> StrokeStyle {
+    match std.text.ascii_lower_str(s) {
+        "dashed" => .Dashed
+        "dotted" => .Dotted
+        _ => .Solid
+    }
+}
+
+priv fn parse_text_align(s: str) -> TextAlign {
+    match std.text.ascii_lower_str(s) {
+        "center" => .Center
+        "right" => .Right
+        _ => .Left
+    }
+}
+
+priv fn parse_vertical_align(s: str) -> VerticalAlign {
+    match std.text.ascii_lower_str(s) {
+        "middle" => .Middle
+        "bottom" => .Bottom
+        _ => .Top
+    }
+}
+
+priv fn parse_font_family_code(code: i64) -> FontFamily {
+    match code {
+        1 => .Virgil
+        2 => .Helvetica
+        3 => .Cascadia
+        5 => .Excalifont
+        6 => .Nunito
+        7 => .Lilita
+        8 => .ComicShanns
+        9 => .Liberation
+        10 => .Assistant
+        100 => .Xiaolai
+        _ => .Excalifont
+    }
+}
+
+priv fn parse_font_family(obj: std.json.DocNode) -> FontFamily {
+    let .Some(v) = obj.get("fontFamily") else { return .Virgil }
+    if v.as_i64() is .Some(code) {
+        return parse_font_family_code(code)
+    }
+    if v.as_f64() is .Some(f) && std.f64.is_finite(f) {
+        return parse_font_family_code(f.to_i64())
+    }
+    let .Some(name) = v.as_str() else { return .Excalifont }
+    let parsed: Option<i64> = try std.num.parse_i64(name)
+    if parsed is .Some(code) && code >= 0 {
+        return parse_font_family_code(code)
+    }
+    match std.text.ascii_lower_str(name) {
+        "virgil" => .Virgil
+        "helvetica" => .Helvetica
+        "cascadia" | "cascadia code" => .Cascadia
+        "assistant" => .Assistant
+        "excalifont" => .Excalifont
+        "comic shanns" | "comicshanns" => .ComicShanns
+        "liberation sans" | "liberation" => .Liberation
+        "nunito" => .Nunito
+        "lilita one" | "lilita" => .Lilita
+        "xiaolai" | "xiaolai sc" => .Xiaolai
+        _ => .Excalifont
+    }
+}
+
+priv fn parse_roundness(obj: std.json.DocNode) -> Option<Roundness> {
+    let .Some(rn) = obj.get("roundness") else { return .None }
+    if rn.is_null() || !rn.is_object() { return .None }
+    let kind: RoundnessType = if rn.get("type") is .Some(tn) {
+        if tn.as_i64() is .Some(code) {
+            match code {
+                1 => .Legacy
+                3 => .AdaptiveRadius
+                _ => .ProportionalRadius
+            }
+        } else if tn.as_f64() is .Some(f) && std.f64.is_finite(f) {
+            match f.to_i64() {
+                1 => .Legacy
+                3 => .AdaptiveRadius
+                _ => .ProportionalRadius
+            }
+        } else if tn.as_str() is .Some(s) {
+            match s {
+                "legacy" => .Legacy
+                "adaptiveRadius" => .AdaptiveRadius
+                _ => .ProportionalRadius
+            }
+        } else {
+            .ProportionalRadius
+        }
+    } else {
+        .ProportionalRadius
+    }
+    let value = node_opt_f64(rn, "value")
+    .Some(Roundness { kind, value })
+}
+
+priv fn parse_arrowhead(obj: std.json.DocNode, key: str) -> Option<Arrowhead> {
+    let .Some(s) = node_opt_str(obj, key) else { return .None }
+    match std.text.ascii_lower_str(s) {
+        "arrow" => .Some(.Arrow)
+        "bar" => .Some(.Bar)
+        "dot" => .Some(.Dot)
+        "triangle" => .Some(.Triangle)
+        "circle" => .Some(.Circle)
+        "circle_outline" => .Some(.CircleOutline)
+        "triangle_outline" => .Some(.TriangleOutline)
+        "diamond" => .Some(.Diamond)
+        "diamond_outline" => .Some(.DiamondOutline)
+        "cardinality_one" => .Some(.CardinalityOne)
+        "cardinality_many" => .Some(.CardinalityMany)
+        "cardinality_one_or_many" => .Some(.CardinalityOneOrMany)
+        "cardinality_exactly_one" => .Some(.CardinalityExactlyOne)
+        "cardinality_zero_or_one" => .Some(.CardinalityZeroOrOne)
+        "cardinality_zero_or_many" => .Some(.CardinalityZeroOrMany)
+        "crowfoot_one" => .Some(.CrowfootOne)
+        "crowfoot_many" => .Some(.CrowfootMany)
+        "crowfoot_one_or_many" => .Some(.CrowfootOneOrMany)
+        _ => .None
+    }
+}
+
+priv fn parse_point_node(node: std.json.DocNode) -> Option<Point> {
+    if node.is_array() {
+        let .Some(xn) = node.at(0) else { return .None }
+        let .Some(yn) = node.at(1) else { return .None }
+        let x = xn.as_f64() ?? if xn.as_i64() is .Some(i) { i.to_f64() } else { return .None }
+        let y = yn.as_f64() ?? if yn.as_i64() is .Some(i) { i.to_f64() } else { return .None }
+        if !std.f64.is_finite(x) || !std.f64.is_finite(y) { return .None }
+        return .Some(Point.new(x, y))
+    }
+    if node.is_object() {
+        let .Some(x) = node_opt_f64(node, "x") else { return .None }
+        let .Some(y) = node_opt_f64(node, "y") else { return .None }
+        return .Some(Point.new(x, y))
+    }
+    .None
+}
+
+priv fn parse_points(obj: std.json.DocNode) -> Vec<Point> {
+    let out: Vec<Point> = []
+    let .Some(arr) = obj.get("points") else { return out }
+    if !arr.is_array() { return out }
+    let it = arr.elems()
+    loop {
+        let .Some(pn) = it.next(arr) else { break }
+        if parse_point_node(pn) is .Some(p) {
+            out.push(p)
+        }
+    }
+    out
+}
+
+priv fn parse_pressures(obj: std.json.DocNode) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let .Some(arr) = obj.get("pressures") else { return out }
+    if !arr.is_array() { return out }
+    let it = arr.elems()
+    loop {
+        let .Some(pn) = it.next(arr) else { break }
+        if pn.as_f64() is .Some(v) && std.f64.is_finite(v) {
+            out.push(v)
+        } else if pn.as_i64() is .Some(i) {
+            out.push(i.to_f64())
+        }
+    }
+    out
+}
+
+priv fn parse_binding(obj: std.json.DocNode, key: str) -> Option<Binding> {
+    let .Some(bn) = obj.get(key) else { return .None }
+    if bn.is_null() || !bn.is_object() { return .None }
+    let element_id = node_opt_str(bn, "elementId") ?? return .None
+    let focus = node_f64(bn, "focus", 0.0)
+    let gap = node_f64(bn, "gap", 0.0)
+    let fixed_point: Option<Point> = if bn.get("fixedPoint") is .Some(fp) && !fp.is_null() {
+        parse_point_node(fp)
+    } else {
+        .None
+    }
+    let mode: BindMode = match std.text.ascii_lower_str(node_str(bn, "mode", "orbit")) {
+        "inside" => .Inside
+        "skip" => .Skip
+        _ => .Orbit
+    }
+    .Some(Binding { element_id, focus, gap, fixed_point, mode })
+}
+
+priv fn parse_bound_elements(obj: std.json.DocNode) -> Vec<BoundElement> {
+    let out: Vec<BoundElement> = []
+    let .Some(arr) = obj.get("boundElements") else { return out }
+    if !arr.is_array() { return out }
+    let it = arr.elems()
+    loop {
+        let .Some(item) = it.next(arr) else { break }
+        if !item.is_object() { continue }
+        let .Some(id) = node_opt_str(item, "id") else { continue }
+        let .Some(kind_str) = node_opt_str(item, "type") else { continue }
+        let kind: BoundElementKind = match std.text.ascii_lower_str(kind_str) {
+            "arrow" => .Arrow
+            "text" => .Text
+            _ => continue
+        }
+        out.push(BoundElement { id, kind })
+    }
+    out
+}
+
+priv fn parse_str_array(obj: std.json.DocNode, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(arr) = obj.get(key) else { return out }
+    if !arr.is_array() { return out }
+    let it = arr.elems()
+    loop {
+        let .Some(item) = it.next(arr) else { break }
+        if item.as_str() is .Some(s) {
+            out.push(move s)
+        }
+    }
+    out
+}
+
+priv fn parse_image_crop(obj: std.json.DocNode) -> Option<ImageCrop> {
+    let .Some(cn) = obj.get("crop") else { return .None }
+    if cn.is_null() || !cn.is_object() { return .None }
+    .Some(ImageCrop {
+        x: node_f64(cn, "x", 0.0)
+        y: node_f64(cn, "y", 0.0)
+        width: node_f64(cn, "width", 0.0)
+        height: node_f64(cn, "height", 0.0)
+        natural_width: node_f64(cn, "naturalWidth", 0.0)
+        natural_height: node_f64(cn, "naturalHeight", 0.0)
+    })
+}
+
+/// Converts file-relative points `(x, y) + point` (rotated by `angle`) into scene-space points,
+/// updating `(x, y, width, height, angle)` to match `excalidraw-core`.
+priv fn normalize_points_to_scene(
+    mut points: Vec<Point>,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    angle: f64,
+) -> (f64, f64, f64, f64, f64) {
+    let .Some(rel_bounds) = Bounds.from_points(points) else {
+        return (x, y, width, height, angle)
+    }
+    let offset = Point.new(x, y)
+    let middle = rel_bounds.center().add(offset)
+    for i in 0..points.len() {
+        let p = points[i].add(offset)
+        points[i] = if angle != 0.0 { p.rotate(angle, middle) } else { p }
+    }
+    let .Some(sb) = Bounds.from_points(points) else {
+        return (x, y, width, height, 0.0)
+    }
+    (sb.min_x, sb.min_y, sb.width(), sb.height(), 0.0)
+}
+
+priv fn parse_element(node: std.json.DocNode) -> Option<Element> {
+    if !node.is_object() { return .None }
+    let kind_str = std.text.ascii_lower_str(node_opt_str(node, "type") ?? return .None)
+
+    let id = node_str(node, "id", "")
+    let x = node_f64(node, "x", 0.0)
+    let y = node_f64(node, "y", 0.0)
+    let width = node_f64(node, "width", 0.0)
+    let height = node_f64(node, "height", 0.0)
+    let angle = node_f64(node, "angle", 0.0)
+    let stroke_color = node_str(node, "strokeColor", "#1e1e1e")
+    let background_color = node_str(node, "backgroundColor", "transparent")
+    let fill_style = parse_fill_style(node_str(node, "fillStyle", "hachure"))
+    let stroke_width = node_f64(node, "strokeWidth", 2.0)
+    let stroke_style = parse_stroke_style(node_str(node, "strokeStyle", "solid"))
+    let roundness = parse_roundness(node)
+    let roughness = node_f64(node, "roughness", 1.0)
+    let opacity = node_f64(node, "opacity", 100.0)
+    let seed = node_i64(node, "seed", 1)
+    let version = node_i64(node, "version", 1)
+    let version_nonce = node_i64(node, "versionNonce", 0)
+    let index = node_opt_str(node, "index")
+    let is_deleted = node_bool(node, "isDeleted", false)
+    let group_ids = parse_str_array(node, "groupIds")
+    let frame_id = node_opt_str(node, "frameId")
+    let bound_elements = parse_bound_elements(node)
+    let updated = node_i64(node, "updated", 0)
+    let link = node_opt_str(node, "link")
+    let locked = node_bool(node, "locked", false)
+
+    let kind: ElementKind = match kind_str {
+        "rectangle" => .Rectangle
+        "ellipse" => .Ellipse
+        "diamond" => .Diamond
+        "line" | "draw" => {
+            let pts = parse_points(node)
+            let (nx, ny, nw, nh, na) = normalize_points_to_scene(mut pts, x, y, width, height, angle)
+            x = nx
+            y = ny
+            width = nw
+            height = nh
+            angle = na
+            .Line {
+                points: pts
+                start_binding: parse_binding(node, "startBinding")
+                end_binding: parse_binding(node, "endBinding")
+                start_arrowhead: parse_arrowhead(node, "startArrowhead")
+                end_arrowhead: parse_arrowhead(node, "endArrowhead")
+                polygon: node_bool(node, "polygon", false)
+            }
+        }
+        "arrow" => {
+            let pts = parse_points(node)
+            let (nx, ny, nw, nh, na) = normalize_points_to_scene(mut pts, x, y, width, height, angle)
+            x = nx
+            y = ny
+            width = nw
+            height = nh
+            angle = na
+            .Arrow {
+                points: pts
+                start_binding: parse_binding(node, "startBinding")
+                end_binding: parse_binding(node, "endBinding")
+                start_arrowhead: parse_arrowhead(node, "startArrowhead")
+                end_arrowhead: parse_arrowhead(node, "endArrowhead")
+                elbowed: node_bool(node, "elbowed", false)
+            }
+        }
+        "freedraw" => {
+            let pts = parse_points(node)
+            let (nx, ny, nw, nh, na) = normalize_points_to_scene(mut pts, x, y, width, height, angle)
+            x = nx
+            y = ny
+            width = nw
+            height = nh
+            angle = na
+            .Freedraw {
+                points: pts
+                pressures: parse_pressures(node)
+                simulate_pressure: node_bool(node, "simulatePressure", true)
+            }
+        }
+        "text" => {
+            let text_val = node_str(node, "text", "")
+            let original = node_str(node, "originalText", text_val)
+            .Text {
+                text: text_val
+                font_size: node_f64(node, "fontSize", 20.0)
+                font_family: parse_font_family(node)
+                text_align: parse_text_align(node_str(node, "textAlign", "left"))
+                vertical_align: parse_vertical_align(node_str(node, "verticalAlign", "top"))
+                container_id: node_opt_str(node, "containerId")
+                original_text: original
+                auto_resize: node_bool(node, "autoResize", true)
+                line_height: node_f64(node, "lineHeight", 1.25)
+            }
+        }
+        "frame" | "magicframe" => {
+            .Frame { name: node_opt_str(node, "name") }
+        }
+        "image" => {
+            let scale_x = 1.0
+            let scale_y = 1.0
+            if node.get("scale") is .Some(sn) && sn.is_array() {
+                if sn.at(0) is .Some(sx) && sx.as_f64() is .Some(v) { scale_x = v }
+                if sn.at(1) is .Some(sy) && sy.as_f64() is .Some(v) { scale_y = v }
+            }
+            .Image {
+                file_id: node_opt_str(node, "fileId")
+                scale_x
+                scale_y
+                crop: parse_image_crop(node)
+            }
+        }
+        _ => return .None
+    }
+
+    .Some(Element {
+        id
+        kind
+        x
+        y
+        width
+        height
+        angle
+        stroke_color
+        background_color
+        fill_style
+        stroke_width
+        stroke_style
+        roundness
+        roughness
+        opacity
+        seed
+        version
+        version_nonce
+        index
+        is_deleted
+        group_ids
+        frame_id
+        bound_elements
+        updated
+        link
+        locked
+    })
+}

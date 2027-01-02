@@ -1,0 +1,618 @@
+/// Element-to-vector path renderer supporting rough strokes, fills, rotation, opacity,
+/// dashed/dotted styles, freedraw ink, arrowheads, bound text, and frame clipping.
+namespace excalidraw
+
+priv const MAX_ROUGHNESS: f64 = 10.0
+priv const BOUND_TEXT_PADDING: f64 = 5.0
+priv const CONTAINER_TEXT_PADDING: f64 = 8.0
+
+/// Visual styling resolved for a rendered drawable.
+@derive(Copy, Eq)
+pub struct DrawStyle {
+    pub seed: i64 = 1
+    pub roughness: f64 = 1.0
+    pub stroke_width: f64 = 2.0
+    pub stroke_color: Rgba = Rgba { r: 0.12, g: 0.12, b: 0.12, a: 1.0 }
+    pub fill_color: Option<Rgba> = .None
+    pub fill_style: FillStyle = .Hachure
+    pub stroke_style: StrokeStyle = .Solid
+    pub opacity: f64 = 100.0
+    pub roundness: Option<Roundness> = .None
+}
+
+/// Kind of rendered drawable primitive.
+@derive(Copy, Eq, Show)
+pub enum ShapeKind {
+    Rectangle
+    Ellipse
+    Diamond
+    Line
+    Freehand
+    Arrowhead
+    Text
+    Frame
+    Image
+}
+
+/// Resolved text block ready for painting or SVG export.
+@derive(Eq)
+pub struct TextDrawable {
+    pub text: str
+    pub x: f64
+    pub y: f64
+    pub font_size: f64
+    pub font_family: FontFamily
+    pub text_align: TextAlign
+    pub vertical_align: VerticalAlign
+    pub color: Rgba
+    pub width: f64
+    pub height: f64
+    pub line_height: f64
+}
+
+/// Resolved image placement ready for painting or SVG export.
+@derive(Eq)
+pub struct ImageDrawable {
+    pub x: f64
+    pub y: f64
+    pub width: f64
+    pub height: f64
+    pub file_id: Option<str> = .None
+}
+
+/// Axis-aligned clipping rectangle (used for elements inside an Excalidraw frame).
+@derive(Copy, Eq)
+pub struct ClipRect {
+    pub x: f64
+    pub y: f64
+    pub width: f64
+    pub height: f64
+}
+
+/// A single rendered vector drawable produced from a scene element.
+@derive(Eq)
+pub struct Drawable {
+    pub shape: ShapeKind
+    pub style: DrawStyle
+    pub angle: f64 = 0.0
+    pub pivot: Point = Point { x: 0.0, y: 0.0 }
+    pub clip: Option<ClipRect> = .None
+    pub strokes: Vec<Path> = []
+    pub fill_strokes: Vec<Path> = []
+    pub fill_path: Option<Path> = .None
+    pub ink: Option<Path> = .None
+    pub text: Option<TextDrawable> = .None
+    pub image: Option<ImageDrawable> = .None
+}
+
+priv fn can_change_roundness(kind: ElementKind) -> bool {
+    match kind {
+        .Rectangle | .Diamond | .Line { .. } | .Image { .. } => true
+        _ => false
+    }
+}
+
+priv fn adjust_roughness(e: Element) -> f64 {
+    let max_size = std.f64.max(e.width, e.height)
+    let min_size = std.f64.min(e.width, e.height)
+    let round_ok = min_size >= 15.0 && e.roundness.is_some() && can_change_roundness(e.kind)
+    let long_linear = e.is_linear() && max_size >= 50.0
+    if (min_size >= 20.0 && max_size >= 50.0) || round_ok || long_linear {
+        return std.f64.clamp(e.roughness, 0.0, MAX_ROUGHNESS)
+    }
+    let divisor = if max_size < 10.0 { 3.0 } else { 2.0 }
+    std.f64.clamp(std.f64.min(e.roughness / divisor, 2.5), 0.0, MAX_ROUGHNESS)
+}
+
+pub fn DrawStyle.from_element(e: Element) -> DrawStyle {
+    let stroke_color = Rgba.from_color_or_black(e.stroke_color)
+    let fill_color: Option<Rgba> = if is_transparent(e.background_color) {
+        .None
+    } else {
+        .Some(Rgba.from_color_or_black(e.background_color))
+    }
+    let stroke_width = if e.stroke_style != .Solid { e.stroke_width + 0.5 } else { e.stroke_width }
+    DrawStyle {
+        seed: e.seed
+        roughness: adjust_roughness(e)
+        stroke_width
+        stroke_color
+        fill_color
+        fill_style: e.fill_style
+        stroke_style: e.stroke_style
+        opacity: std.f64.clamp(e.opacity, 0.0, 100.0)
+        roundness: e.roundness
+    }
+}
+
+priv fn make_rough_options(style: DrawStyle, continuous_path: bool, curve_fitting: f64) -> RoughOptions {
+    RoughOptions {
+        disable_multi_stroke: style.stroke_style != .Solid
+        preserve_vertices: continuous_path || style.roughness < 2.0
+        curve_fitting
+        ..RoughOptions.new(style.roughness, style.seed)
+    }
+}
+
+priv fn ellipse_fill_path(cx: f64, cy: f64, rx: f64, ry: f64) -> Path {
+    let steps: u64 = 48
+    let p = Path.with_capacity(steps + 1)
+    for i in 0..steps {
+        let angle = (i.to_f64() / steps.to_f64()) * std.f64.TAU
+        let px = cx + rx * std.f64.cos(angle)
+        let py = cy + ry * std.f64.sin(angle)
+        if i == 0 {
+            p.move_to(px, py)
+        } else {
+            p.line_to(px, py)
+        }
+    }
+    p.close()
+    p
+}
+
+priv fn diamond_fill_path(x: f64, y: f64, w: f64, h: f64) -> Path {
+    let p = Path.with_capacity(5)
+    p.move_to(x + w / 2.0, y)
+    p.line_to(x + w, y + h / 2.0)
+    p.line_to(x + w / 2.0, y + h)
+    p.line_to(x, y + h / 2.0)
+    p.close()
+    p
+}
+
+priv fn render_rectangle(x: f64, y: f64, w: f64, h: f64, style: DrawStyle, angle: f64, pivot: Point, shape: ShapeKind) -> Drawable {
+    let ro = make_rough_options(style, style.roundness.is_some(), 0.95)
+    let raw_outline = rough_rectangle_outline(x, y, w, h, style.roundness, mut ro)
+    let outline = apply_stroke_style(raw_outline, style.stroke_style)
+    let fill_p = rect_fill_path(x, y, w, h, style.roundness)
+    let fill_strokes = if style.fill_color.is_some() {
+        generate_fill(fill_p.to_polygon(), style.fill_style, style.roughness, style.seed)
+    } else {
+        []
+    }
+    Drawable {
+        shape
+        style
+        angle
+        pivot
+        strokes: [outline]
+        fill_strokes
+        fill_path: .Some(fill_p)
+    }
+}
+
+priv fn render_ellipse(x: f64, y: f64, w: f64, h: f64, style: DrawStyle, angle: f64, pivot: Point) -> Drawable {
+    let rx = w / 2.0
+    let ry = h / 2.0
+    let cx = x + rx
+    let cy = y + ry
+    let ro = make_rough_options(style, false, 1.0)
+    let raw_outline = rough_ellipse_outline(cx, cy, w, h, mut ro)
+    let outline = apply_stroke_style(raw_outline, style.stroke_style)
+    let fill_p = ellipse_fill_path(cx, cy, rx, ry)
+    let fill_strokes = if style.fill_color.is_some() {
+        generate_fill(fill_p.to_polygon(), style.fill_style, style.roughness, style.seed)
+    } else {
+        []
+    }
+    Drawable {
+        shape: .Ellipse
+        style
+        angle
+        pivot
+        strokes: [outline]
+        fill_strokes
+        fill_path: .Some(fill_p)
+    }
+}
+
+priv fn render_diamond(x: f64, y: f64, w: f64, h: f64, style: DrawStyle, angle: f64, pivot: Point) -> Drawable {
+    let ro = make_rough_options(style, style.roundness.is_some(), 0.95)
+    let raw_outline = rough_diamond_outline(x, y, w, h, style.roundness, mut ro)
+    let outline = apply_stroke_style(raw_outline, style.stroke_style)
+    let fill_p = diamond_fill_path(x, y, w, h)
+    let fill_strokes = if style.fill_color.is_some() {
+        generate_fill(fill_p.to_polygon(), style.fill_style, style.roughness, style.seed)
+    } else {
+        []
+    }
+    Drawable {
+        shape: .Diamond
+        style
+        angle
+        pivot
+        strokes: [outline]
+        fill_strokes
+        fill_path: .Some(fill_p)
+    }
+}
+
+priv fn render_polyline(points: [Point], style: DrawStyle) -> Drawable {
+    let ro = make_rough_options(style, false, 0.95)
+    let raw = if style.roundness.is_some() {
+        rough_curve(points, mut ro)
+    } else {
+        rough_linear_path(points, false, mut ro)
+    }
+    let outline = apply_stroke_style(raw, style.stroke_style)
+    Drawable {
+        shape: .Line
+        style
+        strokes: [outline]
+    }
+}
+
+priv fn render_arrowhead(from: Point, to: Point, head: Arrowhead, style: DrawStyle) -> Drawable {
+    let head_path = rough_arrowhead(from, to, head, style.stroke_width, style.roughness, style.seed)
+    Drawable {
+        shape: .Arrowhead
+        style
+        strokes: [head_path]
+    }
+}
+
+/// Builds a closed tapered ink ribbon polygon for a freedraw stroke.
+priv fn build_freedraw_ink(points: [Point], pressures: [f64], stroke_width: f64, simulate_pressure: bool) -> Path {
+    let out = Path.new()
+    let n = points.len()
+    if n == 0 {
+        return out
+    }
+    let base_radius = std.f64.max(stroke_width * 1.15, 0.75)
+    if n == 1 {
+        return ellipse_fill_path(points[0].x, points[0].y, base_radius, base_radius)
+    }
+    let left_side: Vec<Point> = Vec.with_capacity(n)
+    let right_side: Vec<Point> = Vec.with_capacity(n)
+    let last_idx = n - 1
+    for i in 0..n {
+        let p = points[i]
+        let tangent = if i == 0 {
+            points[1].sub(p).normalized()
+        } else if i == last_idx {
+            p.sub(points[i - 1]).normalized()
+        } else {
+            points[i + 1].sub(points[i - 1]).normalized()
+        }
+        let normal = Point.new(-tangent.y, tangent.x)
+        let pressure = if i < pressures.len() && !simulate_pressure {
+            std.f64.clamp(pressures[i], 0.2, 1.5)
+        } else {
+            // Subtle natural taper at ends of stroke.
+            let t = i.to_f64() / last_idx.to_f64()
+            let edge_taper = std.f64.min(t * 5.0, (1.0 - t) * 5.0)
+            0.45 + 0.55 * std.f64.clamp(edge_taper, 0.0, 1.0)
+        }
+        let r = base_radius * pressure
+        left_side.push(p.add(normal.scale(r)))
+        right_side.push(p.sub(normal.scale(r)))
+    }
+    out.move_to(left_side[0].x, left_side[0].y)
+    for i in 1..left_side.len() {
+        out.line_to(left_side[i].x, left_side[i].y)
+    }
+    let j = right_side.len()
+    while j > 0 {
+        j -= 1
+        out.line_to(right_side[j].x, right_side[j].y)
+    }
+    out.close()
+    out
+}
+
+priv fn frame_label_drawable(x: f64, y: f64, name: str, style: DrawStyle, angle: f64, pivot: Point) -> Drawable {
+    let font_size = 14.0
+    Drawable {
+        shape: .Text
+        style
+        angle
+        pivot
+        text: .Some(TextDrawable {
+            text: name.clone()
+            x
+            y: y - font_size - 6.0
+            font_size
+            font_family: .Helvetica
+            text_align: .Left
+            vertical_align: .Top
+            color: style.stroke_color
+            width: text_width(name, font_size)
+            height: font_size * 1.4
+            line_height: 1.25
+        })
+    }
+}
+
+/// Renders a single standalone Excalidraw element into one or more vector drawables.
+pub fn render_element(e: Element) -> Vec<Drawable> {
+    if e.is_deleted {
+        return []
+    }
+    let style = DrawStyle.from_element(e)
+    let (angle, pivot) = e.turn()
+
+    match e.kind {
+        .Rectangle => [render_rectangle(e.x, e.y, e.width, e.height, style, angle, pivot, .Rectangle)]
+        .Ellipse => [render_ellipse(e.x, e.y, e.width, e.height, style, angle, pivot)]
+        .Diamond => [render_diamond(e.x, e.y, e.width, e.height, style, angle, pivot)]
+        .Frame { name } => {
+            let label = name ?? "Frame"
+            [
+                render_rectangle(e.x, e.y, e.width, e.height, style, angle, pivot, .Frame),
+                frame_label_drawable(e.x, e.y, label, style, angle, pivot),
+            ]
+        }
+        .Line { points, start_arrowhead, end_arrowhead, polygon, .. } => {
+            let main = render_polyline(points, style)
+            if polygon && points.len() >= 3 && style.fill_color.is_some() {
+                let ring = Path.with_capacity(points.len() + 1)
+                ring.move_to(points[0].x, points[0].y)
+                for i in 1..points.len() {
+                    ring.line_to(points[i].x, points[i].y)
+                }
+                ring.close()
+                main.fill_strokes = generate_fill(ring.to_polygon(), style.fill_style, style.roughness, style.seed)
+                main.fill_path = .Some(ring)
+            }
+            let out: Vec<Drawable> = [main]
+            if points.len() >= 2 {
+                if end_arrowhead is .Some(head) {
+                    out.push(render_arrowhead(points[points.len() - 2], points[points.len() - 1], head, style))
+                }
+                if start_arrowhead is .Some(head) {
+                    out.push(render_arrowhead(points[1], points[0], head, style))
+                }
+            }
+            out
+        }
+        .Arrow { points, start_arrowhead, end_arrowhead, .. } => {
+            let out: Vec<Drawable> = [render_polyline(points, style)]
+            if points.len() >= 2 {
+                if end_arrowhead is .Some(head) {
+                    out.push(render_arrowhead(points[points.len() - 2], points[points.len() - 1], head, style))
+                }
+                if start_arrowhead is .Some(head) {
+                    out.push(render_arrowhead(points[1], points[0], head, style))
+                }
+            }
+            out
+        }
+        .Freedraw { points, pressures, simulate_pressure } => {
+            let ink = build_freedraw_ink(points, pressures, style.stroke_width, simulate_pressure)
+            [Drawable { shape: .Freehand, style, ink: .Some(ink) }]
+        }
+        .Text { text, font_size, font_family, text_align, vertical_align, container_id, line_height, .. } => {
+            let rendered_text = if container_id.is_some() && e.width > 0.0 {
+                wrap_text(text, e.width, font_size)
+            } else {
+                text.clone()
+            }
+            [Drawable {
+                shape: .Text
+                style
+                angle
+                pivot
+                text: .Some(TextDrawable {
+                    text: rendered_text
+                    x: e.x
+                    y: e.y
+                    font_size
+                    font_family
+                    text_align
+                    vertical_align
+                    color: style.stroke_color
+                    width: e.width
+                    height: e.height
+                    line_height
+                })
+            }]
+        }
+        .Image { file_id, .. } => {
+            [Drawable {
+                shape: .Image
+                style
+                angle
+                pivot
+                image: .Some(ImageDrawable {
+                    x: e.x
+                    y: e.y
+                    width: e.width
+                    height: e.height
+                    file_id: file_id.clone()
+                })
+            }]
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scene-Aware Rendering (Bound Text, Arrow Label Holes, Frame Clipping)
+// ---------------------------------------------------------------------------
+
+/// Liang-Barsky clip of segment `a`..`b` against `rect`, returning `[t0, t1]` inside `rect`.
+priv fn segment_inside_rect(a: Point, b: Point, rect: Bounds) -> Option<(f64, f64)> {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let t0 = 0.0
+    let t1 = 1.0
+    let ps = [-dx, dx, -dy, dy]
+    let qs = [a.x - rect.min_x, rect.max_x - a.x, a.y - rect.min_y, rect.max_y - a.y]
+    for i in 0..4u64 {
+        let p = ps[i]
+        let q = qs[i]
+        if std.f64.abs(p) < 1e-12 {
+            if q < 0.0 { return .None }
+            continue
+        }
+        let r = q / p
+        if p < 0.0 {
+            if r > t1 { return .None }
+            t0 = std.f64.max(t0, r)
+        } else {
+            if r < t0 { return .None }
+            t1 = std.f64.min(t1, r)
+        }
+    }
+    .Some((t0, t1))
+}
+
+/// Splits a polyline into the visible pieces outside `hole`.
+priv fn split_outside_hole(points: [Point], hole: Bounds) -> Vec<Vec<Point>> {
+    let visible: Vec<(Point, Point)> = []
+    for i in 1..points.len() {
+        let a = points[i - 1]
+        let b = points[i]
+        if segment_inside_rect(a, b, hole) is .Some((t0, t1)) && t1 > t0 {
+            if t0 > 0.0 {
+                visible.push((a, a.lerp(b, t0)))
+            }
+            if t1 < 1.0 {
+                visible.push((a.lerp(b, t1), b))
+            }
+        } else {
+            visible.push((a, b))
+        }
+    }
+    let pieces: Vec<Vec<Point>> = []
+    for seg in visible {
+        let (a, b) = seg
+        if pieces.len() > 0 {
+            let last_idx = pieces.len() - 1
+            let last_len = pieces[last_idx].len()
+            if last_len > 0 && pieces[last_idx][last_len - 1].distance(a) < 1e-6 {
+                pieces[last_idx].push(b)
+                continue
+            }
+        }
+        pieces.push([a, b])
+    }
+    pieces
+}
+
+priv fn find_arrow_label_hole(e: Element, scene: Scene) -> Option<Bounds> {
+    for b in e.bound_elements {
+        if b.kind != .Text { continue }
+        let .Some(idx) = scene.index_of(b.id) else { continue }
+        let target = scene.elements[idx]
+        if target.is_deleted { continue }
+        if target.kind is .Text { .. } {
+            let rect = Bounds.new(target.x, target.y, target.x + target.width, target.y + target.height)
+            return .Some(rect.expand(BOUND_TEXT_PADDING))
+        }
+    }
+    .None
+}
+
+priv fn frame_clip_for(e: Element, scene: Scene) -> Option<ClipRect> {
+    let .Some(fid) = e.frame_id else { return .None }
+    let .Some(idx) = scene.index_of(fid) else { return .None }
+    let frame = scene.elements[idx]
+    if frame.is_deleted || !frame.is_frame() {
+        return .None
+    }
+    .Some(ClipRect { x: frame.x, y: frame.y, width: frame.width, height: frame.height })
+}
+
+/// Renders a bound text element, aligning it cleanly inside its container when its size is unspecified.
+priv fn render_bound_text(e: Element, scene: Scene) -> Vec<Drawable> {
+    let .Text { text, font_size, font_family, text_align, vertical_align, container_id, line_height, .. } = e.kind else {
+        return render_element(e)
+    }
+    let .Some(cid) = container_id else {
+        return render_element(e)
+    }
+    let .Some(cidx) = scene.index_of(cid) else {
+        return render_element(e)
+    }
+    let container = scene.elements[cidx]
+    if container.is_deleted {
+        return render_element(e)
+    }
+    let style = DrawStyle.from_element(e)
+    let (angle, pivot) = e.turn()
+
+    // If the container is a shape and the text has zero width/height, auto-fit it inside the container.
+    let x = e.x
+    let y = e.y
+    let w = e.width
+    let h = e.height
+    let align = text_align
+    let valign = vertical_align
+    let final_text = text.clone()
+
+    if !container.is_linear() && (w <= 0.0 || h <= 0.0) {
+        let cb = container.bounds()
+        let inner_w = std.f64.max(cb.width() - CONTAINER_TEXT_PADDING * 2.0, font_size)
+        final_text = wrap_text(text, inner_w, font_size)
+        let text_h = text_height(final_text, font_size, line_height)
+        x = cb.min_x + CONTAINER_TEXT_PADDING
+        y = cb.min_y + std.f64.max((cb.height() - text_h) / 2.0, CONTAINER_TEXT_PADDING * 0.5)
+        w = inner_w
+        h = text_h
+        align = .Center
+        valign = .Middle
+    } else if w > 0.0 {
+        final_text = wrap_text(text, w, font_size)
+    }
+
+    [Drawable {
+        shape: .Text
+        style
+        angle
+        pivot
+        text: .Some(TextDrawable {
+            text: final_text
+            x
+            y
+            font_size
+            font_family
+            text_align: align
+            vertical_align: valign
+            color: style.stroke_color
+            width: w
+            height: h
+            line_height
+        })
+    }]
+}
+
+/// Renders all non-deleted elements of `scene` in z-order, resolving arrow label holes,
+/// bound container text, and frame clipping.
+pub fn render_scene(scene: Scene) -> Vec<Drawable> {
+    let out: Vec<Drawable> = []
+    for e in scene.elements {
+        if e.is_deleted { continue }
+        let clip = frame_clip_for(e, scene)
+        let items: Vec<Drawable> = match e.kind {
+            .Arrow { points, start_arrowhead, end_arrowhead, .. } => {
+                if find_arrow_label_hole(e, scene) is .Some(hole) {
+                    let style = DrawStyle.from_element(e)
+                    let ds: Vec<Drawable> = []
+                    for piece in split_outside_hole(points, hole) {
+                        ds.push(render_polyline(piece, style))
+                    }
+                    if points.len() >= 2 {
+                        if end_arrowhead is .Some(head) {
+                            ds.push(render_arrowhead(points[points.len() - 2], points[points.len() - 1], head, style))
+                        }
+                        if start_arrowhead is .Some(head) {
+                            ds.push(render_arrowhead(points[1], points[0], head, style))
+                        }
+                    }
+                    ds
+                } else {
+                    render_element(e)
+                }
+            }
+            .Text { .. } => render_bound_text(e, scene)
+            _ => render_element(e)
+        }
+        for item in items {
+            let d = item.clone()
+            d.clip = clip
+            out.push(move d)
+        }
+    }
+    out
+}

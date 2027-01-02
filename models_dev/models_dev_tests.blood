@@ -1,0 +1,424 @@
+namespace models_dev.tests
+
+priv fn catalog_json() -> str {
+    r#"{
+  "google": {
+    "id": "google",
+    "env": [
+      "GOOGLE_API_KEY",
+      "GOOGLE_GENERATIVE_AI_API_KEY",
+      "GEMINI_API_KEY"
+    ],
+    "npm": "@ai-sdk/google",
+    "name": "Google",
+    "doc": "https://ai.google.dev/gemini-api/docs/models",
+    "models": {
+      "gemini-4-neon": {
+        "id": "gemini-4-neon",
+        "name": "Gemini 4 Neon",
+        "description": "Google's Gemini 4 model for fast, frontier-level coding",
+        "family": "gemini",
+        "attachment": true,
+        "reasoning": true,
+        "reasoning_options": [
+          {
+            "type": "effort",
+            "values": ["low", "medium", "high", "xhigh"]
+          }
+        ],
+        "tool_call": true,
+        "structured_output": true,
+        "temperature": true,
+        "knowledge": "2026-03",
+        "release_date": "2026-11-18",
+        "last_updated": "2026-11-18",
+        "modalities": {
+          "input": ["text", "image", "video", "audio", "pdf"],
+          "output": ["text"]
+        },
+        "open_weights": false,
+        "limit": {
+          "context": 1048576,
+          "output": 65536
+        },
+        "cost": {
+          "input": 3,
+          "output": 15,
+          "cache_read": 0.15,
+          "input_audio": 3
+        },
+        "canonical_model_id": "google/gemini-4-neon"
+      }
+    }
+  },
+  "openai": {
+    "id": "openai",
+    "env": ["OPENAI_API_KEY"],
+    "npm": "@ai-sdk/openai",
+    "name": "OpenAI",
+    "doc": "https://platform.openai.com/docs/models",
+    "models": {
+      "gpt-6-sol": {
+        "id": "gpt-6-sol",
+        "name": "GPT-6 Sol",
+        "description": "OpenAI model for complex coding and agentic workflows",
+        "family": "gpt-sol",
+        "attachment": true,
+        "reasoning": true,
+        "tool_call": true,
+        "structured_output": true,
+        "temperature": true,
+        "knowledge": "2026-04-20",
+        "release_date": "2026-09-22",
+        "last_updated": "2026-09-22",
+        "modalities": {
+          "input": ["text", "image", "pdf"],
+          "output": ["text"]
+        },
+        "open_weights": false,
+        "limit": {
+          "context": 1050000,
+          "input": 922000,
+          "output": 128000
+        },
+        "experimental": {
+          "modes": {
+            "fast": { "cost": { "input": 4, "output": 20 } }
+          }
+        },
+        "cost": {
+          "input": 2,
+          "output": 10,
+          "cache_read": 0.2,
+          "cache_write": 2.5,
+          "tiers": [
+            {
+              "input": 4,
+              "output": 15,
+              "cache_read": 0.4,
+              "cache_write": 5,
+              "tier": {
+                "type": "context",
+                "size": 272000
+              }
+            }
+          ],
+          "context_over_200k": {
+            "input": 4,
+            "output": 15
+          }
+        },
+        "canonical_model_id": "openai/gpt-6-sol"
+      }
+    }
+  },
+  "anthropic": {
+    "id": "anthropic",
+    "env": ["ANTHROPIC_API_KEY"],
+    "npm": "@ai-sdk/anthropic",
+    "name": "Anthropic",
+    "doc": "https://docs.anthropic.com/en/docs/about-claude/models",
+    "models": {
+      "claude-opus-5-5": {
+        "id": "claude-opus-5-5",
+        "name": "Claude Opus 5.5",
+        "description": "Claude model for long-running agentic coding and knowledge work",
+        "family": "claude-opus",
+        "attachment": true,
+        "reasoning": true,
+        "tool_call": true,
+        "structured_output": true,
+        "temperature": false,
+        "knowledge": "2026-06",
+        "release_date": "2026-09-22",
+        "last_updated": "2026-09-22",
+        "modalities": {
+          "input": ["text", "image", "pdf"],
+          "output": ["text"]
+        },
+        "open_weights": false,
+        "limit": {
+          "context": 1000000,
+          "output": 128000
+        },
+        "cost": {
+          "input": 4,
+          "output": 20,
+          "cache_read": 0.2,
+          "cache_write": 5
+        },
+        "canonical_model_id": "anthropic/claude-opus-5-5"
+      },
+      "claude-a": {
+        "id": "claude-a",
+        "name": "Claude A Latest",
+        "canonical_model_id": "anthropic/claude-a",
+        "status": "deprecated"
+      },
+      "claude-b": {
+        "id": "claude-b",
+        "name": "Claude B Latest",
+        "canonical_model_id": "anthropic/claude-b",
+        "status": "beta"
+      }
+    }
+  },
+  "gateway": {
+    "id": "gateway",
+    "name": "Gateway",
+    "models": {
+      "anthropic/claude-opus-5-5": {
+        "id": "anthropic/claude-opus-5-5",
+        "name": "Claude Opus 5.5",
+        "cost": {
+          "input": 4.4,
+          "output": 22
+        },
+        "canonical_model_id": "anthropic/claude-opus-5-5"
+      }
+    }
+  },
+  "odd": {
+    "id": "odd",
+    "name": "Odd",
+    "models": {
+      "new": {
+        "id": "new",
+        "name": "New",
+        "modalities": {
+          "input": ["text", "smell"],
+          "output": ["text", "audio"]
+        },
+        "status": "retired"
+      },
+      "nameless": {
+        "id": "nameless"
+      }
+    }
+  },
+  "broken": "soon"
+}"#
+}
+
+priv fn load_sample() -> models_dev.Catalog fails { models_dev.Error } {
+    models_dev.Catalog.from_json(catalog_json())?
+}
+
+test "reads a model with limits, modalities, cost, and tiers" {
+    let catalog = load_sample()?
+    let .Some(model) = catalog.model("google", "gemini-4-neon") else { assert false; return }
+    assert model.name == "Gemini 4 Neon"
+    assert model.limit.context == 1_048_576 && model.limit.output == 65_536 && model.limit.input.is_none()
+    assert model.takes(.Video) && model.takes(.Audio) && model.takes(.Pdf)
+    assert model.emits(.Text) && !model.emits(.Video)
+    assert !model.is_deprecated()
+    assert model.attachment && model.reasoning && model.tool_call
+    assert model.structured_output == .Some(true) && model.temperature == .Some(true) && !model.open_weights
+    let .Some(cost) = model.cost else { assert false; return }
+    assert cost.input == 3.0 && cost.output == 15.0 && cost.cache_read == .Some(0.15) && cost.input_audio == .Some(3.0)
+
+    let .Some(gpt) = catalog.find("gpt-6-sol") else { assert false; return }
+    assert gpt.limit.input == .Some(922_000)
+    let .Some(gcost) = gpt.cost else { assert false; return }
+    assert gcost.tiers.len() == 1
+    assert gcost.tiers[0].tier.kind == "context" && gcost.tiers[0].tier.size == 272_000
+    assert gcost.tiers[0].input == 4.0 && gcost.tiers[0].output == 15.0
+    assert gcost.tiers[0].cache_read == .Some(0.4) && gcost.tiers[0].cache_write == .Some(5.0)
+
+    let .Some(dep) = catalog.find("claude-a") else { assert false; return }
+    assert dep.is_deprecated() && dep.status == .Some(.Deprecated)
+    let .Some(beta) = catalog.find("claude-b") else { assert false; return }
+    assert !beta.is_deprecated() && beta.status == .Some(.Beta)
+}
+
+test "providers and models iterate in sorted ID order" {
+    let catalog = load_sample()?
+    let providers = catalog.providers()
+    let ids = [p.id.clone() for p in providers]
+    assert ids == ["anthropic", "gateway", "google", "odd", "openai"]
+    let all = catalog.models()
+    assert all.len() == 7
+    assert all[0].0.id == "anthropic" && all[0].1.id == "claude-a"
+    assert all[1].1.id == "claude-b" && all[2].1.id == "claude-opus-5-5"
+}
+
+test "unknown shapes, modalities, and statuses do not break parsing" {
+    let catalog = load_sample()?
+    let .Some(odd) = catalog.provider("odd") else { assert false; return }
+    assert odd.models.keys() == ["new"]
+    let .Some(new_m) = odd.models.get_cloned("new") else { assert false; return }
+    assert new_m.modalities.input.len() == 2
+    assert new_m.modalities.input[0] == .Text
+    assert new_m.modalities.input[1] == .Other { name: "smell" }
+    assert new_m.modalities.input[1].as_str() == "smell"
+    assert new_m.emits(.Audio)
+    assert new_m.status == .Some(.Other { name: "retired" })
+    assert catalog.provider("broken").is_none()
+
+    let empty = models_dev.Catalog.from_json("{}")?
+    assert empty.providers().is_empty() && empty.models().is_empty()
+
+    assert std.text.show(models_dev.Modality.Video) == "video"
+    assert std.text.show(models_dev.Modality.Other { name: "smell" }) == "smell"
+    assert std.text.show(models_dev.Status.Alpha) == "alpha"
+    assert std.text.show(models_dev.Status.Other { name: "retired" }) == "retired"
+    assert models_dev.Error.Status { status: 503u16 }.describe().contains("HTTP 503")
+    assert std.text.show(models_dev.Error.Json { message: "bad" }).contains("bad")
+
+    assert (try models_dev.Catalog.from_json("[]")).is_err()
+    assert (try models_dev.Catalog.from_json("<html>")).is_err()
+    assert (try models_dev.Catalog.from_json("{} trailing")).is_err()
+}
+
+test "find resolves provider/model, gateway slashes, and maker-only bare IDs" {
+    let catalog = load_sample()?
+    let .Some(m1) = catalog.find("claude-opus-5-5") else { assert false; return }
+    let .Some(c1) = m1.cost else { assert false; return }
+    assert c1.input == 4.0
+
+    let .Some(m2) = catalog.find("anthropic/claude-opus-5-5") else { assert false; return }
+    let .Some(c2) = m2.cost else { assert false; return }
+    assert c2.input == 4.0
+
+    let .Some(m3) = catalog.find("gateway/anthropic/claude-opus-5-5") else { assert false; return }
+    let .Some(c3) = m3.cost else { assert false; return }
+    assert c3.input == 4.4
+
+    // Nobody makes these.
+    assert catalog.find("anthropic/claude-opus-5-5@gateway").is_none()
+    assert catalog.find("new").is_none()
+}
+
+test "find_by_name resolves full or suffix names on word boundaries" {
+    let catalog = load_sample()?
+    let .Some(m1) = catalog.find_by_name("Opus 5.5") else { assert false; return }
+    assert m1.id == "claude-opus-5-5"
+    let .Some(m2) = catalog.find_by_name("Claude Opus 5.5") else { assert false; return }
+    assert m2.id == "claude-opus-5-5"
+    let .Some(m3) = catalog.find_by_name("  Opus 5.5  ") else { assert false; return }
+    assert m3.id == "claude-opus-5-5"
+    // Half a word, two models, and nothing.
+    assert catalog.find_by_name("pus 5.5").is_none()
+    assert catalog.find_by_name("Latest").is_none()
+    assert catalog.find_by_name("").is_none()
+}
+
+test "Client.load caches, sends If-None-Match on 304, and falls back offline" {
+    provide {
+        std.sys.MemFs()
+        std.sys.Clock.Fixed
+        http.Client.Stub(http.ClientStubConfig.empty())
+    } {
+        let h200 = http.ClientHeaders.new()
+        h200.set("ETag", "\"v1\"")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            .Get
+            .Any
+            200u16
+            move h200
+            std.bytes.of_str(catalog_json())
+        ))
+
+        let client = models_dev.Client.new("/cache/made")
+            .with_url("https://models.dev/api.json")
+            .with_timeout(std.time.seconds(5))
+        let first = client.load()?
+        assert first.find("gpt-6-sol").is_some() && !first.is_outdated()
+        assert http.ClientStubCtrl.request_count() == 1
+        let reqs0 = http.ClientStubCtrl.requests()
+        assert reqs0[0].headers.get("If-None-Match").is_none()
+
+        // Recent: served from MemFs without another HTTP request.
+        let cached = client.load()?
+        assert cached.find("gpt-6-sol").is_some() && !cached.is_outdated()
+        assert http.ClientStubCtrl.request_count() == 1
+
+        // Expired (max_age = 0): sends If-None-Match and handles 304 without marking outdated.
+        http.ClientStubCtrl.clear_routes()
+        let h304 = http.ClientHeaders.new()
+        h304.set("ETag", "\"v1\"")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Any, 304u16, move h304, []))
+        let old = client.with_max_age(std.time.seconds(0))
+        let unchanged = old.load()?
+        assert unchanged.find("gpt-6-sol").is_some() && !unchanged.is_outdated()
+        assert http.ClientStubCtrl.request_count() == 2
+        let reqs1 = http.ClientStubCtrl.requests()
+        assert reqs1[1].headers.get("If-None-Match") == .Some("\"v1\"")
+
+        // HTTP 500: falls back to cached copy marked outdated.
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.add_route(http.StubRoute.text(.Get, .Any, 500u16, ""))
+        let err_fallback = old.load()?
+        assert err_fallback.find("gpt-6-sol").is_some() && err_fallback.is_outdated()
+        assert http.ClientStubCtrl.request_count() == 3
+
+        // Network failure: falls back to cached copy marked outdated.
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.add_route(http.StubRoute.err(.Get, .Any, .Connect { detail: "offline" }))
+        let offline = old.load()?
+        assert offline.find("gpt-6-sol").is_some() && offline.is_outdated()
+        assert http.ClientStubCtrl.request_count() == 4
+    }
+}
+
+test "Client.load respects 24h TTL and refreshes mtime on 304" {
+    provide {
+        std.sys.MemFs()
+        std.sys.Clock.Test
+        http.Client.Stub(http.ClientStubConfig.empty())
+    } {
+        std.sys.Clock.Test.advance(std.time.seconds(1_000_000))
+        let h200 = http.ClientHeaders.new()
+        h200.set("ETag", "\"v2\"")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Any, 200u16, move h200, std.bytes.of_str(catalog_json())))
+        let client = models_dev.Client.new("/cache").with_url("https://models.dev/api.json")
+        let _ = client.load()?
+        assert http.ClientStubCtrl.request_count() == 1
+
+        // 12 hours later: still recent.
+        std.sys.Clock.Test.advance(std.time.seconds(12 * 3600))
+        let _ = client.load()?
+        assert http.ClientStubCtrl.request_count() == 1
+
+        // Another 13 hours (25h total): expired -> 304 refreshes mtime.
+        std.sys.Clock.Test.advance(std.time.seconds(13 * 3600))
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Any, 304u16, http.ClientHeaders.new(), []))
+        let refreshed = client.load()?
+        assert !refreshed.is_outdated() && http.ClientStubCtrl.request_count() == 2
+
+        // 1 hour after 304: recent again, no HTTP request.
+        std.sys.Clock.Test.advance(std.time.seconds(3600))
+        let _ = client.load()?
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}
+
+test "Client.load without a cache reports status, json, http, and 304 errors" {
+    provide {
+        std.sys.MemFs()
+        std.sys.Clock.Fixed
+        http.Client.Stub(http.ClientStubConfig.empty())
+    } {
+        let client = models_dev.Client.new("/empty-cache").with_url("https://models.dev/api.json")
+
+        http.ClientStubCtrl.add_route(http.StubRoute.text(.Get, .Any, 500u16, ""))
+        let r500: Result<models_dev.Catalog, models_dev.Error> = try client.load()
+        assert r500.err() == .Some(.Status { status: 500u16 })
+
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.add_route(http.StubRoute.text(.Get, .Any, 200u16, "<html>"))
+        let rjson: Result<models_dev.Catalog, models_dev.Error> = try client.load()
+        assert rjson.err() is .Some(.Json { .. })
+
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.add_route(http.StubRoute.err(.Get, .Any, .Connect { detail: "refused" }))
+        let rhttp: Result<models_dev.Catalog, models_dev.Error> = try client.load()
+        assert rhttp.err() is .Some(.Http { .. })
+
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Any, 304u16, http.ClientHeaders.new(), []))
+        let r304: Result<models_dev.Catalog, models_dev.Error> = try client.load()
+        assert r304.err() == .Some(.Status { status: 304u16 })
+    }
+}

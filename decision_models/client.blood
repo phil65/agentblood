@@ -1,0 +1,398 @@
+/// HTTP clients, configuration, and service seam for decision-model backends
+/// (OpenRouter Decisions API, TypeSafe / System One, and custom base URLs).
+namespace decision_models
+
+/// Default OpenRouter decision model identifier.
+pub const DEFAULT_MODEL: str = "~typesafe/jev-latest"
+
+/// Default OpenRouter API base URL.
+pub const OPENROUTER_BASE_URL: str = "https://openrouter.ai/api/v1"
+
+/// Backend wire protocol supported by [[Client]].
+@derive(std.Copy, std.Eq, std.Show)
+pub enum Backend {
+    OpenRouter,
+    SystemOne,
+}
+
+/// Long-lived settings for [[Client]]. `api_key` is wrapped in `std.Redacted<str>` so secrets
+/// never appear in formatted logs or error messages.
+@derive(std.Show)
+pub struct Config {
+    pub backend: Backend = .OpenRouter
+    pub base_url: str = OPENROUTER_BASE_URL
+    pub default_model: str = DEFAULT_MODEL
+    pub api_key: std.Redacted<str> = std.Redacted.new("")
+    pub timeout: http.ClientTimeout = http.ClientTimeout.default()
+}
+
+/// Creates an OpenRouter configuration. An empty `api_key` allows public model discovery only.
+pub fn Config.openrouter(api_key: str) -> Config {
+    Config {
+        backend: .OpenRouter
+        base_url: OPENROUTER_BASE_URL
+        default_model: DEFAULT_MODEL
+        api_key: std.Redacted.new(api_key.clone())
+    }
+}
+
+/// Creates an OpenRouter configuration from `OPENROUTER_API_KEY`.
+pub fn Config.openrouter_from_env() -> Config needs { std.sys.Env } fails { Error } {
+    Config.openrouter(required_env("OPENROUTER_API_KEY")?)
+}
+
+/// Creates a System One configuration with no credentials unless added via [[Config.with_api_key]].
+pub fn Config.system_one(base_url: str, model: str) -> Config {
+    Config {
+        backend: .SystemOne
+        base_url: base_url.clone()
+        default_model: model.clone()
+        api_key: std.Redacted.new("")
+    }
+}
+
+/// Creates a System One configuration from `SYSTEM_ONE_BASE_URL` and optional `SYSTEM_ONE_API_KEY`.
+pub fn Config.system_one_from_env(model: str) -> Config needs { std.sys.Env } fails { Error } {
+    let base = required_env("SYSTEM_ONE_BASE_URL")?
+    let key = std.sys.Env.var("SYSTEM_ONE_API_KEY") ?? ""
+    Config.system_one(base, model).with_api_key(key)
+}
+
+/// Replaces the API base URL on `config`.
+pub fn Config.with_base_url(move config: Config, base_url: str) -> Config {
+    config.base_url = base_url.clone()
+    config
+}
+
+/// Replaces the default model identifier on `config`.
+pub fn Config.with_default_model(move config: Config, model: str) -> Config {
+    config.default_model = model.clone()
+    config
+}
+
+/// Replaces the API key on `config`.
+pub fn Config.with_api_key(move config: Config, api_key: str) -> Config {
+    config.api_key = std.Redacted.new(api_key.clone())
+    config
+}
+
+/// Replaces the per-phase HTTP client timeouts on `config`.
+pub fn Config.with_timeout(move config: Config, timeout: http.ClientTimeout) -> Config {
+    config.timeout = timeout
+    config
+}
+
+/// Decision-model HTTP client backed by Blood's ambient `http.Client` service.
+@derive(std.Show)
+pub struct Client {
+    pub config: Config
+}
+
+/// Constructs a client from `config`.
+pub fn Client.new(move config: Config) -> Client {
+    Client { config }
+}
+
+/// Constructs an OpenRouter client. An empty `api_key` allows public model discovery only.
+pub fn Client.openrouter(api_key: str) -> Client {
+    Client { config: Config.openrouter(api_key) }
+}
+
+/// Constructs an OpenRouter client from `OPENROUTER_API_KEY`.
+pub fn Client.openrouter_from_env() -> Client needs { std.sys.Env } fails { Error } {
+    Client { config: Config.openrouter_from_env()? }
+}
+
+/// Constructs a System One client with no credentials unless added via [[Client.with_api_key]].
+pub fn Client.system_one(base_url: str, model: str) -> Client {
+    Client { config: Config.system_one(base_url, model) }
+}
+
+/// Constructs a System One client from `SYSTEM_ONE_BASE_URL` and optional `SYSTEM_ONE_API_KEY`.
+pub fn Client.system_one_from_env(model: str) -> Client needs { std.sys.Env } fails { Error } {
+    Client { config: Config.system_one_from_env(model)? }
+}
+
+/// Replaces the API base URL on `client`.
+pub fn Client.with_base_url(move client: Client, base_url: str) -> Client {
+    client.config.base_url = base_url.clone()
+    client
+}
+
+/// Replaces the default model identifier on `client`.
+pub fn Client.with_default_model(move client: Client, model: str) -> Client {
+    client.config.default_model = model.clone()
+    client
+}
+
+/// Replaces the API key on `client`.
+pub fn Client.with_api_key(move client: Client, api_key: str) -> Client {
+    client.config.api_key = std.Redacted.new(api_key.clone())
+    client
+}
+
+/// Replaces the per-phase HTTP client timeouts on `client`.
+pub fn Client.with_timeout(move client: Client, timeout: http.ClientTimeout) -> Client {
+    client.config.timeout = timeout
+    client
+}
+
+/// Decision-model service seam for dependency injection and offline testing.
+pub shareable service Decisions {
+    fn decide(request: Request) -> Response fails { Error }
+    fn models() -> Option<Vec<ModelInfo>> fails { Error }
+}
+
+/// HTTP-backed layer for [[Decisions]] using [[Client]] and ambient `http.Client`.
+pub layer Decisions.Http(config: Config): Decisions needs { http.Client } {
+    fn decide(request: Request) -> Response fails { Error } {
+        Client.new(config.clone()).decide(request)?
+    }
+
+    fn models() -> Option<Vec<ModelInfo>> fails { Error } {
+        Client.new(config.clone()).models()?
+    }
+}
+
+/// Sends `request` to the configured decision-model backend and returns its typed [[Response]].
+pub fn Client.decide(client: Client, request: Request) -> Response needs { http.Client } fails { Error } {
+    match client.config.backend {
+        .OpenRouter => {
+            if client.config.api_key.expose().is_empty() {
+                fail Error.MissingConfig { name: "OPENROUTER_API_KEY" }
+            }
+            post_request(client.config, "/decisions", request)?
+        }
+        .SystemOne => {
+            if has_media(request) {
+                fail Error.InvalidRequest { message: "System One does not accept media" }
+            }
+            let base = trim_trailing_slashes(client.config.base_url)
+            let path = if base.ends_with("/v1") { "/systemone" } else { "/v1/systemone" }
+            post_request(client.config, path, request)?
+        }
+    }
+}
+
+/// Lists available decision models from the backend, or returns `.None` when the backend does not
+/// support model discovery (such as System One).
+pub fn Client.models(client: Client) -> Option<Vec<ModelInfo>> needs { http.Client } fails { Error } {
+    match client.config.backend {
+        .SystemOne => .None
+        .OpenRouter => {
+            // Some chat models answer only value questions. Keep discovery order.
+            let models: std.OrderedMap<str, ModelInfo> = std.OrderedMap.new()
+            let queries: [(str, bool); 2] = [
+                ("/models?output_modalities=decisions", true)
+                ("/models?endpoints=/api/alpha/extractions", false)
+            ]
+            for q in queries {
+                let list: ModelList = send_json<ModelList>(client.config, q.0, .None)?
+                for entry in list.data {
+                    let endpoints = entry.endpoints ?? []
+                    let has_decisions = q.1 || endpoints.any { e => e == "/api/v1/decisions" }
+                    let has_extractions = !q.1 || endpoints.any { e => e == "/api/alpha/extractions" }
+                    if models.get_cloned(entry.id) is .Some(existing) {
+                        let updated = existing
+                        updated.judgments = updated.judgments || has_decisions
+                        updated.values = updated.values || has_extractions
+                        models.insert(entry.id.clone(), move updated)
+                    } else {
+                        let modalities: Vec<str> = match entry.architecture {
+                            .Some(arch) => match arch.input_modalities {
+                                .Some(mods) => mods.clone()
+                                .None => []
+                            }
+                            .None => []
+                        }
+                        let pricing: std.OrderedMap<str, std.json.Value> = match entry.pricing {
+                            .Some(p) => p.clone()
+                            .None => std.OrderedMap.new()
+                        }
+                        let info = ModelInfo {
+                            id: entry.id.clone()
+                            name: entry.name.clone()
+                            context_length: entry.context_length
+                            input_modalities: modalities
+                            judgments: has_decisions
+                            values: has_extractions
+                            pricing
+                        }
+                        models.insert(entry.id.clone(), move info)
+                    }
+                }
+            }
+            .Some(models.values())
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal HTTP & wire helpers
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+priv struct ModelArchitecture {
+    priv input_modalities: Option<Vec<str>> = .None
+}
+
+@derive(std.Json)
+priv struct ModelEntry {
+    priv id: str
+    priv name: Option<str> = .None
+    priv context_length: Option<u64> = .None
+    priv architecture: Option<ModelArchitecture> = .None
+    priv pricing: Option<std.OrderedMap<str, std.json.Value>> = .None
+    priv endpoints: Option<Vec<str>> = .None
+}
+
+@derive(std.Json)
+priv struct ModelList {
+    priv data: Vec<ModelEntry>
+}
+
+priv fn required_env(name: str) -> str needs { std.sys.Env } fails { Error } {
+    if std.sys.Env.var(name) is .Some(v) && !v.trim().is_empty() {
+        return v
+    }
+    fail Error.MissingConfig { name: name.clone() }
+}
+
+priv fn trim_trailing_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '/' {
+        end -= 1
+    }
+    s[0..end].clone()
+}
+
+priv fn has_media(request: Request) -> bool {
+    if request.assets is .Some(assets) && !assets.is_empty() {
+        return true
+    }
+    if request.state is .Some(.List { items }) {
+        for i in 0..items.len() {
+            let part = items.get(i)
+            if part.get_view("type") is .Some(tv) && tv.to_owned().as_str() is .Some(kind) {
+                match kind {
+                    "image_url" | "input_audio" | "video_url" | "file" => return true
+                    _ => ()
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn redact_text(key: std.Redacted<str>, text: str) -> str {
+    let raw = key.expose().to_owned()
+    if raw.is_empty() {
+        text.clone()
+    } else {
+        text.replace(raw, "[redacted]")
+    }
+}
+
+priv fn prepare_request(config: Config, request: Request) -> Request {
+    let prepared = request.clone()
+    // ACP metadata is private to the client and agent.
+    let _ = prepared.extra.remove("_meta")
+    let needs_model = match prepared.model {
+        .None => true
+        .Some(m) => m.is_empty()
+    }
+    if needs_model {
+        prepared.model = .Some(config.default_model.clone())
+    }
+    prepared
+}
+
+priv fn post_request(config: Config, path: str, request: Request) -> Response needs { http.Client } fails { Error } {
+    if request.questions.is_empty() {
+        fail Error.InvalidRequest { message: "expected at least one question" }
+    }
+    let prepared = prepare_request(config, request)
+    let body = std.json.encode(prepared)
+    send_json<Response>(config, path, .Some(body))?
+}
+
+priv fn send_json<T: std.Json>(config: Config, path: str, body: Option<str>) -> T needs { http.Client } fails { Error } {
+    let url = "${trim_trailing_slashes(config.base_url)}$path"
+    let req: http.ClientRequest = match body {
+        .Some(json_body) => http.ClientRequest.post(url).with_json_body(json_body)
+        .None => http.ClientRequest.get(url)
+    }
+    req = req.with_timeout(config.timeout)
+
+    let raw_key = config.api_key.expose().to_owned()
+    if !raw_key.is_empty() {
+        req = try {
+            req.with_bearer(raw_key)?
+        } catch {
+            http.InvalidHeader.EmptyName
+                | http.InvalidHeader.BadNameByte { .. }
+                | http.InvalidHeader.BadValueByte { .. }
+                | http.InvalidHeader.EmptyBearerToken =>
+                fail Error.InvalidRequest { message: "invalid bearer token" }
+        }
+    }
+
+    let resp: http.ClientResponse = try {
+        http.Client.execute(req)?
+    } catch {
+        http.ClientError.Request { kind: .InvalidUrl { .. } | .InvalidHeader { .. }, .. } =>
+            fail Error.InvalidRequest { message: "invalid request URL" }
+        err =>
+            fail Error.Transport { message: redact_text(config.api_key, err.describe()) }
+    }
+
+    let data: str = try {
+        resp.text()?
+    } catch {
+        err => fail Error.Transport { message: redact_text(config.api_key, err.describe()) }
+    }
+
+    if !resp.is_ok() {
+        fail parse_http_error(config.api_key, resp.status, data)
+    }
+
+    try {
+        std.json.decode<T>(data)?
+    } catch {
+        bad => fail Error.InvalidResponse { message: redact_text(config.api_key, bad.format()) }
+    }
+}
+
+priv fn parse_http_error(key: std.Redacted<str>, status: u16, data: str) -> Error {
+    let parsed: std.json.Value = try {
+        std.json.Value.parse(data)?
+    } catch {
+        std.json.Bad { .. } => .Null
+    }
+    let err_obj: std.json.Value = if parsed.get_view("error") is .Some(v) { v.to_owned() } else { parsed }
+    let raw_message: str = if err_obj.get_view("message") is .Some(mv) && mv.to_owned().as_str() is .Some(s) {
+        s
+    } else if err_obj.as_str() is .Some(s) {
+        s
+    } else {
+        data.clone()
+    }
+    let message = redact_text(key, raw_message)
+    if status == 429u16 {
+        return .RateLimited { message }
+    }
+    let accepted: Vec<str> = []
+    if err_obj.get_view("metadata") is .Some(meta_v) {
+        let meta = meta_v.to_owned()
+        if meta.get_view("accepted_question_types") is .Some(types_v) {
+            if types_v.to_owned() is .List { items } {
+                for i in 0..items.len() {
+                    if items.get(i).as_str() is .Some(s) {
+                        accepted.push(redact_text(key, s))
+                    }
+                }
+            }
+        }
+    }
+    .Http { status, message, accepted_question_types: accepted }
+}

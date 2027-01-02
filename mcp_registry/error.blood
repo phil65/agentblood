@@ -1,0 +1,47 @@
+/// Error types for MCP Registry API calls and server configuration resolution.
+namespace mcp_registry
+
+/// Errors returned by [[Client]] and configuration resolution helpers.
+@derive(std.Eq)
+pub enum Error {
+    /// Server or version was not found in the registry (HTTP 404).
+    NotFound { target: str }
+    /// Non-success HTTP status returned by the registry (other than 404).
+    HttpStatus { status: u16, url: str, detail: str }
+    /// Network, timeout, TLS, or HTTP transport failure.
+    Transport { url: str, detail: str }
+    /// Configured base URL or constructed request URL is invalid.
+    InvalidUrl { url: str, detail: str }
+    /// Response body exceeded the configured safety byte limit.
+    ResponseTooLarge { max_bytes: u64 }
+    /// Failed to decode response bytes as UTF-8 or JSON.
+    Json { detail: str }
+    /// A server entry or package has no supported package or remote transport.
+    UnsupportedTransport { detail: str }
+    /// One or more required environment variables, headers, arguments, or URL variables are missing.
+    MissingRequiredInputs { keys: Vec<str> }
+}
+
+/// Formats `err` as a human-readable diagnostic message.
+pub fn Error.describe(err: Error) -> str {
+    match err {
+        .NotFound { target } => "MCP registry entry not found: $target"
+        .HttpStatus { status, url, detail } => if detail.is_empty() {
+            "MCP registry HTTP $status for $url"
+        } else {
+            "MCP registry HTTP $status for $url: $detail"
+        }
+        .Transport { url, detail } => "MCP registry transport error for $url: $detail"
+        .InvalidUrl { url, detail } => "MCP registry invalid URL `$url`: $detail"
+        .ResponseTooLarge { max_bytes } => "MCP registry response exceeded $max_bytes byte limit"
+        .Json { detail } => "MCP registry JSON error: $detail"
+        .UnsupportedTransport { detail } => "Unsupported MCP transport: $detail"
+        .MissingRequiredInputs { keys } => "Missing required MCP inputs: ${std.text.join(keys, ", ")}"
+    }
+}
+
+impl std.Show for Error {
+    fn show(x: Self, mut s: str) {
+        s.push(x.describe())
+    }
+}

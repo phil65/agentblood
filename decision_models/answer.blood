@@ -1,0 +1,970 @@
+/// Answer definitions, extraction/distribution structures, helper accessors, and JSON codecs.
+namespace decision_models
+
+/// Byte/character offset span `[start, end]` inside the source state.
+@derive(std.Copy, std.Eq, std.Show)
+pub struct Span {
+    pub start: u64
+    pub end: u64
+}
+
+/// Constructs a span `[start, end]`.
+pub fn Span.new(start: u64, end: u64) -> Span {
+    Span { start, end }
+}
+
+impl std.Json for Span {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w = std.json.Writer.new()
+        writer_span(mut w, x)
+        writer_finish_into(move w, mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let (start, val) = json_decode_value_at(bytes, mut at, depth)?
+        json_expect_span(val, start, .None)?
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail json_absent("Span")
+    }
+}
+
+/// Fractions of the image dimensions, measured from the top left.
+@derive(std.Copy, std.Eq, std.Show, std.Json)
+pub struct Region {
+    pub top: f64
+    pub bottom: f64
+    pub left: f64
+    pub right: f64
+}
+
+/// Optional provenance and calibration metadata flattened into extraction and forecast answers.
+@derive(std.Eq, std.Show)
+pub struct Evidence {
+    pub confidence: Option<f64> = .None
+    pub p_null: Option<f64> = .None
+    pub source: Option<str> = .None
+    pub spell_confidence: Option<f64> = .None
+    pub extra: std.OrderedMap<str, std.json.Value> = std.OrderedMap.new()
+}
+
+/// Single-value extraction result. `value == .None` means the value was explicitly `null`
+/// (not found), even if `guess` is populated.
+@derive(std.Eq, std.Show)
+pub struct Extraction<T> {
+    pub value: Option<T>
+    pub guess: Option<T> = .None
+    pub span: Option<Span> = .None
+    pub unit: Option<str> = .None
+    pub evidence: Evidence = Evidence {}
+}
+
+/// Multi-value extraction result. `value == .None` means the list was explicitly `null`.
+@derive(std.Eq, std.Show)
+pub struct ListExtraction<T> {
+    pub value: Option<Vec<T>>
+    pub guess: Option<Vec<T>> = .None
+    pub spans: Option<Vec<Option<Span>>> = .None
+    pub confidences: Option<Vec<f64>> = .None
+    pub evidence: Evidence = Evidence {}
+}
+
+/// Probability distribution over a number or date range.
+@derive(std.Eq, std.Show)
+pub struct Distribution {
+    pub value: Option<NumberOrDate>
+    pub guess: Option<NumberOrDate> = .None
+    pub mean: Option<NumberOrDate> = .None
+    pub median: Option<NumberOrDate> = .None
+    pub p10: Option<NumberOrDate> = .None
+    pub p90: Option<NumberOrDate> = .None
+    pub p_below: Option<f64> = .None
+    pub p_above: Option<f64> = .None
+    pub quantiles: Option<Vec<NumberOrDate>> = .None
+    pub evidence: Evidence = Evidence {}
+}
+
+/// Multi-step forecast series with optional per-step distributions.
+@derive(std.Eq, std.Show)
+pub struct Forecast {
+    pub value: Option<Vec<NumberOrDate>>
+    pub guess: Option<Vec<NumberOrDate>> = .None
+    pub mean: Option<Vec<NumberOrDate>> = .None
+    pub median: Option<Vec<NumberOrDate>> = .None
+    pub p10: Option<Vec<NumberOrDate>> = .None
+    pub p90: Option<Vec<NumberOrDate>> = .None
+    pub steps: Option<Vec<Distribution>> = .None
+    pub evidence: Evidence = Evidence {}
+}
+
+/// Match the variant before acting. Unknown or missing answers are unanswered; a refusal never
+/// counts as "no".
+@derive(std.Eq, std.Show)
+pub enum Answer {
+    Noul {
+        noul: f64
+        confidence: Option<f64> = .None
+        extra: std.OrderedMap<str, std.json.Value> = std.OrderedMap.new()
+    }
+    Choice {
+        choice: str
+        probabilities: Option<std.OrderedMap<str, f64>> = .None
+        confidence: Option<f64> = .None
+        extra: std.OrderedMap<str, std.json.Value> = std.OrderedMap.new()
+    }
+    MultiChoice {
+        choices: Vec<str>
+        probabilities: Option<std.OrderedMap<str, f64>> = .None
+        confidence: Option<f64> = .None
+        extra: std.OrderedMap<str, std.json.Value> = std.OrderedMap.new()
+    }
+    Score {
+        score: f64
+        probabilities: Option<std.OrderedMap<str, f64>> = .None
+        legend: Option<std.OrderedMap<str, std.json.Value>> = .None
+        confidence: Option<f64> = .None
+        extra: std.OrderedMap<str, std.json.Value> = std.OrderedMap.new()
+    }
+    Box {
+        bounds: Region
+        confidence: Option<f64> = .None
+        extra: std.OrderedMap<str, std.json.Value> = std.OrderedMap.new()
+    }
+    Refusal {
+        extra: std.OrderedMap<str, std.json.Value> = std.OrderedMap.new()
+    }
+    ExtractText(Extraction<str>)
+    ExtractNumber(Extraction<f64>)
+    ExtractDate(Extraction<str>)
+    ExtractTime(Extraction<str>)
+    ExtractDatetime(Extraction<str>)
+    ExtractDuration(Extraction<f64>)
+    MultiExtractText(ListExtraction<str>)
+    MultiExtractNumber(ListExtraction<f64>)
+    MultiExtractDate(ListExtraction<str>)
+    ExtractEstimate(Distribution)
+    ExtractForecast(Forecast)
+    Unknown(Unknown)
+}
+
+// ---------------------------------------------------------------------------
+// Ergonomic answer accessors
+// ---------------------------------------------------------------------------
+
+/// Whether the model explicitly refused to answer this question.
+pub fn Answer.is_refusal(a: Answer) -> bool {
+    a is .Refusal { .. }
+}
+
+/// Whether this answer has an unrecognized wire `"type"`.
+pub fn Answer.is_unknown(a: Answer) -> bool {
+    a is .Unknown(_)
+}
+
+/// Returns the calibrated probability for a `Noul` answer, or `.None` for other variants.
+pub fn Answer.probability(a: Answer) -> Option<f64> {
+    if a is .Noul { noul, .. } { .Some(noul) } else { .None }
+}
+
+/// Thresholds a `Noul` probability into a boolean (`noul >= threshold`).
+/// Returns `.None` for refusals, unknown answers, and non-binary variants.
+pub fn Answer.as_bool(a: Answer, threshold: f64 = 0.5) -> Option<bool> {
+    if a is .Noul { noul, .. } { .Some(noul >= threshold) } else { .None }
+}
+
+/// Returns the winning choice label for `Choice`, or the highest-probability (or first) choice
+/// for `MultiChoice`, or `.None` for other variants.
+pub fn Answer.best_choice(a: Answer) -> Option<str> {
+    match a {
+        .Choice { choice, .. } => .Some(choice.clone())
+        .MultiChoice { choices, probabilities, .. } => {
+            if probabilities is .Some(probs) && probs.len() > 0 {
+                let best_key: Option<str> = .None
+                let best_prob: f64 = -1.0
+                for i in 0..probs.len() {
+                    let .Some(k) = probs.key_view_at(i) else { continue }
+                    let .Some(p) = probs.value_view_at(i) else { continue }
+                    let pv: f64 = p
+                    if best_key.is_none() || pv > best_prob {
+                        best_key = .Some(k.to_owned())
+                        best_prob = pv
+                    }
+                }
+                return best_key
+            }
+            if choices.len() > 0 { .Some(choices[0].clone()) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+/// Returns selected choices for `Choice` or `MultiChoice`, or `.None` for other variants.
+pub fn Answer.choices(a: Answer) -> Option<Vec<str>> {
+    match a {
+        .Choice { choice, .. } => .Some([choice.clone()])
+        .MultiChoice { choices, .. } => .Some(choices.clone())
+        _ => .None
+    }
+}
+
+/// Returns the expected zero-based level for a `Score` answer, or `.None` for other variants.
+pub fn Answer.score(a: Answer) -> Option<f64> {
+    if a is .Score { score, .. } { .Some(score) } else { .None }
+}
+
+/// Returns the reported confidence for any variant that carries one.
+pub fn Answer.confidence(a: Answer) -> Option<f64> {
+    match a {
+        .Noul { confidence, .. } => confidence
+        .Choice { confidence, .. } => confidence
+        .MultiChoice { confidence, .. } => confidence
+        .Score { confidence, .. } => confidence
+        .Box { confidence, .. } => confidence
+        .ExtractText(ex) => ex.evidence.confidence
+        .ExtractNumber(ex) => ex.evidence.confidence
+        .ExtractDate(ex) => ex.evidence.confidence
+        .ExtractTime(ex) => ex.evidence.confidence
+        .ExtractDatetime(ex) => ex.evidence.confidence
+        .ExtractDuration(ex) => ex.evidence.confidence
+        .MultiExtractText(ex) => ex.evidence.confidence
+        .MultiExtractNumber(ex) => ex.evidence.confidence
+        .MultiExtractDate(ex) => ex.evidence.confidence
+        .ExtractEstimate(d) => d.evidence.confidence
+        .ExtractForecast(f) => f.evidence.confidence
+        .Refusal { .. } | .Unknown(_) => .None
+    }
+}
+
+/// Returns the bounding box region for a `Box` answer, or `.None` for other variants.
+pub fn Answer.bounds(a: Answer) -> Option<Region> {
+    if a is .Box { bounds, .. } { .Some(bounds) } else { .None }
+}
+
+/// Returns the extracted string value for text/date/time/datetime extractions, or `.None`.
+pub fn Answer.as_text(a: Answer) -> Option<str> {
+    match a {
+        .ExtractText(ex) => ex.value.clone()
+        .ExtractDate(ex) => ex.value.clone()
+        .ExtractTime(ex) => ex.value.clone()
+        .ExtractDatetime(ex) => ex.value.clone()
+        _ => .None
+    }
+}
+
+/// Returns the extracted numeric value for number/duration extractions, or `.None`.
+pub fn Answer.as_number(a: Answer) -> Option<f64> {
+    match a {
+        .ExtractNumber(ex) => ex.value
+        .ExtractDuration(ex) => ex.value
+        _ => .None
+    }
+}
+
+/// Returns the JSON wire `"type"` tag for `a`.
+pub fn Answer.type_name(a: Answer) -> str {
+    match a {
+        .Noul { .. } => "noul"
+        .Choice { .. } => "choice"
+        .MultiChoice { .. } => "multi_choice"
+        .Score { .. } => "score"
+        .Box { .. } => "box"
+        .Refusal { .. } => "refusal"
+        .ExtractText(_) => "extract_text"
+        .ExtractNumber(_) => "extract_number"
+        .ExtractDate(_) => "extract_date"
+        .ExtractTime(_) => "extract_time"
+        .ExtractDatetime(_) => "extract_datetime"
+        .ExtractDuration(_) => "extract_duration"
+        .MultiExtractText(_) => "multi_extract_text"
+        .MultiExtractNumber(_) => "multi_extract_number"
+        .MultiExtractDate(_) => "multi_extract_date"
+        .ExtractEstimate(_) => "extract_estimate"
+        .ExtractForecast(_) => "extract_forecast"
+        .Unknown(u) => u.kind.clone()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// std.Json implementations for Answer and extraction types
+// ---------------------------------------------------------------------------
+
+priv fn writer_evidence(mut w: std.json.Writer, ev: Evidence) {
+    if ev.confidence is .Some(v) { w.field_f64("confidence", v) }
+    if ev.p_null is .Some(v) { w.field_f64("p_null", v) }
+    if ev.source is .Some(v) { w.field_str("source", v) }
+    if ev.spell_confidence is .Some(v) { w.field_f64("spell_confidence", v) }
+    writer_fields(mut w, ev.extra)
+}
+
+priv fn push_evidence_entry(mut ev: Evidence, k: str, v: std.json.Value, at: u64) fails { std.json.Bad } {
+    match k {
+        "confidence" => {
+            if !v.is_null() { ev.confidence = .Some(json_expect_f64(v, at, .Some("confidence"))?) }
+        }
+        "p_null" => {
+            if !v.is_null() { ev.p_null = .Some(json_expect_f64(v, at, .Some("p_null"))?) }
+        }
+        "source" => {
+            if !v.is_null() { ev.source = .Some(json_expect_str(v, at, .Some("source"))?) }
+        }
+        "spell_confidence" => {
+            if !v.is_null() { ev.spell_confidence = .Some(json_expect_f64(v, at, .Some("spell_confidence"))?) }
+        }
+        _ => ev.extra.insert(k.clone(), v.clone())
+    }
+}
+
+priv fn json_expect_probabilities(v: std.json.Value, at: u64, field: Option<str>) -> std.OrderedMap<str, f64> fails { std.json.Bad } {
+    let entries = json_expect_object(v, at, field, "Probabilities")?
+    let out: std.OrderedMap<str, f64> = std.OrderedMap.with_capacity(entries.len())
+    for e in entries {
+        out.insert(e.0.clone(), json_expect_f64(e.1, at, field)?)
+    }
+    out
+}
+
+priv fn json_expect_nod_vec(v: std.json.Value, at: u64, field: Option<str>) -> Vec<NumberOrDate> fails { std.json.Bad } {
+    let items = json_expect_list(v, at, field)?
+    let out: Vec<NumberOrDate> = Vec.with_capacity(items.len())
+    for item in items {
+        out.push(number_or_date_from_value(item, at, field)?)
+    }
+    out
+}
+
+priv fn writer_span(mut w: std.json.Writer, s: Span) {
+    w.begin_array()
+    w.u64(s.start)
+    w.u64(s.end)
+    w.end_array()
+}
+
+priv fn writer_extraction_fields<T: std.Json>(mut w: std.json.Writer, ex: Extraction<T>) {
+    match ex.value {
+        .Some(v) => w.field("value", v)
+        .None => w.field_null("value")
+    }
+    if ex.guess is .Some(v) { w.field("guess", v) }
+    if ex.span is .Some(s) {
+        w.key("span")
+        writer_span(mut w, s)
+    }
+    if ex.unit is .Some(v) { w.field_str("unit", v) }
+    writer_evidence(mut w, ex.evidence)
+}
+
+priv fn extraction_from_entries<T: std.Json>(entries: Vec<(str, std.json.Value)>, at: u64, ignore_type: bool) -> Extraction<T> fails { std.json.Bad } {
+    let seen_value = false
+    let value: Option<T> = .None
+    let guess: Option<T> = .None
+    let span: Option<Span> = .None
+    let unit: Option<str> = .None
+    let evidence = Evidence {}
+    for e in entries {
+        if ignore_type && e.0 == "type" { continue }
+        match e.0 {
+            "value" => {
+                seen_value = true
+                if e.1.is_null() {
+                    value = .None
+                } else {
+                    value = .Some(json_decode_nested<T>(e.1, at, .Some("value"))?)
+                }
+            }
+            "guess" => {
+                if !e.1.is_null() { guess = .Some(json_decode_nested<T>(e.1, at, .Some("guess"))?) }
+            }
+            "span" => {
+                if !e.1.is_null() { span = .Some(json_expect_span(e.1, at, .Some("span"))?) }
+            }
+            "unit" => {
+                if !e.1.is_null() { unit = .Some(json_expect_str(e.1, at, .Some("unit"))?) }
+            }
+            _ => push_evidence_entry(mut evidence, e.0, e.1, at)?
+        }
+    }
+    if !seen_value {
+        fail json_bad(at, .Some("value"), "value", .Missing)
+    }
+    Extraction { value, guess, span, unit, evidence }
+}
+
+priv fn writer_list_extraction_fields<T: std.Json>(mut w: std.json.Writer, ex: ListExtraction<T>) {
+    match ex.value {
+        .Some(v) => w.field("value", v)
+        .None => w.field_null("value")
+    }
+    if ex.guess is .Some(v) { w.field("guess", v) }
+    if ex.spans is .Some(spans) {
+        w.key("spans")
+        w.begin_array()
+        for sp in spans {
+            match sp {
+                .Some(pair) => writer_span(mut w, pair)
+                .None => w.null()
+            }
+        }
+        w.end_array()
+    }
+    if ex.confidences is .Some(v) { w.field("confidences", v) }
+    writer_evidence(mut w, ex.evidence)
+}
+
+priv fn list_extraction_from_entries<T: std.Json>(entries: Vec<(str, std.json.Value)>, at: u64, ignore_type: bool) -> ListExtraction<T> fails { std.json.Bad } {
+    let seen_value = false
+    let value: Option<Vec<T>> = .None
+    let guess: Option<Vec<T>> = .None
+    let spans: Option<Vec<Option<Span>>> = .None
+    let confidences: Option<Vec<f64>> = .None
+    let evidence = Evidence {}
+    for e in entries {
+        if ignore_type && e.0 == "type" { continue }
+        match e.0 {
+            "value" => {
+                seen_value = true
+                if e.1.is_null() {
+                    value = .None
+                } else {
+                    value = .Some(json_decode_nested<Vec<T>>(e.1, at, .Some("value"))?)
+                }
+            }
+            "guess" => {
+                if !e.1.is_null() { guess = .Some(json_decode_nested<Vec<T>>(e.1, at, .Some("guess"))?) }
+            }
+            "spans" => {
+                if !e.1.is_null() {
+                    let items = json_expect_list(e.1, at, .Some("spans"))?
+                    let out_spans: Vec<Option<Span>> = Vec.with_capacity(items.len())
+                    for item in items {
+                        if item.is_null() {
+                            out_spans.push(.None)
+                        } else {
+                            out_spans.push(.Some(json_expect_span(item, at, .Some("spans"))?))
+                        }
+                    }
+                    spans = .Some(out_spans)
+                }
+            }
+            "confidences" => {
+                if !e.1.is_null() { confidences = .Some(json_expect_f64_vec(e.1, at, .Some("confidences"))?) }
+            }
+            _ => push_evidence_entry(mut evidence, e.0, e.1, at)?
+        }
+    }
+    if !seen_value {
+        fail json_bad(at, .Some("value"), "value", .Missing)
+    }
+    ListExtraction { value, guess, spans, confidences, evidence }
+}
+
+priv fn writer_distribution_fields(mut w: std.json.Writer, d: Distribution) {
+    match d.value {
+        .Some(v) => w.field("value", v)
+        .None => w.field_null("value")
+    }
+    if d.guess is .Some(v) { w.field("guess", v) }
+    if d.mean is .Some(v) { w.field("mean", v) }
+    if d.median is .Some(v) { w.field("median", v) }
+    if d.p10 is .Some(v) { w.field("p10", v) }
+    if d.p90 is .Some(v) { w.field("p90", v) }
+    if d.p_below is .Some(v) { w.field_f64("p_below", v) }
+    if d.p_above is .Some(v) { w.field_f64("p_above", v) }
+    if d.quantiles is .Some(v) { w.field("quantiles", v) }
+    writer_evidence(mut w, d.evidence)
+}
+
+priv fn distribution_from_entries(entries: Vec<(str, std.json.Value)>, at: u64, ignore_type: bool) -> Distribution fails { std.json.Bad } {
+    let seen_value = false
+    let value: Option<NumberOrDate> = .None
+    let guess: Option<NumberOrDate> = .None
+    let mean: Option<NumberOrDate> = .None
+    let median: Option<NumberOrDate> = .None
+    let p10: Option<NumberOrDate> = .None
+    let p90: Option<NumberOrDate> = .None
+    let p_below: Option<f64> = .None
+    let p_above: Option<f64> = .None
+    let quantiles: Option<Vec<NumberOrDate>> = .None
+    let evidence = Evidence {}
+    for e in entries {
+        if ignore_type && e.0 == "type" { continue }
+        match e.0 {
+            "value" => {
+                seen_value = true
+                if e.1.is_null() {
+                    value = .None
+                } else {
+                    value = .Some(number_or_date_from_value(e.1, at, .Some("value"))?)
+                }
+            }
+            "guess" => {
+                if !e.1.is_null() { guess = .Some(number_or_date_from_value(e.1, at, .Some("guess"))?) }
+            }
+            "mean" => {
+                if !e.1.is_null() { mean = .Some(number_or_date_from_value(e.1, at, .Some("mean"))?) }
+            }
+            "median" => {
+                if !e.1.is_null() { median = .Some(number_or_date_from_value(e.1, at, .Some("median"))?) }
+            }
+            "p10" => {
+                if !e.1.is_null() { p10 = .Some(number_or_date_from_value(e.1, at, .Some("p10"))?) }
+            }
+            "p90" => {
+                if !e.1.is_null() { p90 = .Some(number_or_date_from_value(e.1, at, .Some("p90"))?) }
+            }
+            "p_below" => {
+                if !e.1.is_null() { p_below = .Some(json_expect_f64(e.1, at, .Some("p_below"))?) }
+            }
+            "p_above" => {
+                if !e.1.is_null() { p_above = .Some(json_expect_f64(e.1, at, .Some("p_above"))?) }
+            }
+            "quantiles" => {
+                if !e.1.is_null() { quantiles = .Some(json_expect_nod_vec(e.1, at, .Some("quantiles"))?) }
+            }
+            _ => push_evidence_entry(mut evidence, e.0, e.1, at)?
+        }
+    }
+    if !seen_value {
+        fail json_bad(at, .Some("value"), "value", .Missing)
+    }
+    Distribution { value, guess, mean, median, p10, p90, p_below, p_above, quantiles, evidence }
+}
+
+priv fn writer_forecast_fields(mut w: std.json.Writer, f: Forecast) {
+    match f.value {
+        .Some(v) => w.field("value", v)
+        .None => w.field_null("value")
+    }
+    if f.guess is .Some(v) { w.field("guess", v) }
+    if f.mean is .Some(v) { w.field("mean", v) }
+    if f.median is .Some(v) { w.field("median", v) }
+    if f.p10 is .Some(v) { w.field("p10", v) }
+    if f.p90 is .Some(v) { w.field("p90", v) }
+    if f.steps is .Some(v) { w.field("steps", v) }
+    writer_evidence(mut w, f.evidence)
+}
+
+priv fn forecast_from_entries(entries: Vec<(str, std.json.Value)>, at: u64, ignore_type: bool) -> Forecast fails { std.json.Bad } {
+    let seen_value = false
+    let value: Option<Vec<NumberOrDate>> = .None
+    let guess: Option<Vec<NumberOrDate>> = .None
+    let mean: Option<Vec<NumberOrDate>> = .None
+    let median: Option<Vec<NumberOrDate>> = .None
+    let p10: Option<Vec<NumberOrDate>> = .None
+    let p90: Option<Vec<NumberOrDate>> = .None
+    let steps: Option<Vec<Distribution>> = .None
+    let evidence = Evidence {}
+    for e in entries {
+        if ignore_type && e.0 == "type" { continue }
+        match e.0 {
+            "value" => {
+                seen_value = true
+                if e.1.is_null() {
+                    value = .None
+                } else {
+                    value = .Some(json_expect_nod_vec(e.1, at, .Some("value"))?)
+                }
+            }
+            "guess" => {
+                if !e.1.is_null() { guess = .Some(json_expect_nod_vec(e.1, at, .Some("guess"))?) }
+            }
+            "mean" => {
+                if !e.1.is_null() { mean = .Some(json_expect_nod_vec(e.1, at, .Some("mean"))?) }
+            }
+            "median" => {
+                if !e.1.is_null() { median = .Some(json_expect_nod_vec(e.1, at, .Some("median"))?) }
+            }
+            "p10" => {
+                if !e.1.is_null() { p10 = .Some(json_expect_nod_vec(e.1, at, .Some("p10"))?) }
+            }
+            "p90" => {
+                if !e.1.is_null() { p90 = .Some(json_expect_nod_vec(e.1, at, .Some("p90"))?) }
+            }
+            "steps" => {
+                if !e.1.is_null() {
+                    let items = json_expect_list(e.1, at, .Some("steps"))?
+                    let out_steps: Vec<Distribution> = Vec.with_capacity(items.len())
+                    for item in items {
+                        let sub = json_expect_object(item, at, .Some("steps"), "Distribution")?
+                        out_steps.push(distribution_from_entries(sub, at, false)?)
+                    }
+                    steps = .Some(out_steps)
+                }
+            }
+            _ => push_evidence_entry(mut evidence, e.0, e.1, at)?
+        }
+    }
+    if !seen_value {
+        fail json_bad(at, .Some("value"), "value", .Missing)
+    }
+    Forecast { value, guess, mean, median, p10, p90, steps, evidence }
+}
+
+impl std.Json for Evidence {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        writer_evidence(mut w, x)
+        w.end_object()
+        writer_finish_into(move w, mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let (start, val) = json_decode_value_at(bytes, mut at, depth)?
+        let entries = json_expect_object(val, start, .None, "Evidence")?
+        let ev = Evidence {}
+        for e in entries {
+            push_evidence_entry(mut ev, e.0, e.1, start)?
+        }
+        ev
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail json_absent("Evidence")
+    }
+}
+
+impl<T: std.Json> std.Json for Extraction<T> {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        writer_extraction_fields(mut w, x)
+        w.end_object()
+        writer_finish_into(move w, mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let (start, val) = json_decode_value_at(bytes, mut at, depth)?
+        let entries = json_expect_object(val, start, .None, "Extraction")?
+        extraction_from_entries<T>(entries, start, false)?
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail json_absent("Extraction")
+    }
+}
+
+impl<T: std.Json> std.Json for ListExtraction<T> {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        writer_list_extraction_fields(mut w, x)
+        w.end_object()
+        writer_finish_into(move w, mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let (start, val) = json_decode_value_at(bytes, mut at, depth)?
+        let entries = json_expect_object(val, start, .None, "ListExtraction")?
+        list_extraction_from_entries<T>(entries, start, false)?
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail json_absent("ListExtraction")
+    }
+}
+
+impl std.Json for Distribution {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        writer_distribution_fields(mut w, x)
+        w.end_object()
+        writer_finish_into(move w, mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let (start, val) = json_decode_value_at(bytes, mut at, depth)?
+        let entries = json_expect_object(val, start, .None, "Distribution")?
+        distribution_from_entries(entries, start, false)?
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail json_absent("Distribution")
+    }
+}
+
+impl std.Json for Forecast {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        writer_forecast_fields(mut w, x)
+        w.end_object()
+        writer_finish_into(move w, mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let (start, val) = json_decode_value_at(bytes, mut at, depth)?
+        let entries = json_expect_object(val, start, .None, "Forecast")?
+        forecast_from_entries(entries, start, false)?
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail json_absent("Forecast")
+    }
+}
+
+priv fn writer_tagged_extraction<T: std.Json>(mut w: std.json.Writer, tag: str, ex: Extraction<T>) {
+    w.begin_object()
+    w.field_str("type", tag)
+    writer_extraction_fields(mut w, ex)
+    w.end_object()
+}
+
+priv fn writer_tagged_list_extraction<T: std.Json>(mut w: std.json.Writer, tag: str, ex: ListExtraction<T>) {
+    w.begin_object()
+    w.field_str("type", tag)
+    writer_list_extraction_fields(mut w, ex)
+    w.end_object()
+}
+
+impl std.Json for Answer {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w = std.json.Writer.new()
+        match x {
+            .Noul { noul, confidence, extra } => {
+                w.begin_object()
+                w.field_str("type", "noul")
+                w.field_f64("noul", noul)
+                if confidence is .Some(v) { w.field_f64("confidence", v) }
+                writer_fields(mut w, extra)
+                w.end_object()
+            }
+            .Choice { choice, probabilities, confidence, extra } => {
+                w.begin_object()
+                w.field_str("type", "choice")
+                w.field_str("choice", choice)
+                if probabilities is .Some(v) { w.field("probabilities", v) }
+                if confidence is .Some(v) { w.field_f64("confidence", v) }
+                writer_fields(mut w, extra)
+                w.end_object()
+            }
+            .MultiChoice { choices, probabilities, confidence, extra } => {
+                w.begin_object()
+                w.field_str("type", "multi_choice")
+                w.field("choices", choices)
+                if probabilities is .Some(v) { w.field("probabilities", v) }
+                if confidence is .Some(v) { w.field_f64("confidence", v) }
+                writer_fields(mut w, extra)
+                w.end_object()
+            }
+            .Score { score, probabilities, legend, confidence, extra } => {
+                w.begin_object()
+                w.field_str("type", "score")
+                w.field_f64("score", score)
+                if probabilities is .Some(v) { w.field("probabilities", v) }
+                if legend is .Some(v) { w.field("legend", v) }
+                if confidence is .Some(v) { w.field_f64("confidence", v) }
+                writer_fields(mut w, extra)
+                w.end_object()
+            }
+            .Box { bounds, confidence, extra } => {
+                w.begin_object()
+                w.field_str("type", "box")
+                w.field("box", bounds)
+                if confidence is .Some(v) { w.field_f64("confidence", v) }
+                writer_fields(mut w, extra)
+                w.end_object()
+            }
+            .Refusal { extra } => {
+                w.begin_object()
+                w.field_str("type", "refusal")
+                writer_fields(mut w, extra)
+                w.end_object()
+            }
+            .ExtractText(ex) => writer_tagged_extraction(mut w, "extract_text", ex)
+            .ExtractNumber(ex) => writer_tagged_extraction(mut w, "extract_number", ex)
+            .ExtractDate(ex) => writer_tagged_extraction(mut w, "extract_date", ex)
+            .ExtractTime(ex) => writer_tagged_extraction(mut w, "extract_time", ex)
+            .ExtractDatetime(ex) => writer_tagged_extraction(mut w, "extract_datetime", ex)
+            .ExtractDuration(ex) => writer_tagged_extraction(mut w, "extract_duration", ex)
+            .MultiExtractText(ex) => writer_tagged_list_extraction(mut w, "multi_extract_text", ex)
+            .MultiExtractNumber(ex) => writer_tagged_list_extraction(mut w, "multi_extract_number", ex)
+            .MultiExtractDate(ex) => writer_tagged_list_extraction(mut w, "multi_extract_date", ex)
+            .ExtractEstimate(d) => {
+                w.begin_object()
+                w.field_str("type", "extract_estimate")
+                writer_distribution_fields(mut w, d)
+                w.end_object()
+            }
+            .ExtractForecast(f) => {
+                w.begin_object()
+                w.field_str("type", "extract_forecast")
+                writer_forecast_fields(mut w, f)
+                w.end_object()
+            }
+            .Unknown(u) => writer_unknown(mut w, u)
+        }
+        writer_finish_into(move w, mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let (start, val) = json_decode_value_at(bytes, mut at, depth)?
+        let entries = json_expect_object(val, start, .None, "Answer")?
+        let tag_opt: Option<str> = .None
+        for e in entries {
+            if e.0 == "type" {
+                tag_opt = .Some(json_expect_str(e.1, start, .Some("type"))?)
+            }
+        }
+        let .Some(tag) = tag_opt else {
+            fail json_bad(start, .Some("type"), "str", .Missing)
+        }
+        match tag {
+            "noul" => {
+                let noul_v: Option<f64> = .None
+                let confidence: Option<f64> = .None
+                let extra: std.OrderedMap<str, std.json.Value> = std.OrderedMap.new()
+                for e in entries {
+                    match e.0 {
+                        "type" => ()
+                        "noul" => { noul_v = .Some(json_expect_f64(e.1, start, .Some("noul"))?) }
+                        "confidence" => {
+                            if !e.1.is_null() { confidence = .Some(json_expect_f64(e.1, start, .Some("confidence"))?) }
+                        }
+                        _ => extra.insert(e.0.clone(), e.1.clone())
+                    }
+                }
+                let .Some(noul) = noul_v else { fail json_bad(start, .Some("noul"), "f64", .Missing) }
+                .Noul { noul, confidence, extra }
+            }
+            "choice" => {
+                let choice_v: Option<str> = .None
+                let probabilities: Option<std.OrderedMap<str, f64>> = .None
+                let confidence: Option<f64> = .None
+                let extra: std.OrderedMap<str, std.json.Value> = std.OrderedMap.new()
+                for e in entries {
+                    match e.0 {
+                        "type" => ()
+                        "choice" => { choice_v = .Some(json_expect_str(e.1, start, .Some("choice"))?) }
+                        "probabilities" => {
+                            if !e.1.is_null() { probabilities = .Some(json_expect_probabilities(e.1, start, .Some("probabilities"))?) }
+                        }
+                        "confidence" => {
+                            if !e.1.is_null() { confidence = .Some(json_expect_f64(e.1, start, .Some("confidence"))?) }
+                        }
+                        _ => extra.insert(e.0.clone(), e.1.clone())
+                    }
+                }
+                let .Some(choice) = choice_v else { fail json_bad(start, .Some("choice"), "str", .Missing) }
+                .Choice { choice, probabilities, confidence, extra }
+            }
+            "multi_choice" => {
+                let choices_v: Option<Vec<str>> = .None
+                let probabilities: Option<std.OrderedMap<str, f64>> = .None
+                let confidence: Option<f64> = .None
+                let extra: std.OrderedMap<str, std.json.Value> = std.OrderedMap.new()
+                for e in entries {
+                    match e.0 {
+                        "type" => ()
+                        "choices" => { choices_v = .Some(json_expect_str_vec(e.1, start, .Some("choices"))?) }
+                        "probabilities" => {
+                            if !e.1.is_null() { probabilities = .Some(json_expect_probabilities(e.1, start, .Some("probabilities"))?) }
+                        }
+                        "confidence" => {
+                            if !e.1.is_null() { confidence = .Some(json_expect_f64(e.1, start, .Some("confidence"))?) }
+                        }
+                        _ => extra.insert(e.0.clone(), e.1.clone())
+                    }
+                }
+                let .Some(choices) = choices_v else { fail json_bad(start, .Some("choices"), "array", .Missing) }
+                .MultiChoice { choices, probabilities, confidence, extra }
+            }
+            "score" => {
+                let score_v: Option<f64> = .None
+                let probabilities: Option<std.OrderedMap<str, f64>> = .None
+                let legend: Option<std.OrderedMap<str, std.json.Value>> = .None
+                let confidence: Option<f64> = .None
+                let extra: std.OrderedMap<str, std.json.Value> = std.OrderedMap.new()
+                for e in entries {
+                    match e.0 {
+                        "type" => ()
+                        "score" => { score_v = .Some(json_expect_f64(e.1, start, .Some("score"))?) }
+                        "probabilities" => {
+                            if !e.1.is_null() { probabilities = .Some(json_expect_probabilities(e.1, start, .Some("probabilities"))?) }
+                        }
+                        "legend" => {
+                            if !e.1.is_null() { legend = .Some(json_expect_fields_map(e.1, start, .Some("legend"))?) }
+                        }
+                        "confidence" => {
+                            if !e.1.is_null() { confidence = .Some(json_expect_f64(e.1, start, .Some("confidence"))?) }
+                        }
+                        _ => extra.insert(e.0.clone(), e.1.clone())
+                    }
+                }
+                let .Some(score) = score_v else { fail json_bad(start, .Some("score"), "f64", .Missing) }
+                .Score { score, probabilities, legend, confidence, extra }
+            }
+            "box" => {
+                let bounds_v: Option<Region> = .None
+                let confidence: Option<f64> = .None
+                let extra: std.OrderedMap<str, std.json.Value> = std.OrderedMap.new()
+                for e in entries {
+                    match e.0 {
+                        "type" => ()
+                        "box" => { bounds_v = .Some(json_decode_nested<Region>(e.1, start, .Some("box"))?) }
+                        "confidence" => {
+                            if !e.1.is_null() { confidence = .Some(json_expect_f64(e.1, start, .Some("confidence"))?) }
+                        }
+                        _ => extra.insert(e.0.clone(), e.1.clone())
+                    }
+                }
+                let .Some(bounds) = bounds_v else { fail json_bad(start, .Some("box"), "Region", .Missing) }
+                .Box { bounds, confidence, extra }
+            }
+            "refusal" => {
+                let extra: std.OrderedMap<str, std.json.Value> = std.OrderedMap.new()
+                for e in entries {
+                    if e.0 != "type" {
+                        extra.insert(e.0.clone(), e.1.clone())
+                    }
+                }
+                .Refusal { extra }
+            }
+            "extract_text" => .ExtractText(extraction_from_entries<str>(entries, start, true)?)
+            "extract_number" => .ExtractNumber(extraction_from_entries<f64>(entries, start, true)?)
+            "extract_date" => .ExtractDate(extraction_from_entries<str>(entries, start, true)?)
+            "extract_time" => .ExtractTime(extraction_from_entries<str>(entries, start, true)?)
+            "extract_datetime" => .ExtractDatetime(extraction_from_entries<str>(entries, start, true)?)
+            "extract_duration" => .ExtractDuration(extraction_from_entries<f64>(entries, start, true)?)
+            "multi_extract_text" => .MultiExtractText(list_extraction_from_entries<str>(entries, start, true)?)
+            "multi_extract_number" => .MultiExtractNumber(list_extraction_from_entries<f64>(entries, start, true)?)
+            "multi_extract_date" => .MultiExtractDate(list_extraction_from_entries<str>(entries, start, true)?)
+            "extract_estimate" => .ExtractEstimate(distribution_from_entries(entries, start, true)?)
+            "extract_forecast" => .ExtractForecast(forecast_from_entries(entries, start, true)?)
+            _ => .Unknown(unknown_from_entries(entries, start)?)
+        }
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail json_absent("Answer")
+    }
+}

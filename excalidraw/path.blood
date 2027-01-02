@@ -1,0 +1,318 @@
+/// Vector path primitives, curve flattening, dashed/dotted stroke conversion, and SVG `d` formatting.
+namespace excalidraw
+
+priv const FLATTEN_STEPS: u64 = 8
+priv const MAX_DASHES: f64 = 2_000.0
+
+/// A single vector path drawing operation.
+@derive(Copy, Eq)
+pub enum PathOp {
+    MoveTo { x: f64, y: f64 }
+    LineTo { x: f64, y: f64 }
+    QuadTo { cx: f64, cy: f64, x: f64, y: f64 }
+    CubicTo { c1x: f64, c1y: f64, c2x: f64, c2y: f64, x: f64, y: f64 }
+    Close
+}
+
+/// Ordered sequence of vector path commands.
+@derive(Eq)
+pub struct Path {
+    pub ops: Vec<PathOp> = []
+}
+
+pub fn Path.new() -> Path {
+    Path {}
+}
+
+pub fn Path.with_capacity(cap: u64) -> Path {
+    Path { ops: Vec.with_capacity(cap) }
+}
+
+pub fn Path.len(p: Path) -> u64 {
+    p.ops.len()
+}
+
+pub fn Path.is_empty(p: Path) -> bool {
+    p.ops.is_empty()
+}
+
+pub fn Path.move_to(mut p: Path, x: f64, y: f64) {
+    p.ops.push(.MoveTo { x, y })
+}
+
+pub fn Path.line_to(mut p: Path, x: f64, y: f64) {
+    p.ops.push(.LineTo { x, y })
+}
+
+pub fn Path.quad_to(mut p: Path, cx: f64, cy: f64, x: f64, y: f64) {
+    p.ops.push(.QuadTo { cx, cy, x, y })
+}
+
+pub fn Path.cubic_to(mut p: Path, c1x: f64, c1y: f64, c2x: f64, c2y: f64, x: f64, y: f64) {
+    p.ops.push(.CubicTo { c1x, c1y, c2x, c2y, x, y })
+}
+
+pub fn Path.close(mut p: Path) {
+    p.ops.push(.Close)
+}
+
+pub fn Path.extend(mut p: Path, other: Path) {
+    for op in other.ops {
+        p.ops.push(op)
+    }
+}
+
+priv fn push_unique_point(mut out: Vec<Point>, pt: Point) {
+    if out.len() > 0 {
+        let last = out[out.len() - 1]
+        if std.f64.abs(last.x - pt.x) < 1e-9 && std.f64.abs(last.y - pt.y) < 1e-9 {
+            return
+        }
+    }
+    out.push(pt)
+}
+
+/// Samples all curves in `p` into a single polygon ring of points.
+pub fn Path.to_polygon(p: Path) -> Vec<Point> {
+    let out: Vec<Point> = []
+    let cur = Point.zero()
+    let steps_f = FLATTEN_STEPS.to_f64()
+    for op in p.ops {
+        match op {
+            .MoveTo { x, y } | .LineTo { x, y } => {
+                cur = Point.new(x, y)
+                push_unique_point(mut out, cur)
+            }
+            .QuadTo { cx, cy, x, y } => {
+                let start = cur
+                for i in 1..=FLATTEN_STEPS {
+                    let t = i.to_f64() / steps_f
+                    let mt = 1.0 - t
+                    push_unique_point(mut out, Point.new(
+                        mt * mt * start.x + 2.0 * mt * t * cx + t * t * x,
+                        mt * mt * start.y + 2.0 * mt * t * cy + t * t * y,
+                    ))
+                }
+                cur = Point.new(x, y)
+            }
+            .CubicTo { c1x, c1y, c2x, c2y, x, y } => {
+                let start = cur
+                for i in 1..=FLATTEN_STEPS {
+                    let t = i.to_f64() / steps_f
+                    let mt = 1.0 - t
+                    let mt2 = mt * mt
+                    let t2 = t * t
+                    push_unique_point(mut out, Point.new(
+                        mt2 * mt * start.x + 3.0 * mt2 * t * c1x + 3.0 * mt * t2 * c2x + t2 * t * x,
+                        mt2 * mt * start.y + 3.0 * mt2 * t * c1y + 3.0 * mt * t2 * c2y + t2 * t * y,
+                    ))
+                }
+                cur = Point.new(x, y)
+            }
+            .Close => {}
+        }
+    }
+    out
+}
+
+priv fn flush_subpath(mut subpaths: Vec<Vec<Point>>, mut cur: Vec<Point>) {
+    if cur.len() >= 2 {
+        subpaths.push(std.mem.take(mut cur))
+    } else {
+        cur.clear()
+    }
+}
+
+/// Flattens `p` into a list of polyline subpaths (splitting on `MoveTo` and `Close`).
+pub fn Path.flatten_subpaths(p: Path) -> Vec<Vec<Point>> {
+    let subpaths: Vec<Vec<Point>> = []
+    let cur: Vec<Point> = []
+    let pos = Point.zero()
+    let steps_f = FLATTEN_STEPS.to_f64()
+    for op in p.ops {
+        match op {
+            .MoveTo { x, y } => {
+                flush_subpath(mut subpaths, mut cur)
+                pos = Point.new(x, y)
+                cur.push(pos)
+            }
+            .LineTo { x, y } => {
+                pos = Point.new(x, y)
+                cur.push(pos)
+            }
+            .QuadTo { cx, cy, x, y } => {
+                let start = pos
+                for i in 1..=FLATTEN_STEPS {
+                    let t = i.to_f64() / steps_f
+                    let mt = 1.0 - t
+                    cur.push(Point.new(
+                        mt * mt * start.x + 2.0 * mt * t * cx + t * t * x,
+                        mt * mt * start.y + 2.0 * mt * t * cy + t * t * y,
+                    ))
+                }
+                pos = Point.new(x, y)
+            }
+            .CubicTo { c1x, c1y, c2x, c2y, x, y } => {
+                let start = pos
+                for i in 1..=FLATTEN_STEPS {
+                    let t = i.to_f64() / steps_f
+                    let mt = 1.0 - t
+                    let mt2 = mt * mt
+                    let t2 = t * t
+                    cur.push(Point.new(
+                        mt2 * mt * start.x + 3.0 * mt2 * t * c1x + 3.0 * mt * t2 * c2x + t2 * t * x,
+                        mt2 * mt * start.y + 3.0 * mt2 * t * c1y + 3.0 * mt * t2 * c2y + t2 * t * y,
+                    ))
+                }
+                pos = Point.new(x, y)
+            }
+            .Close => flush_subpath(mut subpaths, mut cur)
+        }
+    }
+    flush_subpath(mut subpaths, mut cur)
+    subpaths
+}
+
+priv fn dash_polyline(pts: [Point], dash: f64, gap: f64, mut out: Path) {
+    if pts.len() < 2 {
+        return
+    }
+    out.move_to(pts[0].x, pts[0].y)
+    let drawing = true
+    let to_toggle = dash
+    for i in 1..pts.len() {
+        let p0 = pts[i - 1]
+        let p1 = pts[i]
+        let seg = p0.distance(p1)
+        if seg <= std.f64.EPSILON {
+            continue
+        }
+        let dx = (p1.x - p0.x) / seg
+        let dy = (p1.y - p0.y) / seg
+        if to_toggle <= 0.0 {
+            drawing = !drawing
+            to_toggle = if drawing { dash } else { gap }
+            if drawing {
+                out.move_to(p0.x, p0.y)
+            }
+        }
+        let t = 0.0
+        while t < seg {
+            let remaining = seg - t
+            if to_toggle < remaining {
+                t += to_toggle
+                let px = p0.x + dx * t
+                let py = p0.y + dy * t
+                if drawing {
+                    out.line_to(px, py)
+                }
+                drawing = !drawing
+                to_toggle = if drawing { dash } else { gap }
+                if drawing {
+                    out.move_to(px, py)
+                }
+            } else {
+                t = seg
+                to_toggle -= remaining
+                if drawing {
+                    out.line_to(p1.x, p1.y)
+                }
+            }
+        }
+    }
+}
+
+/// Applies `Dashed` or `Dotted` stroke styling to a path by subdividing it into dash segments.
+pub fn apply_stroke_style(path: Path, style: StrokeStyle) -> Path {
+    if style == .Solid {
+        return path.clone()
+    }
+    let dash: f64 = if style == .Dotted { 2.0 } else { 8.0 }
+    let gap: f64 = if style == .Dotted { 2.0 } else { 6.0 }
+    let subpaths = path.flatten_subpaths()
+    let total_len = 0.0
+    for sp in subpaths {
+        for i in 1..sp.len() {
+            total_len += sp[i - 1].distance(sp[i])
+        }
+    }
+    let scale = std.f64.max(total_len / (dash + gap) / MAX_DASHES, 1.0)
+    let out = Path.new()
+    for sp in subpaths {
+        dash_polyline(sp, dash * scale, gap * scale, mut out)
+    }
+    out
+}
+
+/// Appends a finite number formatted to 2 decimal places (without `-0` artifacts) into `out`.
+pub fn push_coord(mut out: std.bytes.Bytes, x: f64) {
+    let v = if std.f64.is_finite(x) { x } else { 0.0 }
+    if std.f64.abs(v) < 0.005 {
+        out.push_byte('0')
+        return
+    }
+    let buf = ""
+    std.text.push_f64_trimmed(mut buf, v, 2u8)
+    if buf == "-0" {
+        out.push_byte('0')
+    } else {
+        out.push_str(buf)
+    }
+}
+
+/// Appends the SVG `d` path attribute text for `p` into `out`.
+pub fn Path.push_svg_d(p: Path, mut out: std.bytes.Bytes) {
+    let first = true
+    for op in p.ops {
+        if !first {
+            out.push_byte(' ')
+        }
+        first = false
+        match op {
+            .MoveTo { x, y } => {
+                out.push_byte('M')
+                push_coord(mut out, x)
+                out.push_byte(' ')
+                push_coord(mut out, y)
+            }
+            .LineTo { x, y } => {
+                out.push_byte('L')
+                push_coord(mut out, x)
+                out.push_byte(' ')
+                push_coord(mut out, y)
+            }
+            .QuadTo { cx, cy, x, y } => {
+                out.push_byte('Q')
+                push_coord(mut out, cx)
+                out.push_byte(' ')
+                push_coord(mut out, cy)
+                out.push_byte(' ')
+                push_coord(mut out, x)
+                out.push_byte(' ')
+                push_coord(mut out, y)
+            }
+            .CubicTo { c1x, c1y, c2x, c2y, x, y } => {
+                out.push_byte('C')
+                push_coord(mut out, c1x)
+                out.push_byte(' ')
+                push_coord(mut out, c1y)
+                out.push_byte(' ')
+                push_coord(mut out, c2x)
+                out.push_byte(' ')
+                push_coord(mut out, c2y)
+                out.push_byte(' ')
+                push_coord(mut out, x)
+                out.push_byte(' ')
+                push_coord(mut out, y)
+            }
+            .Close => out.push_byte('Z')
+        }
+    }
+}
+
+/// Formats `p` as an SVG path `d` string.
+pub fn Path.to_svg_d(p: Path) -> str {
+    let out = std.bytes.Bytes.with_capacity(p.ops.len() * 24)
+    p.push_svg_d(mut out)
+    std.bytes.Bytes.into_str_lossy(move out)
+}

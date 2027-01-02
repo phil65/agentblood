@@ -1,0 +1,676 @@
+/// Typed data models and JSON codecs for the Official MCP Registry (`v0.1` API and `2025-12-11` schema).
+namespace mcp_registry
+
+/// Default base URL of the Official Model Context Protocol Registry.
+pub const OFFICIAL_REGISTRY_BASE_URL: str = "https://registry.modelcontextprotocol.io"
+
+/// Standard `_meta` namespace key populated by the Official MCP Registry.
+pub const OFFICIAL_META_KEY: str = "io.modelcontextprotocol.registry/official"
+
+/// Splits `s` at the last ASCII `'/'` byte, returning `(prefix, suffix)`.
+priv fn rsplit_once_slash(s: str) -> Option<(str, str)> {
+    let n: u64 = s.len()
+    let i: u64 = n
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == '/' {
+            return .Some((s[0..i].clone(), s[(i + 1)..n].clone()))
+        }
+    }
+    .None
+}
+
+/// Writes `raw` bytes into `out` starting at `at`, advancing `at` even past `out.len`.
+priv fn put_raw_bytes(mut out: [u8], mut at: u64, raw: [u8]) {
+    let n: u64 = raw.len
+    if at < out.len {
+        let avail: u64 = out.len - at
+        let take: u64 = if n < avail { n } else { avail }
+        for i in 0..take {
+            out[at + i] = raw[i]
+        }
+    }
+    at += n
+}
+
+/// Writes a JSON object string `encoded` with an extra `"type":"<tag>"` leading key.
+priv fn put_tagged_json_object(mut out: [u8], mut at: u64, tag_value: str, encoded: str) {
+    put_raw_bytes(mut out, mut at, "{\"type\":")
+    std.json.put_str(mut out, mut at, tag_value)
+    if encoded.len() > 2 && encoded.byte(0) == '{' && encoded.byte(encoded.len() - 1) == '}' {
+        put_raw_bytes(mut out, mut at, ",")
+        let tail: str = encoded[1..encoded.len()]
+        put_raw_bytes(mut out, mut at, tail)
+    } else {
+        put_raw_bytes(mut out, mut at, "}")
+    }
+}
+
+/// Scans one JSON value starting at `at` (skipping leading whitespace) and returns its raw slice.
+priv fn scan_json_value(bytes: [u8], mut at: u64, depth: u64) -> [u8] from { bytes } fails { std.json.Bad } {
+    let start: u64 = std.json.skip_ws(bytes, at)
+    let end: u64 = start
+    std.json.skip_value_at(bytes, mut end, depth)?
+    at = end
+    bytes[start..end]
+}
+
+/// Reads the string value of `"type"` from a JSON object slice `raw`.
+priv fn read_object_type_tag(raw: [u8], offset: u64) -> str fails { std.json.Bad } {
+    let p: std.json.Pull = std.json.Pull.new(raw)
+    p.enter_object()?
+    let found: Option<str> = .None
+    while p.next_field_key()? is .Some(key) {
+        if std.json.key_eq(key, "type") {
+            if found.is_some() {
+                fail std.json.Bad { at: offset, field: .Some("type"), expected: "unique field", found: .Str }
+            }
+            found = .Some(p.decode<str>()?)
+        } else {
+            p.skip_value()?
+        }
+    }
+    let .Some(tag) = move found else {
+        fail std.json.Bad { at: offset, field: .Some("type"), expected: "string", found: .Missing }
+    }
+    tag
+}
+
+/// Paginated response returned by `GET /v0.1/servers` and `GET /v0.1/servers/{name}/versions`.
+@derive(std.Eq, std.Json)
+pub struct ServerListResponse {
+    pub servers: Vec<ServerResponse> = []
+    pub metadata: ResponseMetadata = ResponseMetadata {}
+}
+
+/// Pagination metadata returned alongside server lists.
+@derive(std.Eq, std.Json)
+pub struct ResponseMetadata {
+    @std.Json(rename: "nextCursor", omit_empty)
+    pub next_cursor: Option<str> = .None
+    @std.Json(omit_empty)
+    pub count: Option<u64> = .None
+}
+
+/// Envelope returned for each server entry by the `v0.1` MCP Registry API.
+@derive(std.Eq, std.Json)
+pub struct ServerResponse {
+    pub server: ServerDetail
+    @std.Json(rename: "_meta", omit_empty)
+    pub meta: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new()
+}
+
+/// Parses the official registry metadata block (`_meta["io.modelcontextprotocol.registry/official"]`), if present.
+pub fn ServerResponse.official_meta(r: ServerResponse) -> Option<OfficialRegistryMeta> {
+    let .Some(val_view) = r.meta.get_view(OFFICIAL_META_KEY) else { return .None }
+    let encoded: str = val_view.encode()
+    try {
+        .Some(std.json.decode<OfficialRegistryMeta>(encoded)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+/// Returns `true` when official metadata reports `status == "active"` (or when status is omitted).
+pub fn ServerResponse.is_active(r: ServerResponse) -> bool {
+    let .Some(meta) = r.official_meta() else { return true }
+    match meta.status {
+        .None => true
+        .Some(.Active) => true
+        .Some(_) => false
+    }
+}
+
+/// Returns `true` when official metadata marks this release as the latest version.
+pub fn ServerResponse.is_latest(r: ServerResponse) -> bool {
+    let .Some(meta) = r.official_meta() else { return false }
+    meta.is_latest
+}
+
+/// Lifecycle status reported under `_meta["io.modelcontextprotocol.registry/official"]`.
+@derive(std.Eq)
+pub enum ServerStatus {
+    Active
+    Deprecated
+    Deleted
+    Other(str)
+}
+
+/// Returns the wire string representation of `s`.
+pub fn ServerStatus.as_str(s: ServerStatus) -> str {
+    match s {
+        .Active => "active"
+        .Deprecated => "deprecated"
+        .Deleted => "deleted"
+        .Other(v) => v.clone()
+    }
+}
+
+impl std.Show for ServerStatus {
+    fn show(x: Self, mut s: str) {
+        s.push(x.as_str())
+    }
+}
+
+impl std.Json for ServerStatus {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put_str(mut out, mut at, x.as_str())
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> ServerStatus fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> ServerStatus fails { std.json.Bad } {
+        let s: str = std.Json.from_json_at(bytes, mut at, depth)?
+        match s {
+            "active" => .Active
+            "deprecated" => .Deprecated
+            "deleted" => .Deleted
+            _ => .Other(move s)
+        }
+    }
+    fn absent() -> ServerStatus fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "ServerStatus", found: .Missing }
+    }
+}
+
+/// Official registry metadata attached to a [[ServerResponse]].
+@derive(std.Eq, std.Json)
+pub struct OfficialRegistryMeta {
+    @std.Json(omit_empty)
+    pub id: Option<str> = .None
+    @std.Json(omit_empty)
+    pub status: Option<ServerStatus> = .None
+    @std.Json(rename: "statusChangedAt", omit_empty)
+    pub status_changed_at: Option<str> = .None
+    @std.Json(rename: "publishedAt", omit_empty)
+    pub published_at: Option<str> = .None
+    @std.Json(rename: "updatedAt", omit_empty)
+    pub updated_at: Option<str> = .None
+    @std.Json(rename: "isLatest")
+    pub is_latest: bool = false
+}
+
+/// Full MCP server specification conforming to `server.schema.json` (`2025-12-11`).
+@derive(std.Eq, std.Json)
+pub struct ServerDetail {
+    @std.Json(rename: r"$schema", omit_empty)
+    pub schema: Option<str> = .None
+    /// Unique reverse-DNS identifier (e.g., `io.github.user/weather`).
+    pub name: str
+    /// Optional human-readable display title.
+    @std.Json(omit_empty)
+    pub title: Option<str> = .None
+    /// Short human-readable summary of the server.
+    pub description: str = ""
+    /// Semantic version string of this release.
+    pub version: str = ""
+    @std.Json(rename: "websiteUrl", omit_empty)
+    pub website_url: Option<str> = .None
+    @std.Json(omit_empty)
+    pub repository: Option<Repository> = .None
+    @std.Json(omit_empty)
+    pub icons: Vec<Icon> = []
+    @std.Json(omit_empty)
+    pub packages: Vec<Package> = []
+    @std.Json(omit_empty)
+    pub remotes: Vec<RemoteTransport> = []
+    @std.Json(rename: "_meta", omit_empty)
+    pub meta: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new()
+}
+
+/// Best human-readable display name (`title` when non-empty, otherwise the short suffix of `name`).
+pub fn ServerDetail.display_title(s: ServerDetail) -> str {
+    if s.title is .Some(title) {
+        let trimmed: str = title.trim()
+        if !trimmed.is_empty() {
+            return trimmed.clone()
+        }
+    }
+    if rsplit_once_slash(s.name) is .Some((_, short)) {
+        if !short.is_empty() {
+            return short
+        }
+    }
+    s.name.clone()
+}
+
+/// Best external URL for documentation or source code (`websiteUrl`, falling back to `repository.url`).
+pub fn ServerDetail.primary_url(s: ServerDetail) -> Option<str> {
+    if s.website_url is .Some(url) {
+        if !url.trim().is_empty() {
+            return .Some(url.clone())
+        }
+    }
+    if s.repository is .Some(repo) {
+        if repo.url is .Some(url) {
+            if !url.trim().is_empty() {
+                return .Some(url.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Picks the best icon matching the requested theme (`dark` vs `light`), falling back to theme-agnostic icons.
+pub fn ServerDetail.preferred_icon(s: ServerDetail, dark_theme: bool) -> Option<Icon> {
+    let wanted: IconTheme = if dark_theme { .Dark } else { .Light }
+    for icon in s.icons {
+        if icon.theme is .Some(t) && t == wanted {
+            return .Some(icon.clone())
+        }
+    }
+    for icon in s.icons {
+        if icon.theme.is_none() {
+            return .Some(icon.clone())
+        }
+    }
+    s.icons.get_cloned(0)
+}
+
+/// Compact transport / package registry badges for UI listings (deduplicated, preserving order).
+pub fn ServerDetail.transport_badges(s: ServerDetail) -> Vec<str> {
+    let out: Vec<str> = []
+    for pkg in s.packages {
+        let label: str = pkg.registry_type.trim()
+        if !label.is_empty() && !out.contains(label) {
+            out.push(label.clone())
+        }
+    }
+    for remote in s.remotes {
+        let label: str = remote.transport_type.as_str()
+        if !label.is_empty() && !out.contains(label) {
+            out.push(label)
+        }
+    }
+    out
+}
+
+/// Case-insensitive local substring filter across name, title, description, and repository URL.
+pub fn ServerDetail.matches_query(s: ServerDetail, query: str) -> bool {
+    let needle: str = std.text.ascii_lower_str(query.trim())
+    if needle.is_empty() {
+        return true
+    }
+    if std.text.ascii_lower_str(s.name).contains(needle) {
+        return true
+    }
+    if s.title is .Some(title) && std.text.ascii_lower_str(title).contains(needle) {
+        return true
+    }
+    if std.text.ascii_lower_str(s.description).contains(needle) {
+        return true
+    }
+    if s.repository is .Some(repo) {
+        if repo.url is .Some(url) && std.text.ascii_lower_str(url).contains(needle) {
+            return true
+        }
+    }
+    false
+}
+
+/// Source code repository metadata for an MCP server.
+@derive(std.Eq, std.Json)
+pub struct Repository {
+    @std.Json(omit_empty)
+    pub url: Option<str> = .None
+    @std.Json(omit_empty)
+    pub source: Option<str> = .None
+    @std.Json(omit_empty)
+    pub id: Option<str> = .None
+    @std.Json(omit_empty)
+    pub subfolder: Option<str> = .None
+}
+
+/// Theme hint on an [[Icon]].
+@derive(std.Eq)
+pub enum IconTheme {
+    Light
+    Dark
+    Other(str)
+}
+
+/// Returns the wire string representation of `t`.
+pub fn IconTheme.as_str(t: IconTheme) -> str {
+    match t {
+        .Light => "light"
+        .Dark => "dark"
+        .Other(v) => v.clone()
+    }
+}
+
+impl std.Show for IconTheme {
+    fn show(x: Self, mut s: str) {
+        s.push(x.as_str())
+    }
+}
+
+impl std.Json for IconTheme {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put_str(mut out, mut at, x.as_str())
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> IconTheme fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> IconTheme fails { std.json.Bad } {
+        let s: str = std.Json.from_json_at(bytes, mut at, depth)?
+        match s {
+            "light" => .Light
+            "dark" => .Dark
+            _ => .Other(move s)
+        }
+    }
+    fn absent() -> IconTheme fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "IconTheme", found: .Missing }
+    }
+}
+
+/// Optional server icon descriptor.
+@derive(std.Eq, std.Json)
+pub struct Icon {
+    pub src: str
+    @std.Json(rename: "mimeType", omit_empty)
+    pub mime_type: Option<str> = .None
+    @std.Json(omit_empty)
+    pub sizes: Vec<str> = []
+    @std.Json(omit_empty)
+    pub theme: Option<IconTheme> = .None
+}
+
+/// Value format hint on an [[Input]].
+@derive(std.Eq)
+pub enum InputFormat {
+    String
+    Number
+    Boolean
+    Filepath
+    Other(str)
+}
+
+/// Returns the wire string representation of `f`.
+pub fn InputFormat.as_str(f: InputFormat) -> str {
+    match f {
+        .String => "string"
+        .Number => "number"
+        .Boolean => "boolean"
+        .Filepath => "filepath"
+        .Other(v) => v.clone()
+    }
+}
+
+impl std.Default for InputFormat {
+    fn default() -> InputFormat { .String }
+}
+
+impl std.Show for InputFormat {
+    fn show(x: Self, mut s: str) {
+        s.push(x.as_str())
+    }
+}
+
+impl std.Json for InputFormat {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put_str(mut out, mut at, x.as_str())
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> InputFormat fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> InputFormat fails { std.json.Bad } {
+        let s: str = std.Json.from_json_at(bytes, mut at, depth)?
+        match s {
+            "string" => .String
+            "number" => .Number
+            "boolean" => .Boolean
+            "filepath" => .Filepath
+            _ => .Other(move s)
+        }
+    }
+    fn absent() -> InputFormat fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "InputFormat", found: .Missing }
+    }
+}
+
+/// Schema for a user-configurable input value (env var, header, argument, or URL variable).
+@derive(std.Eq, std.Json)
+pub struct Input {
+    @std.Json(omit_empty)
+    pub description: Option<str> = .None
+    @std.Json(rename: "isRequired")
+    pub is_required: bool = false
+    pub format: InputFormat = .String
+    /// Fixed or templated value (may reference `{variable}` keys).
+    @std.Json(omit_empty)
+    pub value: Option<str> = .None
+    @std.Json(rename: "isSecret")
+    pub is_secret: bool = false
+    @std.Json(omit_empty)
+    pub default: Option<str> = .None
+    @std.Json(omit_empty)
+    pub placeholder: Option<str> = .None
+    @std.Json(omit_empty)
+    pub choices: Vec<str> = []
+}
+
+/// An [[Input]] that can reference nested `{variable}` placeholders in its `value`.
+@derive(std.Eq, std.Json)
+pub struct InputWithVariables {
+    @std.Json(flatten)
+    pub input: Input
+    @std.Json(omit_empty)
+    pub variables: std.BTreeMap<str, Input> = std.BTreeMap.new()
+}
+
+/// Named key/value input used for package environment variables and HTTP headers.
+@derive(std.Eq, std.Json)
+pub struct KeyValueInput {
+    pub name: str
+    @std.Json(flatten)
+    pub spec: InputWithVariables
+}
+
+/// A positional command-line argument inserted verbatim.
+@derive(std.Eq, std.Json)
+pub struct PositionalArgument {
+    @std.Json(rename: "valueHint", omit_empty)
+    pub value_hint: Option<str> = .None
+    @std.Json(rename: "isRepeated")
+    pub is_repeated: bool = false
+    @std.Json(flatten)
+    pub spec: InputWithVariables
+}
+
+/// A named `--flag` command-line argument.
+@derive(std.Eq, std.Json)
+pub struct NamedArgument {
+    pub name: str
+    @std.Json(rename: "isRepeated")
+    pub is_repeated: bool = false
+    @std.Json(flatten)
+    pub spec: InputWithVariables
+}
+
+/// Command-line argument definition for package runtimes or server entrypoints.
+@derive(std.Eq)
+pub enum Argument {
+    Positional(PositionalArgument)
+    Named(NamedArgument)
+}
+
+impl std.Json for Argument {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Positional(pos) => {
+                let encoded: str = std.json.encode<PositionalArgument>(pos)
+                put_tagged_json_object(mut out, mut at, "positional", encoded)
+            }
+            .Named(named) => {
+                let encoded: str = std.json.encode<NamedArgument>(named)
+                put_tagged_json_object(mut out, mut at, "named", encoded)
+            }
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Argument fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Argument fails { std.json.Bad } {
+        let start: u64 = std.json.skip_ws(bytes, at)
+        let raw: [u8] = scan_json_value(bytes, mut at, depth)?
+        let tag: str = read_object_type_tag(raw, start)?
+        match tag {
+            "positional" => .Positional(std.json.decode_bytes<PositionalArgument>(raw)?)
+            "named" => .Named(std.json.decode_bytes<NamedArgument>(raw)?)
+            _ => fail std.json.Bad { at: start, field: .Some("type"), expected: "positional or named", found: .Str }
+        }
+    }
+    fn absent() -> Argument fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "Argument", found: .Missing }
+    }
+}
+
+/// Helper struct for decoding `LocalTransport` HTTP/SSE variants.
+@derive(std.Json)
+priv struct LocalHttpTransportPayload {
+    pub url: str = ""
+    @std.Json(omit_empty)
+    pub headers: Vec<KeyValueInput> = []
+}
+
+/// Transport protocol declared on a locally installed [[Package]].
+@derive(std.Eq)
+pub enum LocalTransport {
+    Stdio
+    StreamableHttp {
+        url: str = ""
+        headers: Vec<KeyValueInput> = []
+    }
+    Sse {
+        url: str = ""
+        headers: Vec<KeyValueInput> = []
+    }
+    Unknown
+}
+
+impl std.Json for LocalTransport {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Stdio => put_raw_bytes(mut out, mut at, "{\"type\":\"stdio\"}")
+            .StreamableHttp { url, headers } => {
+                let payload: LocalHttpTransportPayload = LocalHttpTransportPayload {
+                    url: url.clone(),
+                    headers: headers.clone(),
+                }
+                let encoded: str = std.json.encode<LocalHttpTransportPayload>(payload)
+                put_tagged_json_object(mut out, mut at, "streamable-http", encoded)
+            }
+            .Sse { url, headers } => {
+                let payload: LocalHttpTransportPayload = LocalHttpTransportPayload {
+                    url: url.clone(),
+                    headers: headers.clone(),
+                }
+                let encoded: str = std.json.encode<LocalHttpTransportPayload>(payload)
+                put_tagged_json_object(mut out, mut at, "sse", encoded)
+            }
+            .Unknown => put_raw_bytes(mut out, mut at, "{\"type\":\"unknown\"}")
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> LocalTransport fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> LocalTransport fails { std.json.Bad } {
+        let start: u64 = std.json.skip_ws(bytes, at)
+        let raw: [u8] = scan_json_value(bytes, mut at, depth)?
+        let tag: str = read_object_type_tag(raw, start)?
+        match tag {
+            "stdio" => .Stdio
+            "streamable-http" => {
+                let p: LocalHttpTransportPayload = std.json.decode_bytes<LocalHttpTransportPayload>(raw)?
+                .StreamableHttp { url: move p.url, headers: move p.headers }
+            }
+            "sse" => {
+                let p: LocalHttpTransportPayload = std.json.decode_bytes<LocalHttpTransportPayload>(raw)?
+                .Sse { url: move p.url, headers: move p.headers }
+            }
+            _ => .Unknown
+        }
+    }
+    fn absent() -> LocalTransport fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "LocalTransport", found: .Missing }
+    }
+}
+
+/// Transport type discriminator for [[RemoteTransport]].
+@derive(std.Eq)
+pub enum RemoteTransportKind {
+    StreamableHttp
+    Sse
+    Other(str)
+}
+
+/// Returns the wire string representation of `k`.
+pub fn RemoteTransportKind.as_str(k: RemoteTransportKind) -> str {
+    match k {
+        .StreamableHttp => "streamable-http"
+        .Sse => "sse"
+        .Other(v) => v.clone()
+    }
+}
+
+impl std.Show for RemoteTransportKind {
+    fn show(x: Self, mut s: str) {
+        s.push(x.as_str())
+    }
+}
+
+impl std.Json for RemoteTransportKind {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put_str(mut out, mut at, x.as_str())
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> RemoteTransportKind fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> RemoteTransportKind fails { std.json.Bad } {
+        let s: str = std.Json.from_json_at(bytes, mut at, depth)?
+        match s {
+            "streamable-http" => .StreamableHttp
+            "sse" => .Sse
+            _ => .Other(move s)
+        }
+    }
+    fn absent() -> RemoteTransportKind fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "RemoteTransportKind", found: .Missing }
+    }
+}
+
+/// Remote MCP endpoint advertised directly by a server entry.
+@derive(std.Eq, std.Json)
+pub struct RemoteTransport {
+    @std.Json(rename: "type")
+    pub transport_type: RemoteTransportKind
+    pub url: str
+    @std.Json(omit_empty)
+    pub headers: Vec<KeyValueInput> = []
+    @std.Json(omit_empty)
+    pub variables: std.BTreeMap<str, Input> = std.BTreeMap.new()
+}
+
+/// Installable package distribution (npm, pypi, oci, nuget, mcpb, etc.).
+@derive(std.Eq, std.Json)
+pub struct Package {
+    @std.Json(rename: "registryType")
+    pub registry_type: str
+    @std.Json(rename: "registryBaseUrl", omit_empty)
+    pub registry_base_url: Option<str> = .None
+    pub identifier: str
+    @std.Json(omit_empty)
+    pub version: Option<str> = .None
+    @std.Json(rename: "fileSha256", omit_empty)
+    pub file_sha256: Option<str> = .None
+    @std.Json(rename: "runtimeHint", omit_empty)
+    pub runtime_hint: Option<str> = .None
+    pub transport: LocalTransport
+    @std.Json(rename: "runtimeArguments", omit_empty)
+    pub runtime_arguments: Vec<Argument> = []
+    @std.Json(rename: "packageArguments", omit_empty)
+    pub package_arguments: Vec<Argument> = []
+    @std.Json(rename: "environmentVariables", omit_empty)
+    pub environment_variables: Vec<KeyValueInput> = []
+}

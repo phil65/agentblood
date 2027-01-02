@@ -1,0 +1,498 @@
+/// Types in the models.dev catalog: providers, models, modalities, limits, and prices.
+namespace models_dev
+
+/// Someone who serves models: their maker, a cloud, or a gateway.
+@derive(std.Eq)
+pub struct Provider {
+    /// For example `anthropic` or `openrouter`.
+    pub id: str
+    /// Display name for people.
+    pub name: str
+    /// The environment variables its API key is usually in.
+    pub env: Vec<str> = []
+    /// Address of its API, if it is not the one its SDK knows.
+    pub api: Option<str> = .None
+    /// The AI SDK package for it.
+    pub npm: Option<str> = .None
+    /// Its documentation URL.
+    pub doc: Option<str> = .None
+    /// Its models by their ID, sorted by ID.
+    pub models: std.OrderedMap<str, Model> = std.OrderedMap.new()
+}
+
+/// A model as one provider serves it. Limits and prices can differ between providers.
+@derive(std.Eq)
+pub struct Model {
+    /// What the provider calls it, for example `gpt-6-sol`.
+    pub id: str
+    /// Display name for people.
+    pub name: str
+    /// What it is good for, in a sentence.
+    pub description: Option<str> = .None
+    /// For example `claude-opus`.
+    pub family: Option<str> = .None
+    /// `maker/model`, the same for all providers of a model.
+    pub canonical_model_id: Option<str> = .None
+    /// Takes files.
+    pub attachment: bool = false
+    /// Can think before it answers.
+    pub reasoning: bool = false
+    /// Can call tools.
+    pub tool_call: bool = false
+    /// Can answer in a given JSON schema. `.None`: not known.
+    pub structured_output: Option<bool> = .None
+    /// Whether the temperature can be set. `.None`: not known.
+    pub temperature: Option<bool> = .None
+    /// The weights are public.
+    pub open_weights: bool = false
+    /// What goes in and out.
+    pub modalities: Modalities = Modalities {}
+    /// How many tokens go in and out.
+    pub limit: Limit = Limit {}
+    /// `.None`: not known. Free models cost 0.
+    pub cost: Option<Cost> = .None
+    /// The end of its training data. Dates are `YYYY-MM-DD`, `YYYY-MM`, or `YYYY`.
+    pub knowledge: Option<str> = .None
+    /// When it came out.
+    pub release_date: Option<str> = .None
+    /// When it last changed.
+    pub last_updated: Option<str> = .None
+    /// `.None`: nothing special, it can be used.
+    pub status: Option<Status> = .None
+}
+
+/// Whether a prompt can have content of this kind.
+pub fn Model.takes(m: Model, modality: Modality) -> bool {
+    m.modalities.input.contains(modality)
+}
+
+/// Whether an answer can have content of this kind.
+pub fn Model.emits(m: Model, modality: Modality) -> bool {
+    m.modalities.output.contains(modality)
+}
+
+/// Whether the provider is going to remove it.
+pub fn Model.is_deprecated(m: Model) -> bool {
+    m.status == .Some(.Deprecated)
+}
+
+/// The kinds of content a model takes and makes.
+@derive(std.Eq)
+pub struct Modalities {
+    /// What a prompt can have.
+    pub input: Vec<Modality> = []
+    /// What an answer can have.
+    pub output: Vec<Modality> = []
+}
+
+/// A kind of content.
+@derive(std.Eq)
+pub enum Modality {
+    Text
+    Image
+    Audio
+    Video
+    Pdf
+    /// One this version does not know.
+    Other { name: str }
+}
+
+/// Parses a modality string, preserving unknown modalities in `Modality.Other`.
+pub fn Modality.from_str(s: str) -> Modality {
+    match s {
+        "text" => .Text
+        "image" => .Image
+        "audio" => .Audio
+        "video" => .Video
+        "pdf" => .Pdf
+        _ => .Other { name: s.clone() }
+    }
+}
+
+/// The canonical lowercase wire name of a modality.
+pub fn Modality.as_str(m: Modality) -> str {
+    match m {
+        .Text => "text"
+        .Image => "image"
+        .Audio => "audio"
+        .Video => "video"
+        .Pdf => "pdf"
+        .Other { name } => name.clone()
+    }
+}
+
+impl std.Show for Modality {
+    fn show(x: Modality, mut s: str) {
+        s.push(x.as_str())
+    }
+}
+
+/// Limits in tokens. 0: not known, or it has none (an image model, for example).
+@derive(std.Copy, std.Eq)
+pub struct Limit {
+    /// Prompt and answer together.
+    pub context: u64 = 0
+    /// The prompt, if that has a limit of its own.
+    pub input: Option<u64> = .None
+    /// The answer.
+    pub output: u64 = 0
+}
+
+/// List prices in USD for a million tokens.
+@derive(std.Eq)
+pub struct Cost {
+    /// Of the prompt.
+    pub input: f64
+    /// Of the answer.
+    pub output: f64
+    /// Of what is read from the prompt cache.
+    pub cache_read: Option<f64> = .None
+    /// Of what is written to the prompt cache.
+    pub cache_write: Option<f64> = .None
+    /// Of audio in the prompt.
+    pub input_audio: Option<f64> = .None
+    /// Of audio in the answer.
+    pub output_audio: Option<f64> = .None
+    /// Of thinking, if it costs something else than the answer.
+    pub reasoning: Option<f64> = .None
+    /// Other prices from a certain size on.
+    pub tiers: Vec<CostTier> = []
+}
+
+/// The prices from a certain size on, in USD for a million tokens.
+@derive(std.Eq)
+pub struct CostTier {
+    /// Where these prices start.
+    pub tier: Tier
+    /// Of the prompt.
+    pub input: f64
+    /// Of the answer.
+    pub output: f64
+    /// Of what is read from the prompt cache.
+    pub cache_read: Option<f64> = .None
+    /// Of what is written to the prompt cache.
+    pub cache_write: Option<f64> = .None
+}
+
+/// Where a [[CostTier]] starts.
+@derive(std.Eq)
+pub struct Tier {
+    /// What is counted, for example `context`.
+    pub kind: str
+    /// The number of tokens.
+    pub size: u64
+}
+
+/// How far along a model is.
+@derive(std.Eq)
+pub enum Status {
+    Alpha
+    Beta
+    Deprecated
+    /// One this version does not know.
+    Other { name: str }
+}
+
+/// Parses a status string, preserving unknown statuses in `Status.Other`.
+pub fn Status.from_str(s: str) -> Status {
+    match s {
+        "alpha" => .Alpha
+        "beta" => .Beta
+        "deprecated" => .Deprecated
+        _ => .Other { name: s.clone() }
+    }
+}
+
+/// The canonical lowercase wire name of a status.
+pub fn Status.as_str(st: Status) -> str {
+    match st {
+        .Alpha => "alpha"
+        .Beta => "beta"
+        .Deprecated => "deprecated"
+        .Other { name } => name.clone()
+    }
+}
+
+impl std.Show for Status {
+    fn show(x: Status, mut s: str) {
+        s.push(x.as_str())
+    }
+}
+
+// --- Lenient JSON decoding helpers ---
+
+priv fn bad(msg: str) -> std.json.Bad {
+    std.json.Bad { at: 0, expected: msg.clone(), found: .Other }
+}
+
+priv fn decode_opt_str(c: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    if c.kind()? is .Null { return .None }
+    .Some(c.as_str()?)
+}
+
+priv fn decode_opt_bool(c: std.json.Cursor) -> Option<bool> fails { std.json.Bad } {
+    if c.kind()? is .Null { return .None }
+    .Some(c.as_bool()?)
+}
+
+priv fn decode_opt_u64(c: std.json.Cursor) -> Option<u64> fails { std.json.Bad } {
+    if c.kind()? is .Null { return .None }
+    .Some(c.as_u64()?)
+}
+
+priv fn decode_opt_f64(c: std.json.Cursor) -> Option<f64> fails { std.json.Bad } {
+    if c.kind()? is .Null { return .None }
+    .Some(c.as_f64()?)
+}
+
+priv fn decode_str_vec(c: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    if c.kind()? is .Null { return [] }
+    let cur = c
+    let out: Vec<str> = []
+    while cur.next_elem()? is .Some(elem) {
+        out.push(elem.as_str()?)
+    }
+    out
+}
+
+priv fn decode_modality_vec(c: std.json.Cursor) -> Vec<Modality> fails { std.json.Bad } {
+    if c.kind()? is .Null { return [] }
+    let cur = c
+    let out: Vec<Modality> = []
+    while cur.next_elem()? is .Some(elem) {
+        out.push(Modality.from_str(elem.as_str()?))
+    }
+    out
+}
+
+priv fn decode_modalities(c: std.json.Cursor) -> Modalities fails { std.json.Bad } {
+    if c.kind()? is .Null { return Modalities {} }
+    let cur = c
+    let input: Vec<Modality> = []
+    let output: Vec<Modality> = []
+    while cur.next_field()? is .Some(field) {
+        let key = field.key_str()?
+        match key {
+            "input" => input = decode_modality_vec(field.value)?
+            "output" => output = decode_modality_vec(field.value)?
+            _ => ()
+        }
+    }
+    Modalities { input, output }
+}
+
+priv fn decode_limit(c: std.json.Cursor) -> Limit fails { std.json.Bad } {
+    if c.kind()? is .Null { return Limit {} }
+    let cur = c
+    let context: u64 = 0
+    let input: Option<u64> = .None
+    let output: u64 = 0
+    while cur.next_field()? is .Some(field) {
+        let key = field.key_str()?
+        match key {
+            "context" => context = if field.value.kind()? is .Null { 0 } else { field.value.as_u64()? }
+            "input" => input = decode_opt_u64(field.value)?
+            "output" => output = if field.value.kind()? is .Null { 0 } else { field.value.as_u64()? }
+            _ => ()
+        }
+    }
+    Limit { context, input, output }
+}
+
+priv fn decode_tier(c: std.json.Cursor) -> Tier fails { std.json.Bad } {
+    let cur = c
+    let kind: Option<str> = .None
+    let size: Option<u64> = .None
+    while cur.next_field()? is .Some(field) {
+        let key = field.key_str()?
+        match key {
+            "type" => kind = .Some(field.value.as_str()?)
+            "size" => size = .Some(field.value.as_u64()?)
+            _ => ()
+        }
+    }
+    let .Some(k) = kind else { fail bad("tier.type") }
+    let .Some(s) = size else { fail bad("tier.size") }
+    Tier { kind: k, size: s }
+}
+
+priv fn decode_cost_tier(c: std.json.Cursor) -> CostTier fails { std.json.Bad } {
+    let cur = c
+    let tier: Option<Tier> = .None
+    let input: Option<f64> = .None
+    let output: Option<f64> = .None
+    let cache_read: Option<f64> = .None
+    let cache_write: Option<f64> = .None
+    while cur.next_field()? is .Some(field) {
+        let key = field.key_str()?
+        match key {
+            "tier" => tier = .Some(decode_tier(field.value)?)
+            "input" => input = .Some(field.value.as_f64()?)
+            "output" => output = .Some(field.value.as_f64()?)
+            "cache_read" => cache_read = decode_opt_f64(field.value)?
+            "cache_write" => cache_write = decode_opt_f64(field.value)?
+            _ => ()
+        }
+    }
+    let .Some(t) = tier else { fail bad("cost_tier.tier") }
+    let .Some(inp) = input else { fail bad("cost_tier.input") }
+    let .Some(out) = output else { fail bad("cost_tier.output") }
+    CostTier { tier: t, input: inp, output: out, cache_read, cache_write }
+}
+
+priv fn decode_cost(c: std.json.Cursor) -> Option<Cost> fails { std.json.Bad } {
+    if c.kind()? is .Null { return .None }
+    let cur = c
+    let input: Option<f64> = .None
+    let output: Option<f64> = .None
+    let cache_read: Option<f64> = .None
+    let cache_write: Option<f64> = .None
+    let input_audio: Option<f64> = .None
+    let output_audio: Option<f64> = .None
+    let reasoning: Option<f64> = .None
+    let tiers: Vec<CostTier> = []
+    while cur.next_field()? is .Some(field) {
+        let key = field.key_str()?
+        match key {
+            "input" => input = .Some(field.value.as_f64()?)
+            "output" => output = .Some(field.value.as_f64()?)
+            "cache_read" => cache_read = decode_opt_f64(field.value)?
+            "cache_write" => cache_write = decode_opt_f64(field.value)?
+            "input_audio" => input_audio = decode_opt_f64(field.value)?
+            "output_audio" => output_audio = decode_opt_f64(field.value)?
+            "reasoning" => reasoning = decode_opt_f64(field.value)?
+            "tiers" => {
+                if !(field.value.kind()? is .Null) {
+                    let tcur = field.value
+                    while tcur.next_elem()? is .Some(elem) {
+                        tiers.push(decode_cost_tier(elem)?)
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+    let .Some(inp) = input else { fail bad("cost.input") }
+    let .Some(out) = output else { fail bad("cost.output") }
+    .Some(Cost { input: inp, output: out, cache_read, cache_write, input_audio, output_audio, reasoning, tiers })
+}
+
+priv fn decode_model(c: std.json.Cursor) -> Model fails { std.json.Bad } {
+    let cur = c
+    let id: Option<str> = .None
+    let name: Option<str> = .None
+    let description: Option<str> = .None
+    let family: Option<str> = .None
+    let canonical_model_id: Option<str> = .None
+    let attachment: bool = false
+    let reasoning: bool = false
+    let tool_call: bool = false
+    let structured_output: Option<bool> = .None
+    let temperature: Option<bool> = .None
+    let open_weights: bool = false
+    let modalities: Modalities = Modalities {}
+    let limit: Limit = Limit {}
+    let cost: Option<Cost> = .None
+    let knowledge: Option<str> = .None
+    let release_date: Option<str> = .None
+    let last_updated: Option<str> = .None
+    let status: Option<Status> = .None
+    while cur.next_field()? is .Some(field) {
+        let key = field.key_str()?
+        match key {
+            "id" => id = .Some(field.value.as_str()?)
+            "name" => name = .Some(field.value.as_str()?)
+            "description" => description = decode_opt_str(field.value)?
+            "family" => family = decode_opt_str(field.value)?
+            "canonical_model_id" => canonical_model_id = decode_opt_str(field.value)?
+            "attachment" => attachment = if field.value.kind()? is .Null { false } else { field.value.as_bool()? }
+            "reasoning" => reasoning = if field.value.kind()? is .Null { false } else { field.value.as_bool()? }
+            "tool_call" => tool_call = if field.value.kind()? is .Null { false } else { field.value.as_bool()? }
+            "structured_output" => structured_output = decode_opt_bool(field.value)?
+            "temperature" => temperature = decode_opt_bool(field.value)?
+            "open_weights" => open_weights = if field.value.kind()? is .Null { false } else { field.value.as_bool()? }
+            "modalities" => modalities = decode_modalities(field.value)?
+            "limit" => limit = decode_limit(field.value)?
+            "cost" => cost = decode_cost(field.value)?
+            "knowledge" => knowledge = decode_opt_str(field.value)?
+            "release_date" => release_date = decode_opt_str(field.value)?
+            "last_updated" => last_updated = decode_opt_str(field.value)?
+            "status" => {
+                if decode_opt_str(field.value)? is .Some(s) {
+                    status = .Some(Status.from_str(s))
+                } else {
+                    status = .None
+                }
+            }
+            _ => ()
+        }
+    }
+    let .Some(mid) = id else { fail bad("model.id") }
+    let .Some(mname) = name else { fail bad("model.name") }
+    Model {
+        id: mid
+        name: mname
+        description
+        family
+        canonical_model_id
+        attachment
+        reasoning
+        tool_call
+        structured_output
+        temperature
+        open_weights
+        modalities
+        limit
+        cost
+        knowledge
+        release_date
+        last_updated
+        status
+    }
+}
+
+priv fn decode_models_map(c: std.json.Cursor) -> std.OrderedMap<str, Model> fails { std.json.Bad } {
+    if c.kind()? is .Null { return std.OrderedMap.new() }
+    let cur = c
+    let entries: Vec<(str, Model)> = []
+    while cur.next_field()? is .Some(field) {
+        let key = field.key_str()?
+        let parsed: Option<Model> = try decode_model(field.value)
+        if parsed is .Some(model) {
+            entries.push((move key, move model))
+        }
+    }
+    entries.sort_by(|a, b| std.text.cmp(a.0, b.0))
+    let out: std.OrderedMap<str, Model> = std.OrderedMap.with_capacity(entries.len())
+    for pair in entries {
+        out.insert(pair.0.clone(), pair.1.clone())
+    }
+    out
+}
+
+priv fn decode_provider(c: std.json.Cursor) -> Provider fails { std.json.Bad } {
+    let cur = c
+    let id: Option<str> = .None
+    let name: Option<str> = .None
+    let env: Vec<str> = []
+    let api: Option<str> = .None
+    let npm: Option<str> = .None
+    let doc: Option<str> = .None
+    let models: std.OrderedMap<str, Model> = std.OrderedMap.new()
+    while cur.next_field()? is .Some(field) {
+        let key = field.key_str()?
+        match key {
+            "id" => id = .Some(field.value.as_str()?)
+            "name" => name = .Some(field.value.as_str()?)
+            "env" => env = decode_str_vec(field.value)?
+            "api" => api = decode_opt_str(field.value)?
+            "npm" => npm = decode_opt_str(field.value)?
+            "doc" => doc = decode_opt_str(field.value)?
+            "models" => models = decode_models_map(field.value)?
+            _ => ()
+        }
+    }
+    let .Some(pid) = id else { fail bad("provider.id") }
+    let .Some(pname) = name else { fail bad("provider.name") }
+    Provider { id: pid, name: pname, env, api, npm, doc, models }
+}

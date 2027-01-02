@@ -1,0 +1,184 @@
+/// HTTP client and daily disk cache for OpenRouter model benchmark scores.
+namespace model_scores
+
+/// Where OpenRouter lists its models, the fastest first.
+pub const URL: str = "https://openrouter.ai/api/v1/models?sort=throughput-high-to-low"
+
+/// Maximum response body size (16 MiB; list is ~1 MB uncompressed).
+priv const MAX_BYTES: u64 = 16 * 1024 * 1024
+
+/// Default cache lifetime: 24 hours.
+priv const DEFAULT_MAX_AGE_SECS: i64 = 24 * 60 * 60
+
+/// Default HTTP request timeout: 20 seconds.
+priv const DEFAULT_TIMEOUT_SECS: i64 = 20
+
+/// Why there are no scores.
+@derive(std.Eq)
+pub enum Error {
+    /// The server can't be reached, stopped in between, or sent corrupt gzip.
+    Http { message: str }
+    /// The server answered with an unexpected HTTP status.
+    Status { status: u16 }
+    /// What came is not a valid list of models.
+    Json { message: str }
+}
+
+/// Human-readable description of the error.
+pub fn Error.describe(e: Error) -> str {
+    match e {
+        .Http { message } => "can't load the model scores: $message"
+        .Status { status } => "can't load the model scores: HTTP $status"
+        .Json { message } => "can't read the model scores: $message"
+    }
+}
+
+impl std.Show for Error {
+    fn show(x: Error, mut s: str) {
+        s.push(x.describe())
+    }
+}
+
+/// Loads the scores and keeps a copy of them on disk.
+pub struct Client {
+    priv url: str
+    priv cache_dir: str
+    priv max_age: std.time.Duration
+    priv timeout: std.time.Duration
+}
+
+/// A client that keeps its copy in `cache_dir`, which is created if needed.
+pub fn Client.new(cache_dir: str) -> Client {
+    Client {
+        url: URL.clone()
+        cache_dir: cache_dir.clone()
+        max_age: std.time.seconds(DEFAULT_MAX_AGE_SECS)
+        timeout: std.time.seconds(DEFAULT_TIMEOUT_SECS)
+    }
+}
+
+/// Load scores from somewhere else.
+pub fn Client.with_url(c: Client, url: str) -> Client {
+    Client { url: url.clone(), cache_dir: c.cache_dir.clone(), max_age: c.max_age, timeout: c.timeout }
+}
+
+/// How old the copy can get before the server is asked again. One day if not set.
+pub fn Client.with_max_age(c: Client, max_age: std.time.Duration) -> Client {
+    Client { url: c.url.clone(), cache_dir: c.cache_dir.clone(), max_age, timeout: c.timeout }
+}
+
+/// How long the server has to answer. 20 seconds if not set.
+pub fn Client.with_timeout(c: Client, timeout: std.time.Duration) -> Client {
+    Client { url: c.url.clone(), cache_dir: c.cache_dir.clone(), max_age: c.max_age, timeout }
+}
+
+/// The cached copy if it is recent, else the scores of now. If the server can't be reached, an old
+/// copy is returned with `is_outdated() == true`.
+pub fn Client.load(c: Client) -> Scores needs { http.Client, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let .Some(copy) = read_cache(c) else {
+        return fetch(c)?
+    }
+    if is_recent(c) {
+        return copy
+    }
+    let fetched: Result<Scores, Error> = try fetch(c)
+    match fetched {
+        .Ok(fresh) => fresh
+        .Err(_) => {
+            copy.outdated = true
+            copy
+        }
+    }
+}
+
+priv fn copy_path(c: Client) -> str {
+    std.path.join(c.cache_dir, "model-benchmarks.json")
+}
+
+priv fn read_cache(c: Client) -> Option<Scores> needs { std.sys.Fs } {
+    let raw_opt: Option<Vec<u8>> = try std.sys.Fs.read(copy_path(c))
+    let .Some(raw) = raw_opt else { return .None }
+    let models_opt: Option<Vec<Model>> = try std.json.decode_bytes<Vec<Model>>(raw.view_of())
+    let .Some(models) = models_opt else { return .None }
+    if models.is_empty() {
+        return .None
+    }
+    .Some(scores_from_models(models))
+}
+
+/// The server does not tell whether something has changed, so only the age counts.
+priv fn is_recent(c: Client) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let st_opt: Option<std.sys.Stat> = try std.sys.Fs.stat(copy_path(c))
+    let .Some(st) = st_opt else { return false }
+    let now = std.sys.Clock.wall()
+    let age = std.time.between(st.modified, now)
+    // A time in the future is not recent.
+    age.ns >= 0 && age.ns < c.max_age.ns
+}
+
+priv fn fetch(c: Client) -> Scores needs { http.Client, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let timeout_ms: u64 = if c.timeout.ns <= 0 { 1u64 } else { (c.timeout.ns / 1_000_000).to_u64() }
+    let timeout_ms_eff: u64 = if timeout_ms == 0u64 { 1u64 } else { timeout_ms }
+    let req = http.ClientRequest.get(c.url)
+        .with_max_response_bytes(MAX_BYTES)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: timeout_ms_eff
+            headers_ms: timeout_ms_eff
+            total_ms: timeout_ms_eff
+            idle_ms: timeout_ms_eff
+        })
+    req = try {
+        req.with_header("Accept-Encoding", "gzip")?
+    } catch {
+        _ => fail Error.Http { message: "invalid Accept-Encoding header" }
+    }
+    let resp = try {
+        http.Client.execute(req)?
+    } catch {
+        e => fail Error.Http { message: e.describe() }
+    }
+    if resp.status != 200u16 {
+        fail Error.Status { status: resp.status }
+    }
+    let body: Vec<u8> = decode_body(resp)?
+    let scores = Scores.from_json_bytes(body.view_of())?
+    // Without a copy it works too, only slower the next time.
+    let _ = keep_cache(c, scores)
+    scores
+}
+
+priv fn decode_body(resp: http.ClientResponse) -> Vec<u8> fails { Error } {
+    let enc = resp.header("content-encoding") ?? ""
+    if std.text.ascii_lower_str(enc).contains("gzip") {
+        try {
+            return std.compress.gzip.decompress(resp.bytes(), MAX_BYTES)?
+        } catch {
+            e => fail Error.Http { message: "gzip decode failed: ${gzip_error_str(e)}" }
+        }
+    }
+    resp.bytes().to_vec()
+}
+
+priv fn gzip_error_str(e: std.compress.gzip.Error) -> str {
+    match e {
+        .BadMagic => "bad gzip magic"
+        .Corrupt => "corrupt gzip stream"
+        .Truncated => "truncated gzip stream"
+        .ChecksumMismatch => "gzip checksum mismatch"
+        .OutputTooLarge => "gzip output too large"
+    }
+}
+
+priv fn keep_cache(c: Client, scores: Scores) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        std.sys.Fs.make_dir_all(c.cache_dir)?
+        let encoded = std.json.encode(scores.models())
+        let path = copy_path(c)
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(encoded))?
+        let now = std.sys.Clock.wall()
+        std.sys.Fs.set_times(path, .Omit, .At { value: now })?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}

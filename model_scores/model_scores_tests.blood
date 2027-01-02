@@ -1,0 +1,589 @@
+namespace model_scores.tests
+
+priv fn models_json() -> str {
+    r#"{
+  "data": [
+    {
+      "id": "anthropic/claude-opus-5.6",
+      "canonical_slug": "anthropic/claude-opus-5.6-20261221",
+      "name": "Anthropic: Claude Opus 5.6",
+      "benchmarks": {
+        "design_arena": [
+          {
+            "arena": "models",
+            "category": "3d",
+            "elo": 1521,
+            "win_rate": 70,
+            "rank": 2
+          }
+        ],
+        "artificial_analysis": {
+          "intelligence_index": 65,
+          "coding_index": null,
+          "agentic_index": null,
+          "finance_and_accounting_index": 70,
+          "strategy_and_ops_index": 74,
+          "legal_index": 69,
+          "healthcare_and_medical_index": 70,
+          "engineering_index": 70,
+          "economics_index": 69,
+          "cyber_index": null,
+          "openness_index": 11,
+          "multilingual_index": null,
+          "decision_index": null,
+          "coding_agent_index": 60
+        }
+      }
+    },
+    {
+      "id": "anthropic/claude-opus-5.6:batch",
+      "canonical_slug": "anthropic/claude-opus-5.6-20261221",
+      "name": "Anthropic: Claude Opus 5.6 (batch)",
+      "benchmarks": {
+        "design_arena": [
+          { "arena": "models", "category": "3d", "elo": 1521 }
+        ],
+        "artificial_analysis": {
+          "intelligence_index": 65,
+          "coding_agent_index": 60
+        }
+      }
+    },
+    {
+      "id": "anthropic/claude-opus-5.5",
+      "canonical_slug": "anthropic/claude-opus-5.5-20260921",
+      "name": "Anthropic: Claude Opus 5.5",
+      "benchmarks": {
+        "design_arena": [
+          { "arena": "models", "category": "3d", "elo": 1422 },
+          { "arena": "agents", "category": "androidnative", "elo": 1370 }
+        ],
+        "artificial_analysis": {
+          "intelligence_index": 55,
+          "cyber_index": 29,
+          "coding_agent_index": 58
+        }
+      }
+    },
+    {
+      "id": "anthropic/claude-opus-5",
+      "canonical_slug": "anthropic/claude-opus-5-20260723",
+      "name": "Anthropic: Claude Opus 5",
+      "benchmarks": {
+        "design_arena": [
+          { "arena": "agents", "category": "agenticgamedev", "elo": 1217 }
+        ]
+      }
+    },
+    {
+      "id": "openai/gpt-6.1-terra",
+      "canonical_slug": "openai/gpt-6.1-terra-20261026",
+      "name": "OpenAI: GPT-6.1 Terra",
+      "benchmarks": {
+        "design_arena": [],
+        "artificial_analysis": {
+          "intelligence_index": 47,
+          "coding_agent_index": 49
+        }
+      }
+    },
+    {
+      "id": "openai/gpt-6.1-terra-pro",
+      "canonical_slug": "openai/gpt-6.1-terra-pro-20261026",
+      "name": "OpenAI: GPT-6.1 Terra Pro"
+    },
+    {
+      "id": "openai/gpt-6.1-sol",
+      "canonical_slug": "openai/gpt-6.1-sol-20260929",
+      "name": "OpenAI: GPT-6.1 Sol",
+      "benchmarks": {
+        "design_arena": [
+          { "arena": "agents", "category": "androidnative", "elo": 1178 }
+        ],
+        "artificial_analysis": {
+          "intelligence_index": null,
+          "engineering_index": 54,
+          "coding_agent_index": 52
+        }
+      }
+    },
+    {
+      "id": "openai/gpt-6.3-astra",
+      "canonical_slug": "openai/gpt-6.3-astra-20261211",
+      "name": "OpenAI: GPT-6.3 Astra",
+      "benchmarks": {
+        "design_arena": [
+          { "arena": "agents", "category": "androidnative", "elo": 1394 }
+        ],
+        "artificial_analysis": {
+          "intelligence_index": 61,
+          "coding_agent_index": 55
+        }
+      }
+    },
+    {
+      "id": "openai/gpt-5.6-sol",
+      "canonical_slug": "openai/gpt-5.6-sol-20260709",
+      "name": "OpenAI: GPT-5.6 Sol"
+    },
+    {
+      "id": "moonshotai/kimi-k3.2-flash",
+      "canonical_slug": "moonshotai/kimi-k3.2-flash-20261221",
+      "name": "MoonshotAI: Kimi K3.2 Flash",
+      "benchmarks": {
+        "design_arena": [],
+        "artificial_analysis": {
+          "intelligence_index": 44,
+          "coding_agent_index": null
+        }
+      }
+    },
+    {
+      "id": "z-ai/glm-5.3",
+      "canonical_slug": "z-ai/glm-5.3-20260816",
+      "name": "Z.ai: GLM 5.3",
+      "benchmarks": {
+        "design_arena": [
+          { "arena": "agents", "category": "fullstack", "elo": 1412 }
+        ],
+        "artificial_analysis": {
+          "engineering_index": 34,
+          "cyber_index": 36,
+          "openness_index": 33,
+          "coding_agent_index": 40
+        }
+      }
+    },
+    {
+      "id": "z-ai/glm-5.3:tee",
+      "canonical_slug": "z-ai/glm-5.3-20260816",
+      "name": "Z.ai: GLM 5.3 (TEE)",
+      "benchmarks": {
+        "design_arena": [
+          { "arena": "agents", "category": "fullstack", "elo": 1412 }
+        ],
+        "artificial_analysis": {
+          "coding_agent_index": 40
+        }
+      }
+    },
+    {
+      "id": "mistralai/mistral-large-4-0",
+      "canonical_slug": "mistralai/mistral-large-4-0-20261006",
+      "name": "Mistral: Mistral Large 4",
+      "benchmarks": {
+        "design_arena": [
+          { "arena": "models", "category": "3d", "elo": 1235 }
+        ],
+        "artificial_analysis": {
+          "intelligence_index": 24,
+          "coding_agent_index": 41
+        }
+      }
+    },
+    {
+      "id": "~anthropic/claude-opus-latest",
+      "canonical_slug": "~anthropic/claude-opus-latest",
+      "name": "Anthropic: Claude Opus Latest"
+    },
+    {
+      "id": "one/twin-1",
+      "name": "One: Twin 1",
+      "benchmarks": {
+        "artificial_analysis": { "intelligence_index": 1.5 }
+      }
+    },
+    {
+      "id": "two/twin-1",
+      "name": "Two: Twin 1",
+      "benchmarks": {
+        "artificial_analysis": { "intelligence_index": 2 }
+      }
+    },
+    {
+      "id": "odd/scores",
+      "name": "Odd scores",
+      "benchmarks": {
+        "artificial_analysis": {
+          "intelligence_index": "high",
+          "coding_agent_index": 7
+        },
+        "design_arena": [
+          { "arena": "models", "category": "website" },
+          { "category": "3d", "elo": 1200 },
+          "no result",
+          { "arena": "new", "category": "smell", "elo": 1200.5 }
+        ]
+      }
+    },
+    {
+      "id": "odd/benchmarks",
+      "benchmarks": "none"
+    },
+    {
+      "name": "No ID"
+    },
+    "no model"
+  ]
+}"#
+}
+
+priv fn load_sample() -> model_scores.Scores fails { model_scores.Error } {
+    model_scores.Scores.from_json(models_json())?
+}
+
+priv fn id_of(m: Option<model_scores.Model>) -> Option<str> {
+    match m {
+        .Some(v) => .Some(v.id.clone())
+        .None => .None
+    }
+}
+
+priv fn pad3(n: u64) -> str {
+    if n < 10 { "00$n" } else if n < 100 { "0$n" } else { "$n" }
+}
+
+priv fn sorted_scores(ids: [str], without: u64) -> model_scores.Scores fails { model_scores.Error } {
+    let entries: Vec<str> = []
+    for raw_id in ids {
+        let slug = match try raw_id.find(":") {
+            .Ok(i) => raw_id[0..i].clone()
+            .Err(_) => raw_id.clone()
+        }
+        entries.push("{\"id\": \"$raw_id\", \"canonical_slug\": \"$slug\"}")
+    }
+    for n in 0..without {
+        let wid = if n == 0 {
+            "none/model-mini:batch"
+        } else if n == 1 {
+            "none/model:batch"
+        } else {
+            "none/other-${pad3(n)}"
+        }
+        let slug = match try wid.find(":") {
+            .Ok(i) => wid[0..i].clone()
+            .Err(_) => wid.clone()
+        }
+        entries.push("{\"id\": \"$wid\", \"canonical_slug\": \"$slug\"}")
+    }
+    let body = "{\"data\": [${std.text.join(entries, ",")}]}"
+    model_scores.Scores.from_json(body)?
+}
+
+const BY_SPEED: [str; 7] = [
+    "z-ai/glm-5.3:tee"
+    "openai/gpt-6.3-astra"
+    "~anthropic/claude-opus-latest"
+    "z-ai/glm-5.3"
+    "openai/gpt-5.6-sol"
+    "anthropic/claude-opus-5.6"
+    "anthropic/claude-opus-5"
+]
+
+test "reads the two main scores and helper accessors" {
+    let scores = load_sample()?
+    let .Some(opus) = scores.find("anthropic/claude-opus-5.6") else { assert false; return }
+    assert opus.coding_agent() == .Some(60.0) && opus.intelligence() == .Some(65.0)
+    assert opus.index("legal") == .Some(69.0) && opus.index("openness").is_none()
+    assert opus.elo_in("models", "3d") == .Some(1521.0)
+    assert opus.design_arena("3d") == .Some(1521.0) && opus.design_arena("models/3d") == .Some(1521.0)
+    assert opus.speed().is_none()
+    assert opus.measure("coding_agent") == .Some(60.0) && opus.measure("3d") == .Some(1521.0) && opus.measure("speed").is_none()
+
+    let .Some(sol) = scores.find("openai/gpt-6.1-sol") else { assert false; return }
+    assert sol.coding_agent() == .Some(52.0) && sol.intelligence().is_none()
+
+    let .Some(kimi) = scores.find("moonshotai/kimi-k3.2-flash") else { assert false; return }
+    assert kimi.coding_agent().is_none() && kimi.intelligence() == .Some(44.0)
+
+    let .Some(twin) = scores.find("one/twin-1") else { assert false; return }
+    assert twin.coding_agent().is_none() && twin.intelligence() == .Some(1.5)
+
+    let .Some(opus5) = scores.find("anthropic/claude-opus-5") else { assert false; return }
+    assert opus5.coding_agent().is_none() && opus5.intelligence().is_none()
+}
+
+test "reads all artificial analysis indexes and design arena elo in sorted order" {
+    let scores = load_sample()?
+    let .Some(opus) = scores.find("anthropic/claude-opus-5.6") else { assert false; return }
+    let expected: Vec<(str, f64)> = [
+        ("coding_agent", 60.0)
+        ("economics", 69.0)
+        ("engineering", 70.0)
+        ("finance_and_accounting", 70.0)
+        ("healthcare_and_medical", 70.0)
+        ("intelligence", 65.0)
+        ("legal", 69.0)
+        ("strategy_and_ops", 74.0)
+    ]
+    assert opus.indexes.entries() == expected
+    assert opus.elo_in("models", "3d") == .Some(1521.0)
+    assert opus.faster_than_percent.is_none()
+
+    let .Some(older) = scores.find("anthropic/claude-opus-5.5") else { assert false; return }
+    assert older.elo_in("models", "3d") == .Some(1422.0)
+    assert older.elo_in("agents", "androidnative") == .Some(1370.0)
+    assert older.design_arena("androidnative") == .Some(1370.0)
+    assert older.design_arena("agents/androidnative") == .Some(1370.0)
+}
+
+test "unknown shapes do not break parsing and invalid lists fail" {
+    let scores = load_sample()?
+    let .Some(odd) = scores.find("odd/scores") else { assert false; return }
+    assert odd.coding_agent() == .Some(7.0) && odd.intelligence().is_none()
+    assert odd.elo.keys() == ["new"]
+    assert odd.elo_in("new", "smell") == .Some(1200.5)
+    assert odd.design_arena("smell") == .Some(1200.5)
+    assert scores.find("odd/benchmarks").is_some()
+
+    let bad_inputs: [str; 5] = ["[]", "{}", "{\"data\":[]}", "{\"data\":[1]}", "<html>"]
+    for bad in bad_inputs {
+        assert (try model_scores.Scores.from_json(bad)).is_err()
+    }
+}
+
+test "find matches IDs with normalized separators, case, and gateway prefixes" {
+    let scores = load_sample()?
+    let want: Option<str> = .Some("anthropic/claude-opus-5.6")
+    let ways: [str; 5] = [
+        "claude-opus-5-6"
+        "claude-opus-5.6"
+        "anthropic/claude-opus-5-6"
+        "openrouter/anthropic/claude-opus-5.6"
+        "gateway/Claude-Opus-5.6"
+    ]
+    for way in ways {
+        assert id_of(scores.find(way)) == want
+    }
+    assert id_of(scores.find("GLM-5.3:tee")) == .Some("z-ai/glm-5.3:tee")
+}
+
+test "find never matches a partial ID" {
+    let scores = load_sample()?
+    assert id_of(scores.find("gpt-6.1-terra")) == .Some("openai/gpt-6.1-terra")
+    let .Some(pro) = scores.find("gpt-6.1-terra-pro") else { assert false; return }
+    assert pro.indexes.is_empty() && pro.elo.is_empty()
+    let others: [str; 9] = [
+        "gpt-6.1"
+        "gpt-6.1-terra-healthcare"
+        "gpt-6.1-terra-20261026"
+        "gpt-6.1-terra/high"
+        "gpt-6.1-terra:8b"
+        "claude-opus-5-6[1m]"
+        "terra"
+        "openai/"
+        ""
+    ]
+    for other in others {
+        assert scores.find(other).is_none()
+    }
+}
+
+test "ambiguous bare IDs and names require their maker" {
+    let scores = load_sample()?
+    assert scores.find("twin-1").is_none()
+    assert scores.find("three/twin-1").is_none()
+    assert id_of(scores.find("gateway/two/twin-1")) == .Some("two/twin-1")
+    assert scores.find_by_name("Twin 1").is_none()
+    assert id_of(scores.find_by_name("Two: Twin 1")) == .Some("two/twin-1")
+}
+
+test "find_by_name rejects names missing part of the version or prefix" {
+    let list = "{\"data\": [{\"id\": \"google/gemini-1.5-flash-8b\", \"name\": \"Google: Gemini 1.5 Flash 8B\"}, {\"id\": \"deepseek/r1-distill-qwen-32b\", \"name\": \"DeepSeek: R1 Distill Qwen 32B\"}]}"
+    let scores = model_scores.Scores.from_json(list)?
+    let bad: [str; 3] = ["Flash 8B", "Qwen 32B", "Distill Qwen 32B"]
+    for name in bad {
+        assert scores.find_by_name(name).is_none()
+    }
+}
+
+test "find_by_name allows omitting the family word when a version is present" {
+    let scores = load_sample()?
+    assert id_of(scores.find_by_name("Opus 5.6")) == .Some("anthropic/claude-opus-5.6")
+    assert id_of(scores.find_by_name("Claude Opus 5.6")) == .Some("anthropic/claude-opus-5.6")
+    assert id_of(scores.find_by_name("Anthropic: Claude Opus 5.6")) == .Some("anthropic/claude-opus-5.6")
+    assert id_of(scores.find_by_name("GPT-6.1 Terra")) == .Some("openai/gpt-6.1-terra")
+    assert id_of(scores.find_by_name("Mistral Large 4")) == .Some("mistralai/mistral-large-4-0")
+    assert id_of(scores.find_by_name("Opus 5")) == .Some("anthropic/claude-opus-5")
+    let none_cases: [str; 7] = [
+        "pus 5.6"
+        "5.6"
+        "6 Sol"
+        "Flash"
+        "Opus"
+        "Opus 5.6 (1M context)"
+        ""
+    ]
+    for name in none_cases {
+        assert scores.find_by_name(name).is_none()
+    }
+}
+
+test "throughput-sorted order determines speed percentiles" {
+    let scores = sorted_scores(BY_SPEED, 20)?
+    let got: Vec<(str, u8)> = []
+    for m in scores.models() {
+        if m.faster_than_percent is .Some(pct) {
+            got.push((m.id.clone(), pct))
+        }
+    }
+    let expected: Vec<(str, u8)> = [
+        ("openai/gpt-6.3-astra", 100u8)
+        ("z-ai/glm-5.3", 66u8)
+        ("openai/gpt-5.6-sol", 33u8)
+        ("anthropic/claude-opus-5.6", 0u8)
+    ]
+    assert got == expected
+    let .Some(astra) = scores.find("openai/gpt-6.3-astra") else { assert false; return }
+    assert astra.speed() == .Some(100u8) && astra.measure("speed") == .Some(100.0)
+}
+
+test "unsorted or all-unmeasured lists leave speed unset" {
+    let s0 = sorted_scores(BY_SPEED, 0)?
+    for m in s0.models() { assert m.faster_than_percent.is_none() }
+    let s9 = sorted_scores(BY_SPEED, 9)?
+    for m in s9.models() { assert m.faster_than_percent.is_none() }
+    let empty_ids: Vec<str> = []
+    let s30 = sorted_scores(empty_ids, 30)?
+    for m in s30.models() { assert m.faster_than_percent.is_none() }
+}
+
+priv fn models_json_with_tail() -> str {
+    let tail_items: Vec<str> = []
+    for n in 0..20 {
+        tail_items.push(",{\"id\": \"without/${pad3(n)}\"}")
+    }
+    let base = models_json().trim_end()
+    let prefix = std.text.strip_suffix(base, "]\n}") ?? base
+    "${prefix.trim_end()}${std.text.join(tail_items, "")}]}"
+}
+
+test "Client.load decompresses gzip, caches daily, and falls back offline" {
+    provide {
+        std.sys.MemFs()
+        std.sys.Clock.Fixed
+        http.Client.Stub(http.ClientStubConfig.empty())
+    } {
+        let payload = models_json_with_tail()
+        let gz = std.compress.gzip.compress(std.bytes.of_str(payload))
+        let h_gz = http.ClientHeaders.new()
+        h_gz.set("Content-Encoding", "gzip")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Any, 200u16, move h_gz, move gz))
+
+        let client = model_scores.Client.new("/cache/made")
+            .with_url("https://openrouter.ai/api/v1/models")
+            .with_timeout(std.time.seconds(5))
+        let first = client.load()?
+        let .Some(opus) = first.find("claude-opus-5-6") else { assert false; return }
+        assert opus.coding_agent() == .Some(60.0) && opus.faster_than_percent.is_some()
+        assert !first.is_outdated()
+        assert http.ClientStubCtrl.request_count() == 1
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs[0].headers.get("Accept-Encoding") == .Some("gzip")
+
+        // Recent: served from disk cache with zero HTTP calls and identical models.
+        let copy = client.load()?
+        assert http.ClientStubCtrl.request_count() == 1
+        assert !copy.is_outdated()
+        assert copy.models() == first.models()
+
+        // Expired: refetches plain JSON too.
+        let old = client.with_max_age(std.time.seconds(0))
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.add_route(http.StubRoute.text(.Get, .Any, 200u16, payload))
+        let fresh = old.load()?
+        assert !fresh.is_outdated() && http.ClientStubCtrl.request_count() == 2
+
+        // HTTP 500 fallback to cached copy marked outdated.
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.add_route(http.StubRoute.text(.Get, .Any, 500u16, ""))
+        let fallback_500 = old.load()?
+        assert fallback_500.is_outdated() && fallback_500.models() == first.models()
+
+        // Network error fallback to cached copy marked outdated.
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.add_route(http.StubRoute.err(.Get, .Any, .Connect { detail: "offline" }))
+        let fallback_net = old.load()?
+        assert fallback_net.is_outdated() && fallback_net.models() == first.models()
+    }
+}
+
+test "Client.load respects 24h TTL with advancing clock" {
+    provide {
+        std.sys.MemFs()
+        std.sys.Clock.Test
+        http.Client.Stub(http.ClientStubConfig.empty())
+    } {
+        std.sys.Clock.Test.advance(std.time.seconds(1_000_000))
+        http.ClientStubCtrl.add_route(http.StubRoute.text(.Get, .Any, 200u16, models_json()))
+        let client = model_scores.Client.new("/cache").with_url("https://openrouter.ai/api/v1/models")
+        let _ = client.load()?
+        assert http.ClientStubCtrl.request_count() == 1
+
+        std.sys.Clock.Test.advance(std.time.seconds(23 * 3600))
+        let _ = client.load()?
+        assert http.ClientStubCtrl.request_count() == 1
+
+        std.sys.Clock.Test.advance(std.time.seconds(2 * 3600))
+        let _ = client.load()?
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}
+
+test "Client.load replaces broken cache files cleanly" {
+    let broken_cases: [str; 4] = ["", "[{\"id\":", "{\"data\":[]}", "[]"]
+    for broken in broken_cases {
+        provide {
+            std.sys.MemFs()
+            std.sys.Clock.Fixed
+            http.Client.Stub(http.ClientStubConfig.empty())
+        } {
+            std.sys.Fs.make_dir_all("/cache")?
+            std.sys.write_text("/cache/model-benchmarks.json", broken)?
+            http.ClientStubCtrl.add_route(http.StubRoute.text(.Get, .Any, 200u16, models_json()))
+            let client = model_scores.Client.new("/cache").with_url("https://openrouter.ai/api/v1/models")
+            let s1 = client.load()?
+            assert s1.find("claude-opus-5-6").is_some()
+            let s2 = client.load()?
+            assert s2.find("claude-opus-5-6").is_some()
+            assert http.ClientStubCtrl.request_count() == 1
+            let entries = std.sys.Fs.list("/cache")?
+            assert entries.len() == 1
+        }
+    }
+}
+
+test "Client.load without cache reports status, json, http, and bad gzip errors" {
+    provide {
+        std.sys.MemFs()
+        std.sys.Clock.Fixed
+        http.Client.Stub(http.ClientStubConfig.empty())
+    } {
+        let client = model_scores.Client.new("/made").with_url("https://openrouter.ai/api/v1/models")
+
+        http.ClientStubCtrl.add_route(http.StubRoute.text(.Get, .Any, 500u16, ""))
+        let r500: Result<model_scores.Scores, model_scores.Error> = try client.load()
+        assert r500.err() == .Some(.Status { status: 500u16 })
+        assert model_scores.Error.Status { status: 500u16 }.describe().contains("HTTP 500")
+        assert std.text.show(model_scores.Error.Json { message: "empty" }).contains("empty")
+
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.add_route(http.StubRoute.text(.Get, .Any, 200u16, "{\"error\": \"no\"}"))
+        let rjson: Result<model_scores.Scores, model_scores.Error> = try client.load()
+        assert rjson.err() is .Some(.Json { .. })
+
+        http.ClientStubCtrl.clear_routes()
+        let h_bad = http.ClientHeaders.new()
+        h_bad.set("Content-Encoding", "gzip")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Any, 200u16, move h_bad, std.bytes.of_str("not-gzip")))
+        let rgz: Result<model_scores.Scores, model_scores.Error> = try client.load()
+        assert rgz.err() is .Some(.Http { .. })
+
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.add_route(http.StubRoute.err(.Get, .Any, .Connect { detail: "down" }))
+        let rhttp: Result<model_scores.Scores, model_scores.Error> = try client.load()
+        assert rhttp.err() is .Some(.Http { .. })
+
+        assert !std.sys.Fs.exists("/made")?
+    }
+}

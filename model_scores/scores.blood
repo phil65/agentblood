@@ -1,0 +1,487 @@
+/// AI model benchmark scores: Artificial Analysis indexes, Design Arena Elo, and speed rankings.
+namespace model_scores
+
+/// A model in OpenRouter's list, also if nothing else is known of it.
+@derive(std.Eq, std.Json)
+pub struct Model {
+    /// What OpenRouter calls it, for example `anthropic/claude-opus-5.6`.
+    pub id: str
+    /// Display name for people, for example `Anthropic: Claude Opus 5.6`.
+    pub name: str = ""
+    /// Artificial Analysis indexes by name (excluding `openness`), sorted by name.
+    pub indexes: std.OrderedMap<str, f64> = std.OrderedMap.new()
+    /// Design Arena Elo by arena (`models` or `agents`) and category (for example `website`).
+    pub elo: std.OrderedMap<str, std.OrderedMap<str, f64>> = std.OrderedMap.new()
+    /// How many percent of other models OpenRouter's providers serve with fewer tokens per second.
+    /// `.None`: not measured, or a variant (`:free`).
+    pub faster_than_percent: Option<u8> = .None
+}
+
+/// The Coding Agent Index: how well it does the work of a coding agent.
+pub fn Model.coding_agent(m: Model) -> Option<f64> {
+    m.indexes.get_cloned("coding_agent")
+}
+
+/// The Intelligence Index, over many kinds of tasks.
+pub fn Model.intelligence(m: Model) -> Option<f64> {
+    m.indexes.get_cloned("intelligence")
+}
+
+/// An Artificial Analysis index by name (without the `_index` suffix), such as `"legal"`.
+pub fn Model.index(m: Model, name: str) -> Option<f64> {
+    m.indexes.get_cloned(name)
+}
+
+/// Design Arena Elo for an explicit `arena` (such as `"models"` or `"agents"`) and `category`.
+pub fn Model.elo_in(m: Model, arena: str, category: str) -> Option<f64> {
+    let .Some(cats) = m.elo.get_view(arena) else { return .None }
+    cats.get_cloned(category)
+}
+
+/// Design Arena Elo for `category` (either `"arena/category"` or a bare category name, checking
+/// `"models"`, then `"agents"`, then any remaining arena).
+pub fn Model.design_arena(m: Model, category: str) -> Option<f64> {
+    if split_once(category, "/") is .Some((arena, cat)) {
+        return m.elo_in(arena, cat)
+    }
+    if m.elo_in("models", category) is .Some(v) { return .Some(v) }
+    if m.elo_in("agents", category) is .Some(v) { return .Some(v) }
+    for i in 0..m.elo.len() {
+        let .Some(cats) = m.elo.value_view_at(i) else { continue }
+        if cats.get_cloned(category) is .Some(v) { return .Some(v) }
+    }
+    .None
+}
+
+/// How many percent of other measured models this model is faster than.
+pub fn Model.speed(m: Model) -> Option<u8> {
+    m.faster_than_percent
+}
+
+/// Any named score on this model: `"speed"` / `"faster_than_percent"`, an Artificial Analysis
+/// index name, or a Design Arena category (`"3d"` or `"agents/androidnative"`).
+pub fn Model.measure(m: Model, name: str) -> Option<f64> {
+    if name == "speed" || name == "faster_than_percent" {
+        let .Some(p) = m.faster_than_percent else { return .None }
+        return .Some(p.to_f64())
+    }
+    if m.index(name) is .Some(v) { return .Some(v) }
+    m.design_arena(name)
+}
+
+priv struct Entry {
+    priv model: Model
+    /// ID and name in the normalized form in which they are compared.
+    priv id: str
+    priv name: str
+}
+
+/// The models OpenRouter lists, with what is known of them.
+pub struct Scores {
+    priv entries: Vec<Entry> = []
+    priv outdated: bool = false
+}
+
+/// Parses `https://openrouter.ai/api/v1/models` from a UTF-8 string.
+pub fn Scores.from_json(text: str) -> Scores fails { Error } {
+    Scores.from_json_bytes(std.bytes.of_str(text))?
+}
+
+/// Parses `https://openrouter.ai/api/v1/models` from raw UTF-8 JSON bytes.
+/// Entries without an ID are skipped, unknown score shapes are ignored, and an empty list fails.
+pub fn Scores.from_json_bytes(bytes: [u8]) -> Scores fails { Error } {
+    let cur = std.json.Cursor.new(bytes)
+    let models: Vec<Model> = []
+    let slugs: Vec<str> = []
+    let saw_data: bool = false
+    try {
+        while cur.next_field()? is .Some(field) {
+            let key = field.key_str()?
+            if key == "data" {
+                saw_data = true
+                let arr = field.value
+                while arr.next_elem()? is .Some(elem) {
+                    if read_model(elem) is .Some((model, slug)) {
+                        models.push(move model)
+                        slugs.push(move slug)
+                    }
+                }
+            }
+        }
+    } catch {
+        e => fail Error.Json { message: e.format() }
+    }
+    if !cur.at_end() {
+        fail Error.Json { message: "trailing data after scores JSON" }
+    }
+    if !saw_data {
+        fail Error.Json { message: "missing data field" }
+    }
+    if models.is_empty() {
+        fail Error.Json { message: "no models" }
+    }
+    set_speeds(mut models, slugs)
+    scores_from_models(models)
+}
+
+priv fn scores_from_models(models: Vec<Model>) -> Scores {
+    let entries: Vec<Entry> = Vec.with_capacity(models.len())
+    for m in models {
+        let short_name = match split_once(m.name, ": ") {
+            .Some((_, rest)) => rest
+            .None => m.name.clone()
+        }
+        let cid = comparable(m.id)
+        let cname = comparable(short_name)
+        entries.push(Entry { model: m.clone(), id: move cid, name: move cname })
+    }
+    Scores { entries, outdated: false }
+}
+
+/// Whether this is an old copy, because the server could not be asked for a newer one.
+pub fn Scores.is_outdated(s: Scores) -> bool {
+    s.outdated
+}
+
+/// Every model, including those without scores.
+pub fn Scores.models(s: Scores) -> Vec<Model> {
+    let out: Vec<Model> = Vec.with_capacity(s.entries.len())
+    for e in s.entries {
+        out.push(e.model.clone())
+    }
+    out
+}
+
+/// The model called `id`, by anyone: `claude-opus-5-6` and
+/// `openrouter/anthropic/claude-opus-5.6` both match `anthropic/claude-opus-5.6`.
+/// Only the whole name counts, and `.None` is returned if several makers have a model of that name.
+pub fn Scores.find(s: Scores, id: str) -> Option<Model> {
+    let target = comparable(id)
+    let with_maker = find_only(s, |entry| {
+        let before: Option<str> = try std.text.strip_suffix(target, entry.id)
+        match before {
+            .Some(prefix) => prefix.is_empty() || prefix.ends_with("/")
+            .None => false
+        }
+    })
+    if with_maker is .Some(m) {
+        return .Some(m)
+    }
+    let target_last = last(target)
+    find_only(s, |entry| last(entry.id) == target_last)
+}
+
+/// The model people call `name`, with or without its maker (`"Anthropic: Claude Opus 5.6"`).
+/// The first word can be missing if the rest has a version (`"Opus 5.6"` matches
+/// `"Claude Opus 5.6"`, but `"Opus"` does not). `.None` if the name fits several.
+pub fn Scores.find_by_name(s: Scores, name: str) -> Option<Model> {
+    let target = comparable(name)
+    let whole = find_only(s, |entry| {
+        is_named(entry) && (entry.name == target || comparable(entry.model.name) == target)
+    })
+    if whole is .Some(_) {
+        return whole
+    }
+    // Without words, half a version would do: "6 Sol" is also the end of "GPT-5.6 Sol".
+    if !has_ascii_digit(target) || !starts_with_ascii_alpha(target) {
+        return .None
+    }
+    find_only(s, |entry| {
+        if !is_named(entry) { return false }
+        let before: Option<str> = try std.text.strip_suffix(entry.name, target)
+        match before {
+            .Some(prefix) => is_only_a_family(prefix)
+            .None => false
+        }
+    })
+}
+
+priv fn is_named(entry: Entry) -> bool {
+    !entry.id.contains(":") && !entry.name.is_empty()
+}
+
+/// The single model matching `fits`; `.None` if zero or multiple match.
+priv fn find_only(s: Scores, fits: Entry -> bool) -> Option<Model> {
+    let found: Option<Model> = .None
+    let count: u64 = 0
+    for entry in s.entries {
+        if fits(entry) {
+            count += 1
+            if count > 1 {
+                return .None
+            }
+            found = .Some(entry.model.clone())
+        }
+    }
+    found
+}
+
+/// Reads one model entry and its sort slug (canonical slug + optional `:variant`).
+priv fn read_model(c: std.json.Cursor) -> Option<(Model, str)> {
+    let kind: Option<std.json.Kind> = try c.kind()
+    if !(kind is .Some(.Object)) {
+        return .None
+    }
+    let cur = c
+    let id: Option<str> = .None
+    let name: str = ""
+    let canonical_slug: Option<str> = .None
+    let indexes: std.OrderedMap<str, f64> = std.OrderedMap.new()
+    let elo: std.OrderedMap<str, std.OrderedMap<str, f64>> = std.OrderedMap.new()
+    while true {
+        let next: Option<Option<std.json.Field>> = try cur.next_field()
+        let .Some(.Some(field)) = next else { break }
+        let key_opt: Option<str> = try field.key_str()
+        let .Some(key) = key_opt else { continue }
+        match key {
+            "id" => {
+                let s: Option<str> = try field.value.as_str()
+                id = s
+            }
+            "name" => {
+                let s: Option<str> = try field.value.as_str()
+                if s is .Some(v) { name = v }
+            }
+            "canonical_slug" => {
+                let s: Option<str> = try field.value.as_str()
+                canonical_slug = s
+            }
+            "benchmarks" => {
+                let (idx, el) = read_benchmarks(field.value)
+                indexes = idx
+                elo = el
+            }
+            _ => ()
+        }
+    }
+    let .Some(mid) = id else { return .None }
+    if last(mid).is_empty() {
+        return .None
+    }
+    let (base, variant) = split_variant(mid)
+    let slug_base = canonical_slug ?? base
+    let full_slug = "$slug_base$variant"
+    let model = Model { id: mid, name, indexes, elo, faster_than_percent: .None }
+    .Some((model, full_slug))
+}
+
+priv fn read_benchmarks(c: std.json.Cursor) -> (std.OrderedMap<str, f64>, std.OrderedMap<str, std.OrderedMap<str, f64>>) {
+    let empty_idx: std.OrderedMap<str, f64> = std.OrderedMap.new()
+    let empty_elo: std.OrderedMap<str, std.OrderedMap<str, f64>> = std.OrderedMap.new()
+    let kind: Option<std.json.Kind> = try c.kind()
+    if !(kind is .Some(.Object)) {
+        return (empty_idx, empty_elo)
+    }
+    let cur = c
+    let indexes = empty_idx
+    let elo = empty_elo
+    while true {
+        let next: Option<Option<std.json.Field>> = try cur.next_field()
+        let .Some(.Some(field)) = next else { break }
+        let key_opt: Option<str> = try field.key_str()
+        let .Some(key) = key_opt else { continue }
+        match key {
+            "artificial_analysis" => indexes = read_artificial_analysis(field.value)
+            "design_arena" => elo = read_design_arena(field.value)
+            _ => ()
+        }
+    }
+    (indexes, elo)
+}
+
+priv fn read_artificial_analysis(c: std.json.Cursor) -> std.OrderedMap<str, f64> {
+    let out: std.OrderedMap<str, f64> = std.OrderedMap.new()
+    let kind: Option<std.json.Kind> = try c.kind()
+    if !(kind is .Some(.Object)) {
+        return out
+    }
+    let cur = c
+    let pairs: Vec<(str, f64)> = []
+    while true {
+        let next: Option<Option<std.json.Field>> = try cur.next_field()
+        let .Some(.Some(field)) = next else { break }
+        let key_opt: Option<str> = try field.key_str()
+        let .Some(key) = key_opt else { continue }
+        let stripped: Option<str> = try std.text.strip_suffix(key, "_index")
+        let .Some(name) = stripped else { continue }
+        if name == "openness" { continue }
+        let score: Option<f64> = try field.value.as_f64()
+        let .Some(val) = score else { continue }
+        pairs.push((move name, val))
+    }
+    pairs.sort_by(|a, b| std.text.cmp(a.0, b.0))
+    for pair in pairs {
+        out.insert(pair.0.clone(), pair.1)
+    }
+    out
+}
+
+priv fn read_design_arena(c: std.json.Cursor) -> std.OrderedMap<str, std.OrderedMap<str, f64>> {
+    let out: std.OrderedMap<str, std.OrderedMap<str, f64>> = std.OrderedMap.new()
+    let kind: Option<std.json.Kind> = try c.kind()
+    if !(kind is .Some(.Array)) {
+        return out
+    }
+    let cur = c
+    let raw: Vec<(str, str, f64)> = []
+    while true {
+        let next: Option<Option<std.json.Cursor>> = try cur.next_elem()
+        let .Some(.Some(elem)) = next else { break }
+        let ekind: Option<std.json.Kind> = try elem.kind()
+        if !(ekind is .Some(.Object)) { continue }
+        let arena: Option<str> = .None
+        let category: Option<str> = .None
+        let score: Option<f64> = .None
+        let ecur = elem
+        while true {
+            let fnext: Option<Option<std.json.Field>> = try ecur.next_field()
+            let .Some(.Some(field)) = fnext else { break }
+            let key_opt: Option<str> = try field.key_str()
+            let .Some(key) = key_opt else { continue }
+            match key {
+                "arena" => arena = try field.value.as_str()
+                "category" => category = try field.value.as_str()
+                "elo" => score = try field.value.as_f64()
+                _ => ()
+            }
+        }
+        if arena is .Some(a) && category is .Some(cat) && score is .Some(v) {
+            raw.push((move a, move cat, v))
+        }
+    }
+    // Sort by (arena, category) for deterministic BTreeMap-equivalent ordering.
+    raw.sort_by(|a, b| {
+        let c1 = std.text.cmp(a.0, b.0)
+        if c1 is .Equal { std.text.cmp(a.1, b.1) } else { c1 }
+    })
+    for item in raw {
+        let a = item.0.clone()
+        let cat = item.1.clone()
+        let val = item.2
+        if out.get_cloned(a) is .Some(cats) {
+            cats.insert(move cat, val)
+            out.insert(move a, move cats)
+        } else {
+            let cats: std.OrderedMap<str, f64> = std.OrderedMap.new()
+            cats.insert(move cat, val)
+            out.insert(move a, move cats)
+        }
+    }
+    out
+}
+
+/// Models without a measurement are at the end of the list, sorted by their slugs.
+priv fn set_speeds(mut models: Vec<Model>, slugs: Vec<str>) {
+    // By chance, fewer than ten follow each other in sorted slug order.
+    let min_without: u64 = 20
+    let n = slugs.len()
+    if n < min_without {
+        return
+    }
+    let tail_pairs: u64 = 0
+    let i: u64 = n - 1
+    while i > 0 {
+        if !(std.text.cmp(slugs[i - 1], slugs[i]) is .Greater) {
+            tail_pairs += 1
+            i -= 1
+        } else {
+            break
+        }
+    }
+    let without = 1 + tail_pairs
+    if without < min_without || without >= n {
+        return
+    }
+    let measured_indices: Vec<u64> = []
+    let k: u64 = n - without
+    while k > 0 {
+        k -= 1
+        let mid = models[k].id
+        if !mid.contains(":") && !mid.starts_with("~") {
+            measured_indices.push(k)
+        }
+    }
+    let mcount = measured_indices.len()
+    if mcount == 0 {
+        return
+    }
+    let others: u64 = if mcount > 1 { mcount - 1 } else { 1 }
+    for slower in 0..mcount {
+        let idx = measured_indices[slower]
+        let pct = slower * 100 / others
+        if pct <= 255 {
+            models[idx].faster_than_percent = .Some(pct.to_u8())
+        }
+    }
+}
+
+/// What people leave out: `claude-` says nothing that "Opus 5.6" does not. But "Flash 8B" is not
+/// `gemini-1-5-flash-8b`, and "Qwen 32B" not `r1-distill-qwen-32b`.
+priv fn is_only_a_family(before: str) -> bool {
+    if before.is_empty() {
+        return true
+    }
+    let stripped: Option<str> = try std.text.strip_suffix(before, "-")
+    let .Some(word) = stripped else { return false }
+    for i in 0..word.len() {
+        if !std.text.is_ascii_alpha(word.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Some write `5.6`, others `5-6`; some `GPT-6 Sol`, others `gpt 6 sol`.
+priv fn comparable(text: str) -> str {
+    let trimmed = text.trim()
+    let b = std.text.Builder.with_capacity(trimmed.len())
+    for c in trimmed.chars() {
+        let u: u32 = c
+        if u == '.' || u == '_' || u == ' ' {
+            b.push_byte('-')
+        } else if u >= 'A' && u <= 'Z' {
+            b.push_byte((u + 32).to_u8())
+        } else {
+            b.push_char(c)
+        }
+    }
+    b.finish()
+}
+
+/// An ID without its maker and who serves it.
+priv fn last(id: str) -> str {
+    let idx: Option<u64> = try std.text.rfind(id, "/")
+    match idx {
+        .Some(i) => id[i + 1..id.len()].clone()
+        .None => id.clone()
+    }
+}
+
+priv fn split_once(s: str, sep: str) -> Option<(str, str)> {
+    let idx: Option<u64> = try s.find(sep)
+    let .Some(i) = idx else { return .None }
+    let after = i + sep.len()
+    .Some((s[0..i].clone(), s[after..s.len()].clone()))
+}
+
+priv fn split_variant(id: str) -> (str, str) {
+    let idx: Option<u64> = try id.find(":")
+    match idx {
+        .Some(i) => (id[0..i].clone(), id[i..id.len()].clone())
+        .None => (id.clone(), "")
+    }
+}
+
+priv fn has_ascii_digit(s: str) -> bool {
+    for i in 0..s.len() {
+        if std.text.is_ascii_digit(s.byte(i)) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn starts_with_ascii_alpha(s: str) -> bool {
+    if s.is_empty() { return false }
+    std.text.is_ascii_alpha(s.byte(0))
+}

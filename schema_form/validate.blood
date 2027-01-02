@@ -1,0 +1,750 @@
+/// Pure-Blood JSON Schema Draft 2020-12 validator for whole-value validation.
+namespace schema_form
+
+/// One schema validation failure against a JSON instance.
+priv struct ValidationError {
+    pub instance_path: str
+    pub message: str
+    /// Set when a `required` keyword fails, naming the missing property on the parent object.
+    pub missing_property: Option<str> = .None
+}
+
+/// Pre-validated JSON Schema with pre-compiled regular expressions.
+priv struct SchemaValidator {
+    pub root: std.json.Value
+    pub patterns: Map<str, regex.Matcher>
+}
+
+/// Compiles and pre-validates a JSON Schema.
+/// Returns `.None` when the schema is invalid (e.g. broken regex) or has unresolved/external `$ref`s.
+priv fn compile_validator(schema: std.json.Value) -> Option<SchemaValidator> {
+    let patterns: Map<str, regex.Matcher> = Map.new()
+    let visited: Set<str> = Set.new()
+    if !precheck_schema(schema, "", schema, mut patterns, mut visited) {
+        return .None
+    }
+    .Some(SchemaValidator { root: schema.clone(), patterns })
+}
+
+priv fn precheck_schema(
+    root: std.json.Value,
+    ptr: str,
+    schema: std.json.Value,
+    mut patterns: Map<str, regex.Matcher>,
+    mut visited: Set<str>,
+) -> bool {
+    if visited.contains(ptr) {
+        return true
+    }
+    let _ = visited.insert(ptr.clone())
+
+    match schema {
+        .Bool { .. } => return true
+        .Object { .. } => {}
+        .Null | .Number { .. } | .Str { .. } | .List { .. } => return false
+    }
+
+    if schema.get_view(r"$ref") is .Some(ref_val) {
+        let .Some(ref_str) = ref_val.as_str() else {
+            return false
+        }
+        let .Some((target_ptr, target_val)) = resolve_local_ref(root, ref_str) else {
+            return false
+        }
+        if !precheck_schema(root, target_ptr, target_val, mut patterns, mut visited) {
+            return false
+        }
+    }
+
+    if schema.get_view("pattern") is .Some(pat_val) {
+        let .Some(pat) = pat_val.as_str() else {
+            return false
+        }
+        if !compile_pattern(pat, mut patterns) {
+            return false
+        }
+    }
+
+    if schema.get_view("patternProperties") is .Some(pp_view) {
+        let pp = pp_view.to_owned()
+        match pp {
+            .Object { keys, values } => {
+                let n = std.num.min<u64>(keys.len(), values.len())
+                for i in 0..n {
+                    let pat = keys.get(i).clone()
+                    if !compile_pattern(pat, mut patterns) {
+                        return false
+                    }
+                    let sub_ptr = "$ptr/patternProperties/${escape_pointer(pat)}"
+                    if !precheck_schema(root, sub_ptr, values.get(i).clone(), mut patterns, mut visited) {
+                        return false
+                    }
+                }
+            }
+            .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => return false
+        }
+    }
+
+    if schema.get_view("properties") is .Some(props_view) {
+        let props = props_view.to_owned()
+        if props is .Object { keys, values } {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let k = keys.get(i).clone()
+                let sub_ptr = "$ptr/properties/${escape_pointer(k)}"
+                if !precheck_schema(root, sub_ptr, values.get(i).clone(), mut patterns, mut visited) {
+                    return false
+                }
+            }
+        }
+    }
+
+    for key in ["items", "additionalProperties", "contains", "propertyNames", "not", "if", "then", "else"] {
+        if schema.get_view(key) is .Some(sub) {
+            if !precheck_schema(root, "$ptr/$key", sub.to_owned(), mut patterns, mut visited) {
+                return false
+            }
+        }
+    }
+
+    for key in ["allOf", "anyOf", "oneOf", "prefixItems"] {
+        if schema.get_view(key) is .Some(arr_view) {
+            let arr = arr_view.to_owned()
+            if arr is .List { items } {
+                for i in 0..items.len() {
+                    if !precheck_schema(root, "$ptr/$key/$i", items.get(i).clone(), mut patterns, mut visited) {
+                        return false
+                    }
+                }
+            }
+        }
+    }
+
+    true
+}
+
+priv fn compile_pattern(pat: str, mut patterns: Map<str, regex.Matcher>) -> bool {
+    if patterns.contains(pat) {
+        return true
+    }
+    let compiled: Option<regex.Matcher> = try {
+        .Some(regex.Matcher.compile(pat, regex.CompileOptions { budget: .Runtime })?)
+    } catch {
+        regex.Refused { .. } => .None
+    }
+    match move compiled {
+        .Some(m) => {
+            patterns.insert(pat.clone(), move m)
+            true
+        }
+        .None => false
+    }
+}
+
+/// Validates `value` against the compiled schema, returning all validation errors.
+priv fn validate_value(v: SchemaValidator, value: std.json.Value) -> Vec<ValidationError> {
+    let errors: Vec<ValidationError> = Vec.new()
+    let active: Vec<str> = Vec.new()
+    validate_node(v, "", v.root, "", value, mut active, mut errors)
+    errors
+}
+
+priv fn validate_node(
+    v: SchemaValidator,
+    schema_ptr: str,
+    schema: std.json.Value,
+    instance_path: str,
+    value: std.json.Value,
+    mut active: Vec<str>,
+    mut errors: Vec<ValidationError>,
+) {
+    let guard_key = "$schema_ptr\u{0000}$instance_path"
+    if active.contains(guard_key) {
+        return
+    }
+    active.push(guard_key)
+    let depth = active.len() - 1
+
+    validate_inner(v, schema_ptr, schema, instance_path, value, mut active, mut errors)
+
+    while active.len() > depth {
+        let _ = (try active.pop()).ok()
+    }
+}
+
+priv fn validate_inner(
+    v: SchemaValidator,
+    schema_ptr: str,
+    schema: std.json.Value,
+    instance_path: str,
+    value: std.json.Value,
+    mut active: Vec<str>,
+    mut errors: Vec<ValidationError>,
+) {
+    match schema {
+        .Bool { value: ok } => {
+            if !ok {
+                errors.push(ValidationError {
+                    instance_path: instance_path.clone()
+                    message: "False schema does not allow the value"
+                })
+            }
+            return
+        }
+        .Object { .. } => {}
+        .Null | .Number { .. } | .Str { .. } | .List { .. } => return
+    }
+
+    // $ref (Draft 2020-12 also evaluates sibling keywords alongside $ref).
+    if schema.get_view(r"$ref") is .Some(ref_val) {
+        if ref_val.as_str() is .Some(ref_str) {
+            if resolve_local_ref(v.root, ref_str) is .Some((target_ptr, target_val)) {
+                validate_node(v, target_ptr, target_val, instance_path, value, mut active, mut errors)
+            }
+        }
+    }
+
+    // type
+    if schema.get_view("type") is .Some(ty_view) {
+        check_type(ty_view, instance_path, value, mut errors)
+    }
+
+    // const
+    if schema.get_view("const") is .Some(c_view) {
+        if !json_eq(value, c_view.to_owned()) {
+            errors.push(ValidationError {
+                instance_path: instance_path.clone()
+                message: "the value does not equal the expected constant"
+            })
+        }
+    }
+
+    // enum
+    if schema.get_view("enum") is .Some(en_view) {
+        if en_view is .List { items } {
+            let matched = for i in 0..items.len() {
+                if json_eq(value, items.get(i).clone()) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !matched {
+                errors.push(ValidationError {
+                    instance_path: instance_path.clone()
+                    message: "the value is not one of the allowed values"
+                })
+            }
+        }
+    }
+
+    // String keywords
+    if value is .Str { value: s } {
+        validate_string(v, schema, instance_path, s, mut errors)
+    }
+
+    // Number keywords
+    if value.is_number() {
+        validate_number(schema, instance_path, value, mut errors)
+    }
+
+    // Array keywords
+    if value is .List { items } {
+        validate_array(v, schema_ptr, schema, instance_path, items, mut active, mut errors)
+    }
+
+    // Object keywords
+    if value is .Object { keys, values } {
+        validate_object(v, schema_ptr, schema, instance_path, keys, values, mut active, mut errors)
+    }
+
+    // Applicators: allOf, anyOf, oneOf, not, if/then/else
+    validate_applicators(v, schema_ptr, schema, instance_path, value, mut active, mut errors)
+}
+
+priv fn check_type(
+    ty_view: view std.json.Value,
+    instance_path: str,
+    value: std.json.Value,
+    mut errors: Vec<ValidationError>,
+) {
+    match ty_view {
+        .Str { value: t } => {
+            if !matches_type(value, t) {
+                errors.push(ValidationError {
+                    instance_path: instance_path.clone()
+                    message: "the value is not of type \"$t\""
+                })
+            }
+        }
+        .List { items } => {
+            let ok = false
+            let names: Vec<str> = Vec.new()
+            for i in 0..items.len() {
+                if items.get(i).as_str() is .Some(t) {
+                    if matches_type(value, t) {
+                        ok = true
+                        break
+                    }
+                    names.push("\"$t\"")
+                }
+            }
+            if !ok {
+                let joined = std.text.join(names, ", ")
+                errors.push(ValidationError {
+                    instance_path: instance_path.clone()
+                    message: "the value is not of types $joined"
+                })
+            }
+        }
+        .Null | .Bool { .. } | .Number { .. } | .Object { .. } => {}
+    }
+}
+
+priv fn matches_type(value: std.json.Value, ty: str) -> bool {
+    match ty {
+        "null" => value.is_null()
+        "boolean" => value.is_bool()
+        "object" => value.is_object()
+        "array" => value.is_array()
+        "string" => value.is_str()
+        "number" => value.is_number()
+        "integer" => {
+            if !value.is_number() {
+                return false
+            }
+            if value.as_i64().is_some() || value.as_u64().is_some() {
+                return true
+            }
+            if value.as_f64() is .Some(f) {
+                return std.f64.is_finite(f) && std.f64.trunc(f) == f
+            }
+            false
+        }
+        _ => true
+    }
+}
+
+priv fn validate_string(
+    v: SchemaValidator,
+    schema: std.json.Value,
+    instance_path: str,
+    s: str,
+    mut errors: Vec<ValidationError>,
+) {
+    let char_len = std.text.char_count(s)
+    if extract_count(schema, "minLength", true) is .Some(min) {
+        if char_len < min {
+            errors.push(ValidationError {
+                instance_path: instance_path.clone()
+                message: "the value is shorter than $min characters"
+            })
+        }
+    }
+    if extract_count(schema, "maxLength", false) is .Some(max) {
+        if char_len > max {
+            errors.push(ValidationError {
+                instance_path: instance_path.clone()
+                message: "the value is longer than $max characters"
+            })
+        }
+    }
+    if get_str(schema, "pattern") is .Some(pat) {
+        if v.patterns.get_view(pat) is .Some(m) {
+            if !regex.is_match(m, s) {
+                errors.push(ValidationError {
+                    instance_path: instance_path.clone()
+                    message: "the value does not match \"$pat\""
+                })
+            }
+        }
+    }
+}
+
+priv fn validate_number(
+    schema: std.json.Value,
+    instance_path: str,
+    value: std.json.Value,
+    mut errors: Vec<ValidationError>,
+) {
+    let .Some(n) = value.as_f64() else {
+        return
+    }
+    if get_f64(schema, "minimum") is .Some(min) {
+        if n < min {
+            errors.push(ValidationError {
+                instance_path: instance_path.clone()
+                message: "the value is less than the minimum of ${format_f64_clean(min)}"
+            })
+        }
+    }
+    if get_f64(schema, "maximum") is .Some(max) {
+        if n > max {
+            errors.push(ValidationError {
+                instance_path: instance_path.clone()
+                message: "the value is greater than the maximum of ${format_f64_clean(max)}"
+            })
+        }
+    }
+    if get_f64(schema, "exclusiveMinimum") is .Some(min) {
+        if n <= min {
+            errors.push(ValidationError {
+                instance_path: instance_path.clone()
+                message: "the value is less than or equal to the minimum of ${format_f64_clean(min)}"
+            })
+        }
+    }
+    if get_f64(schema, "exclusiveMaximum") is .Some(max) {
+        if n >= max {
+            errors.push(ValidationError {
+                instance_path: instance_path.clone()
+                message: "the value is greater than or equal to the maximum of ${format_f64_clean(max)}"
+            })
+        }
+    }
+    if schema.get_view("multipleOf") is .Some(m_view) {
+        if m_view.as_f64() is .Some(div) && div > 0.0 {
+            let is_mult = if value.as_i64() is .Some(ni) && m_view.as_i64() is .Some(di) && di > 0 {
+                ni % di == 0
+            } else {
+                let q = n / div
+                if !std.f64.is_finite(q) {
+                    false
+                } else {
+                    std.f64.abs(q - std.f64.round(q)) <= 1.0e-9 * std.f64.max(1.0, std.f64.abs(q))
+                }
+            }
+            if !is_mult {
+                errors.push(ValidationError {
+                    instance_path: instance_path.clone()
+                    message: "the value is not a multiple of ${format_f64_clean(div)}"
+                })
+            }
+        }
+    }
+}
+
+priv fn validate_array(
+    v: SchemaValidator,
+    schema_ptr: str,
+    schema: std.json.Value,
+    instance_path: str,
+    items: buf<std.json.Value>,
+    mut active: Vec<str>,
+    mut errors: Vec<ValidationError>,
+) {
+    let n = items.len()
+    if extract_count(schema, "minItems", true) is .Some(min) {
+        if n < min {
+            errors.push(ValidationError {
+                instance_path: instance_path.clone()
+                message: "the value has fewer than $min items"
+            })
+        }
+    }
+    if extract_count(schema, "maxItems", false) is .Some(max) {
+        if n > max {
+            errors.push(ValidationError {
+                instance_path: instance_path.clone()
+                message: "the value has more than $max items"
+            })
+        }
+    }
+    if schema.get_view("uniqueItems") is .Some(u) {
+        if u.as_bool() == .Some(true) && !all_unique(items) {
+            errors.push(ValidationError {
+                instance_path: instance_path.clone()
+                message: "the value has non-unique elements"
+            })
+        }
+    }
+
+    let prefix_len: u64 = 0
+    if schema.get_view("prefixItems") is .Some(p_view) {
+        let p_owned = p_view.to_owned()
+        if p_owned is .List { items: p_schemas } {
+            prefix_len = p_schemas.len()
+            let lim = std.num.min<u64>(n, prefix_len)
+            for i in 0..lim {
+                validate_node(
+                    v,
+                    "$schema_ptr/prefixItems/$i",
+                    p_schemas.get(i).clone(),
+                    "$instance_path/$i",
+                    items.get(i).clone(),
+                    mut active,
+                    mut errors,
+                )
+            }
+        }
+    }
+
+    if schema.get_view("items") is .Some(item_schema_view) {
+        let item_schema = item_schema_view.to_owned()
+        for i in prefix_len..n {
+            validate_node(
+                v,
+                "$schema_ptr/items",
+                item_schema,
+                "$instance_path/$i",
+                items.get(i).clone(),
+                mut active,
+                mut errors,
+            )
+        }
+    }
+
+    if schema.get_view("contains") is .Some(c_view) {
+        let c_schema = c_view.to_owned()
+        let matches: u64 = 0
+        for i in 0..n {
+            if is_valid_subschema(v, "$schema_ptr/contains", c_schema, "$instance_path/$i", items.get(i).clone(), mut active) {
+                matches += 1
+            }
+        }
+        let min_c = extract_count(schema, "minContains", true) ?? 1
+        if matches < min_c {
+            errors.push(ValidationError {
+                instance_path: instance_path.clone()
+                message: "the value does not contain enough matching items"
+            })
+        }
+        if extract_count(schema, "maxContains", false) is .Some(max_c) {
+            if matches > max_c {
+                errors.push(ValidationError {
+                    instance_path: instance_path.clone()
+                    message: "the value contains too many matching items"
+                })
+            }
+        }
+    }
+}
+
+priv fn all_unique(items: buf<std.json.Value>) -> bool {
+    let n = items.len()
+    for i in 0..n {
+        for j in (i + 1)..n {
+            if json_eq(items.get(i), items.get(j)) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn validate_object(
+    v: SchemaValidator,
+    schema_ptr: str,
+    schema: std.json.Value,
+    instance_path: str,
+    keys: buf<str>,
+    values: buf<std.json.Value>,
+    mut active: Vec<str>,
+    mut errors: Vec<ValidationError>,
+) {
+    let obj = object_last_map(keys, values)
+
+    if extract_count(schema, "minProperties", true) is .Some(min) {
+        if obj.len() < min {
+            errors.push(ValidationError {
+                instance_path: instance_path.clone()
+                message: "the value has fewer than $min properties"
+            })
+        }
+    }
+    if extract_count(schema, "maxProperties", false) is .Some(max) {
+        if obj.len() > max {
+            errors.push(ValidationError {
+                instance_path: instance_path.clone()
+                message: "the value has more than $max properties"
+            })
+        }
+    }
+
+    if schema.get_view("required") is .Some(req_view) {
+        if req_view is .List { items } {
+            for i in 0..items.len() {
+                if items.get(i).as_str() is .Some(req_key) {
+                    if !obj.contains(req_key) {
+                        errors.push(ValidationError {
+                            instance_path: instance_path.clone()
+                            message: "\"$req_key\" is a required property"
+                            missing_property: .Some(req_key)
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    if schema.get_view("dependentRequired") is .Some(dep_view) {
+        let dep = dep_view.to_owned()
+        if dep is .Object { keys: dk, values: dv } {
+            let n = std.num.min<u64>(dk.len(), dv.len())
+            for i in 0..n {
+                let trigger = dk.get(i).clone()
+                if obj.contains(trigger) {
+                    if dv.get(i) is .List { items } {
+                        for j in 0..items.len() {
+                            if items.get(j).as_str() is .Some(needed) {
+                                if !obj.contains(needed) {
+                                    errors.push(ValidationError {
+                                        instance_path: instance_path.clone()
+                                        message: "\"$needed\" is a dependency of \"$trigger\""
+                                        missing_property: .Some(needed)
+                                    })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let props_opt = schema.get_view("properties").map { move x => x.to_owned() }
+    let pat_props_opt = schema.get_view("patternProperties").map { move x => x.to_owned() }
+    let add_props_opt = schema.get_view("additionalProperties").map { move x => x.to_owned() }
+    let prop_names_opt = schema.get_view("propertyNames").map { move x => x.to_owned() }
+
+    for k in obj.keys_view() {
+        let .Some(val_view) = obj.get_view(k) else { continue }
+        let val = val_view.to_owned()
+        let esc = escape_pointer(k)
+        let child_path = "$instance_path/$esc"
+        let matched = false
+
+        if prop_names_opt is .Some(pn_schema) {
+            validate_node(v, "$schema_ptr/propertyNames", pn_schema, instance_path, .Str { value: k.clone() }, mut active, mut errors)
+        }
+
+        if props_opt is .Some(props_val) {
+            if props_val.get_view(k) is .Some(ps) {
+                matched = true
+                validate_node(v, "$schema_ptr/properties/$esc", ps.to_owned(), child_path, val, mut active, mut errors)
+            }
+        }
+
+        if pat_props_opt is .Some(pp_val) {
+            if pp_val is .Object { keys: pk, values: pv } {
+                let pn = std.num.min<u64>(pk.len(), pv.len())
+                for i in 0..pn {
+                    let pat = pk.get(i).clone()
+                    if v.patterns.get_view(pat) is .Some(m) {
+                        if regex.is_match(m, k) {
+                            matched = true
+                            validate_node(
+                                v,
+                                "$schema_ptr/patternProperties/${escape_pointer(pat)}",
+                                pv.get(i).clone(),
+                                child_path,
+                                val,
+                                mut active,
+                                mut errors,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        if !matched {
+            if add_props_opt is .Some(ap_schema) {
+                validate_node(v, "$schema_ptr/additionalProperties", ap_schema, child_path, val, mut active, mut errors)
+            }
+        }
+    }
+}
+
+priv fn validate_applicators(
+    v: SchemaValidator,
+    schema_ptr: str,
+    schema: std.json.Value,
+    instance_path: str,
+    value: std.json.Value,
+    mut active: Vec<str>,
+    mut errors: Vec<ValidationError>,
+) {
+    if schema.get_view("allOf") is .Some(all_view) {
+        let all_owned = all_view.to_owned()
+        if all_owned is .List { items } {
+            for i in 0..items.len() {
+                validate_node(v, "$schema_ptr/allOf/$i", items.get(i).clone(), instance_path, value, mut active, mut errors)
+            }
+        }
+    }
+
+    if schema.get_view("anyOf") is .Some(any_view) {
+        let any_owned = any_view.to_owned()
+        if any_owned is .List { items } {
+            let ok = for i in 0..items.len() {
+                if is_valid_subschema(v, "$schema_ptr/anyOf/$i", items.get(i).clone(), instance_path, value, mut active) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !ok {
+                errors.push(ValidationError {
+                    instance_path: instance_path.clone()
+                    message: "the value is not valid under any of the schemas"
+                })
+            }
+        }
+    }
+
+    if schema.get_view("oneOf") is .Some(one_view) {
+        let one_owned = one_view.to_owned()
+        if one_owned is .List { items } {
+            let count: u64 = 0
+            for i in 0..items.len() {
+                if is_valid_subschema(v, "$schema_ptr/oneOf/$i", items.get(i).clone(), instance_path, value, mut active) {
+                    count += 1
+                }
+            }
+            if count == 0 {
+                errors.push(ValidationError {
+                    instance_path: instance_path.clone()
+                    message: "the value is not valid under any of the schemas"
+                })
+            } else if count > 1 {
+                errors.push(ValidationError {
+                    instance_path: instance_path.clone()
+                    message: "the value is valid under more than one schema"
+                })
+            }
+        }
+    }
+
+    if schema.get_view("not") is .Some(not_view) {
+        if is_valid_subschema(v, "$schema_ptr/not", not_view.to_owned(), instance_path, value, mut active) {
+            errors.push(ValidationError {
+                instance_path: instance_path.clone()
+                message: "the value is not allowed by the schema"
+            })
+        }
+    }
+
+    if schema.get_view("if") is .Some(if_view) {
+        if is_valid_subschema(v, "$schema_ptr/if", if_view.to_owned(), instance_path, value, mut active) {
+            if schema.get_view("then") is .Some(then_view) {
+                validate_node(v, "$schema_ptr/then", then_view.to_owned(), instance_path, value, mut active, mut errors)
+            }
+        } else if schema.get_view("else") is .Some(else_view) {
+            validate_node(v, "$schema_ptr/else", else_view.to_owned(), instance_path, value, mut active, mut errors)
+        }
+    }
+}
+
+priv fn is_valid_subschema(
+    v: SchemaValidator,
+    schema_ptr: str,
+    schema: std.json.Value,
+    instance_path: str,
+    value: std.json.Value,
+    mut active: Vec<str>,
+) -> bool {
+    let sub_errors: Vec<ValidationError> = Vec.new()
+    validate_node(v, schema_ptr, schema, instance_path, value, mut active, mut sub_errors)
+    sub_errors.is_empty()
+}

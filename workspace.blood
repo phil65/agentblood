@@ -1,5 +1,17 @@
 Workspace {
-    members: ["core", "cli", "app", "tui"]
+    members: [
+        "core"
+        "cli"
+        "app"
+        "tui"
+        "models_dev"
+        "model_scores"
+        "mcp_registry"
+        "decision_models"
+        "schema_form"
+        "excalidraw"
+        "script_engine"
+    ]
     toolchain: "0.0.30"
     grants: [
         Grant { source: .Blood, via: ["acp", "http", "schedule"], caps: [.Clock] }
