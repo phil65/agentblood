@@ -61,7 +61,7 @@ browser gets the rows that have changed as JSON over a WebSocket, so the page is
 One task waits for all of them (`std.sys.Poll`). Those who are slow miss pictures, not what is on them. `Door.answer`
 decides who may come in, from the head of a request alone.
 
-## What Blood 0.0.28 makes us do
+## What Blood 0.0.30 makes us do
 
 | | |
 |---|---|

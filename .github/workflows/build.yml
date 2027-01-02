@@ -15,7 +15,7 @@ jobs:
       BLOOD_CC: clang-19
     steps:
       - uses: actions/checkout@v7
-      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.28
+      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.30
       - name: Install what Blood's ui needs
         run: |
           sudo apt-get update -q
