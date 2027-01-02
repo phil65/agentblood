@@ -25,3 +25,5 @@ Desktop and terminal client for ACP agents in Blood. Read `docs/architecture.md`
 | Spec | URL | Targets | Code | Update check |
 |---|---|---|---|---|
 | Agent Client Protocol | https://agentclientprotocol.com | v1 and v2, through `acp-blood` | `core/convert.blood`, `core/convert_v1.blood`, `core/link.blood` | releases of agentclientprotocol/agent-client-protocol |
+| Model Context Protocol | https://modelcontextprotocol.io | through `mcp-blood` | `mcp/` | releases of modelcontextprotocol/modelcontextprotocol |
+| agentpool-rs crates | https://github.com/phil65/agentpool-rs | commit in `.repodeck.toml` | `models_dev/`, `model_scores/`, `mcp_registry/`, `decision_models/`, `schema_form/`, `excalidraw/`, `script_engine/`, `hooks/`, `service/`, `mcp/` | commits on `crates/` |

@@ -10,6 +10,38 @@ include_prereleases = true
 pin_regex = { file = "workspace.blood", pattern = 'toolchain: "([^"]+)"' }
 notes = "No compatibility before 1.0: read the release's UPGRADE.md."
 
+[[watch]]
+name = "agentpool-rs"
+type = "github-commits"
+repo = "phil65/agentpool-rs"
+branch = "main"
+paths = [
+  "crates/models-dev/src",
+  "crates/model-scores/src",
+  "crates/mcp-registry/src",
+  "crates/decision-models/src",
+  "crates/schema-form/src",
+  "crates/excalidraw-core/src",
+  "crates/script-engine/src",
+  "crates/agentpool-core/src/hooks",
+  "crates/agentpool-service/src",
+  "crates/agentpool-mcp/src",
+]
+pin = "02aaba0823573eb9b385a93b0109cc4e9ce159b8"
+code = [
+  "models_dev/",
+  "model_scores/",
+  "mcp_registry/",
+  "decision_models/",
+  "schema_form/",
+  "excalidraw/",
+  "script_engine/",
+  "hooks/",
+  "service/",
+  "mcp/",
+]
+notes = "Rust reference crates ported to idiomatic Blood packages here (script_engine uses Blood's lua instead of psychoscript)."
+
 [[tasks]]
 id = "check"
 name = "Every check"
@@ -23,3 +55,10 @@ name = "Move to the latest Blood release"
 kind = "sync"
 watch = "Blood"
 prompt = "Set the toolchain in workspace.blood to the latest Blood release, apply its UPGRADE.md, run `blood pkg lock` and tools/check.sh. Drop the workarounds in docs/architecture.md whose issues are fixed."
+
+[[tasks]]
+id = "sync-agentpool-rs"
+name = "Port changes from agentpool-rs crates"
+kind = "sync"
+watch = "agentpool-rs"
+prompt = "Review commits on phil65/agentpool-rs since the pinned commit in .repodeck.toml for the watched crate paths, port relevant changes to the corresponding idiomatic Blood packages here, run tools/check.sh, and update the pin in .repodeck.toml."
