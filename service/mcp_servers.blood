@@ -1,0 +1,345 @@
+/// Named MCP server configurations with redacted secrets and MCP Registry integration.
+namespace agentblood.service
+
+/// Configuration for a named MCP server (either stdio command or remote HTTP endpoint).
+/// Secret environment variables and headers are held in `std.Redacted<str>` and are NEVER
+/// serialized in plaintext when persisted by [[McpServersStore.save]].
+pub struct McpServerConfig {
+    pub name: str
+    /// For stdio servers: executable command.
+    pub command: Option<str> = .None
+    /// For stdio servers: arguments passed to `command`.
+    pub args: Vec<str> = []
+    /// For stdio servers: non-secret environment variables.
+    pub env: std.OrderedMap<str, str> = std.OrderedMap.new()
+    /// For stdio servers: secret environment variables kept redacted in memory.
+    pub secret_env: std.OrderedMap<str, std.Redacted<str>> = std.OrderedMap.new()
+    /// For HTTP servers: remote endpoint URL.
+    pub url: Option<str> = .None
+    /// For HTTP servers: non-secret HTTP request headers.
+    pub headers: std.OrderedMap<str, str> = std.OrderedMap.new()
+    /// For HTTP servers: secret HTTP request headers kept redacted in memory.
+    pub secret_headers: std.OrderedMap<str, std.Redacted<str>> = std.OrderedMap.new()
+    /// Names of secret env vars or headers required by this server (persisted without values).
+    pub secret_keys: Vec<str> = []
+}
+
+/// Persisted on-disk representation of an MCP server config (public fields and secret key names only).
+@derive(std.Eq, std.Json)
+priv struct StoredMcpServer {
+    pub name: str
+    @std.Json(omit_empty)
+    pub command: Option<str> = .None
+    pub args: Vec<str> = []
+    pub env: std.OrderedMap<str, str> = std.OrderedMap.new()
+    @std.Json(omit_empty)
+    pub url: Option<str> = .None
+    pub headers: std.OrderedMap<str, str> = std.OrderedMap.new()
+    pub secret_keys: Vec<str> = []
+}
+
+@derive(std.Eq, std.Json)
+priv struct StoredMcpServersFile {
+    pub servers: Vec<StoredMcpServer> = []
+}
+
+/// Validates that `cfg` has a valid name and specifies either stdio (`command`) or HTTP (`url`), not both.
+pub fn McpServerConfig.validate(cfg: McpServerConfig) fails { Error } {
+    let trimmed = cfg.name.trim()
+    if trimmed.is_empty() || trimmed != cfg.name {
+        fail Error.InvalidInput { message: "MCP server name must be non-empty without surrounding whitespace" }
+    }
+    match (cfg.command, cfg.url) {
+        (.Some(cmd), .None) => {
+            if cmd.trim().is_empty() {
+                fail Error.InvalidInput { message: "MCP server '${cfg.name}' command must not be empty" }
+            }
+            if !cfg.headers.is_empty() || !cfg.secret_headers.is_empty() {
+                fail Error.InvalidInput { message: "stdio MCP server '${cfg.name}' cannot specify HTTP headers" }
+            }
+        }
+        (.None, .Some(u)) => {
+            if u.trim().is_empty() {
+                fail Error.InvalidInput { message: "MCP server '${cfg.name}' url must not be empty" }
+            }
+            if !cfg.args.is_empty() || !cfg.env.is_empty() || !cfg.secret_env.is_empty() {
+                fail Error.InvalidInput { message: "HTTP MCP server '${cfg.name}' cannot specify args or env" }
+            }
+        }
+        (.Some(_), .Some(_)) => fail Error.InvalidInput {
+            message: "MCP server '${cfg.name}' cannot specify both `command` and `url`"
+        }
+        (.None, .None) => fail Error.InvalidInput {
+            message: "MCP server '${cfg.name}' must specify either `command` or `url`"
+        }
+    }
+}
+
+/// Converts a resolved MCP Registry server into a [[McpServerConfig]], automatically
+/// classifying secret-looking environment variables and headers into `std.Redacted<str>`.
+pub fn McpServerConfig.from_registry_resolved(
+    name: str,
+    resolved: mcp_registry.ResolvedServer,
+) -> McpServerConfig {
+    match resolved {
+        .Stdio { command, args, env } => {
+            let public_env: std.OrderedMap<str, str> = std.OrderedMap.new()
+            let secret_env: std.OrderedMap<str, std.Redacted<str>> = std.OrderedMap.new()
+            let secret_keys: Vec<str> = []
+            for (k, v) in env.entries_cloned() {
+                if looks_secret_key(k) {
+                    secret_env.insert(k.clone(), std.Redacted.new(v.clone()))
+                    secret_keys.push(k.clone())
+                } else {
+                    public_env.insert(k.clone(), v.clone())
+                }
+            }
+            McpServerConfig {
+                name: name.clone()
+                command: .Some(command.clone())
+                args: args.clone()
+                env: move public_env
+                secret_env: move secret_env
+                secret_keys
+            }
+        }
+        .Remote { url, headers, .. } => {
+            let public_headers: std.OrderedMap<str, str> = std.OrderedMap.new()
+            let secret_headers: std.OrderedMap<str, std.Redacted<str>> = std.OrderedMap.new()
+            let secret_keys: Vec<str> = []
+            for (k, v) in headers.entries_cloned() {
+                if looks_secret_key(k) {
+                    secret_headers.insert(k.clone(), std.Redacted.new(v.clone()))
+                    secret_keys.push(k.clone())
+                } else {
+                    public_headers.insert(k.clone(), v.clone())
+                }
+            }
+            McpServerConfig {
+                name: name.clone()
+                url: .Some(url.clone())
+                headers: move public_headers
+                secret_headers: move secret_headers
+                secret_keys
+            }
+        }
+    }
+}
+
+/// Registers all redacted secret values held by `cfg` into `mask`.
+pub fn McpServerConfig.register_secrets(cfg: McpServerConfig, mut mask: SecretMask) {
+    for i in 0..cfg.secret_env.len() {
+        if cfg.secret_env.value_view_at(i) is .Some(v) {
+            mask.add(v.to_owned())
+        }
+    }
+    for i in 0..cfg.secret_headers.len() {
+        if cfg.secret_headers.value_view_at(i) is .Some(v) {
+            mask.add(v.to_owned())
+        }
+    }
+}
+
+/// Produces a public JSON description of `cfg` with secret values omitted (only secret key names shown).
+pub fn McpServerConfig.public_json(cfg: McpServerConfig) -> std.json.Value {
+    let stored = to_stored(cfg)
+    let raw = std.json.encode(stored)
+    std.json.Value.parse(raw) ?? .Null
+}
+
+/// Persistent store of named MCP server configurations.
+pub struct McpServersStore {
+    priv servers: std.OrderedMap<str, McpServerConfig> = std.OrderedMap.new()
+}
+
+/// Creates an empty MCP server store.
+pub fn McpServersStore.new() -> McpServersStore {
+    McpServersStore {}
+}
+
+/// Returns all configured servers in insertion order.
+pub fn McpServersStore.list(store: McpServersStore) -> Vec<McpServerConfig> {
+    store.servers.values()
+}
+
+/// Looks up a configured server by `name`.
+pub fn McpServersStore.get(store: McpServersStore, name: str) -> Option<McpServerConfig> {
+    store.servers.get_cloned(name)
+}
+
+/// Validates and inserts or replaces `cfg`, returning `true` if an existing server was replaced.
+pub fn McpServersStore.set(mut store: McpServersStore, move cfg: McpServerConfig) -> bool fails { Error } {
+    cfg.validate()?
+    // Move any accidentally-placed secret-looking public env/headers into redacted maps.
+    let normalized = sanitize_secrets(move cfg)
+    let existed = store.servers.get_view(normalized.name).is_some()
+    let key = normalized.name.clone()
+    store.servers.insert(move key, move normalized)
+    existed
+}
+
+/// Removes the server named `name`, returning `true` if it existed.
+pub fn McpServersStore.remove(mut store: McpServersStore, name: str) -> bool {
+    store.servers.remove(name).is_some()
+}
+
+/// Loads MCP servers from `path`. Returns an empty store if `path` does not exist.
+pub fn McpServersStore.load(path: str) -> McpServersStore needs { std.sys.Fs } fails { Error } {
+    let text: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound {
+                return McpServersStore.new()
+            }
+            fail Error.Io { message: "failed to read MCP servers file '$path': $kind" }
+        }
+        std.Malformed { .. } => fail Error.Io { message: "'$path' is not valid UTF-8" }
+    }
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return McpServersStore.new()
+    }
+    let parsed: StoredMcpServersFile = try {
+        std.json.decode<StoredMcpServersFile>(trimmed)?
+    } catch {
+        e => fail Error.Json { message: "invalid MCP servers file '$path': ${e.format()}" }
+    }
+    let store = McpServersStore.new()
+    for item in parsed.servers {
+        let cfg = McpServerConfig {
+            name: item.name.clone()
+            command: item.command.clone()
+            args: item.args.clone()
+            env: item.env.clone()
+            url: item.url.clone()
+            headers: item.headers.clone()
+            secret_keys: item.secret_keys.clone()
+        }
+        let _ = store.set(move cfg)?
+    }
+    store
+}
+
+/// Saves all servers in `store` to `path` as pretty JSON. Secret values are NEVER written to disk.
+pub fn McpServersStore.save(store: McpServersStore, path: str) needs { std.sys.Fs } fails { Error } {
+    if (try std.path.parent(path)) is .Ok(dir) {
+        if !dir.is_empty() && dir != "." {
+            try {
+                std.sys.Fs.make_dir_all(dir)?
+            } catch {
+                std.sys.IoError { kind, .. } => fail Error.Io {
+                    message: "failed to create directory '$dir': $kind"
+                }
+            }
+        }
+    }
+    let stored_list: Vec<StoredMcpServer> = [to_stored(cfg) for cfg in store.servers.values()]
+    let payload = StoredMcpServersFile { servers: move stored_list }
+    let compact = std.json.encode(payload)
+    let pretty: str = try {
+        std.json.format_pretty(compact)?
+    } catch {
+        e => fail Error.Json { message: e.format() }
+    }
+    try {
+        std.sys.write_text(path, "$pretty\n")?
+    } catch {
+        std.sys.IoError { kind, .. } => fail Error.Io {
+            message: "failed to write MCP servers file '$path': $kind"
+        }
+    }
+}
+
+priv fn sanitize_secrets(move cfg: McpServerConfig) -> McpServerConfig {
+    let public_env: std.OrderedMap<str, str> = std.OrderedMap.new()
+    let secret_env = cfg.secret_env.clone()
+    let secret_keys = cfg.secret_keys.clone()
+    for i in 0..cfg.env.len() {
+        let .Some(kv) = cfg.env.key_view_at(i) else { continue }
+        let .Some(vv) = cfg.env.value_view_at(i) else { continue }
+        let k = kv.to_owned()
+        let v = vv.to_owned()
+        if looks_secret_key(k) || secret_keys.contains(k) {
+            if !v.is_empty() {
+                secret_env.insert(k.clone(), std.Redacted.new(move v))
+            }
+            if !secret_keys.contains(k) {
+                secret_keys.push(move k)
+            }
+        } else {
+            public_env.insert(move k, move v)
+        }
+    }
+    let public_headers: std.OrderedMap<str, str> = std.OrderedMap.new()
+    let secret_headers = cfg.secret_headers.clone()
+    for i in 0..cfg.headers.len() {
+        let .Some(kv) = cfg.headers.key_view_at(i) else { continue }
+        let .Some(vv) = cfg.headers.value_view_at(i) else { continue }
+        let k = kv.to_owned()
+        let v = vv.to_owned()
+        if looks_secret_key(k) || secret_keys.contains(k) {
+            if !v.is_empty() {
+                secret_headers.insert(k.clone(), std.Redacted.new(move v))
+            }
+            if !secret_keys.contains(k) {
+                secret_keys.push(move k)
+            }
+        } else {
+            public_headers.insert(move k, move v)
+        }
+    }
+    // Ensure every key in secret_env / secret_headers is listed in secret_keys
+    for i in 0..secret_env.len() {
+        if secret_env.key_view_at(i) is .Some(kv) {
+            let k = kv.to_owned()
+            if !secret_keys.contains(k) {
+                secret_keys.push(move k)
+            }
+        }
+    }
+    for i in 0..secret_headers.len() {
+        if secret_headers.key_view_at(i) is .Some(kv) {
+            let k = kv.to_owned()
+            if !secret_keys.contains(k) {
+                secret_keys.push(move k)
+            }
+        }
+    }
+    McpServerConfig {
+        name: cfg.name
+        command: cfg.command
+        args: cfg.args
+        env: move public_env
+        secret_env: move secret_env
+        url: cfg.url
+        headers: move public_headers
+        secret_headers: move secret_headers
+        secret_keys
+    }
+}
+
+priv fn to_stored(cfg: McpServerConfig) -> StoredMcpServer {
+    let keys = cfg.secret_keys.clone()
+    for i in 0..cfg.secret_env.len() {
+        if cfg.secret_env.key_view_at(i) is .Some(kv) {
+            let k = kv.to_owned()
+            if !keys.contains(k) { keys.push(move k) }
+        }
+    }
+    for i in 0..cfg.secret_headers.len() {
+        if cfg.secret_headers.key_view_at(i) is .Some(kv) {
+            let k = kv.to_owned()
+            if !keys.contains(k) { keys.push(move k) }
+        }
+    }
+    StoredMcpServer {
+        name: cfg.name.clone()
+        command: cfg.command.clone()
+        args: cfg.args.clone()
+        env: cfg.env.clone()
+        url: cfg.url.clone()
+        headers: cfg.headers.clone()
+        secret_keys: move keys
+    }
+}

@@ -1,0 +1,510 @@
+/// Comprehensive unit tests for `agentblood.service`.
+namespace agentblood.service.tests
+
+priv fn sample_catalog_json() -> str {
+    """
+    {
+      "anthropic": {
+        "id": "anthropic",
+        "name": "Anthropic",
+        "models": {
+          "claude-opus-4": {
+            "id": "claude-opus-4",
+            "name": "Claude Opus 4",
+            "canonical_model_id": "anthropic/claude-opus-4",
+            "reasoning": true,
+            "tool_call": true,
+            "modalities": { "input": ["text", "image", "pdf"], "output": ["text"] },
+            "limit": { "context": 200000, "output": 32000 },
+            "cost": { "input": 15.0, "output": 75.0 },
+            "knowledge": "2026-01",
+            "release_date": "2026-02-01"
+          }
+        }
+      },
+      "openai": {
+        "id": "openai",
+        "name": "OpenAI",
+        "models": {
+          "gpt-5": {
+            "id": "gpt-5",
+            "name": "GPT-5",
+            "canonical_model_id": "openai/gpt-5",
+            "reasoning": true,
+            "tool_call": true,
+            "modalities": { "input": ["text", "image"], "output": ["text"] },
+            "limit": { "context": 256000, "output": 64000 },
+            "cost": { "input": 5.0, "output": 15.0 }
+          }
+        }
+      },
+      "google": {
+        "id": "google",
+        "name": "Google",
+        "models": {
+          "gemini-3-flash": {
+            "id": "gemini-3-flash",
+            "name": "Gemini 3 Flash",
+            "canonical_model_id": "google/gemini-3-flash",
+            "reasoning": true,
+            "tool_call": true,
+            "modalities": { "input": ["text", "image", "audio", "video", "pdf"], "output": ["text"] },
+            "limit": { "context": 1000000, "output": 65536 },
+            "cost": { "input": 0.5, "output": 1.5 }
+          }
+        }
+      }
+    }
+    """.trim()
+}
+
+priv fn sample_scores_json() -> str {
+    // Include 20 unmeasured tail entries sorted by slug so `model_scores` computes `faster_than_percent`.
+    let b = std.text.Builder.new()
+    b.push_str("{\"data\":[")
+    b.push_str("{\"id\":\"google/gemini-3-flash\",\"name\":\"Google: Gemini 3 Flash\",\"canonical_slug\":\"google/gemini-3-flash\",\"benchmarks\":{\"artificial_analysis\":{\"coding_agent_index\":72.0,\"intelligence_index\":68.0},\"design_arena\":[{\"arena\":\"models\",\"category\":\"website\",\"elo\":1320.0}]}},")
+    b.push_str("{\"id\":\"openai/gpt-5\",\"name\":\"OpenAI: GPT-5\",\"canonical_slug\":\"openai/gpt-5\",\"benchmarks\":{\"artificial_analysis\":{\"coding_agent_index\":84.0,\"intelligence_index\":86.0},\"design_arena\":[{\"arena\":\"models\",\"category\":\"website\",\"elo\":1380.0}]}},")
+    b.push_str("{\"id\":\"anthropic/claude-opus-4\",\"name\":\"Anthropic: Claude Opus 4\",\"canonical_slug\":\"anthropic/claude-opus-4\",\"benchmarks\":{\"artificial_analysis\":{\"coding_agent_index\":91.0,\"intelligence_index\":88.0},\"design_arena\":[{\"arena\":\"models\",\"category\":\"website\",\"elo\":1410.0}]}}")
+    for i in 10..30 {
+        b.push_str(",{\"id\":\"aa/unmeasured-$i\",\"name\":\"Unmeasured $i\",\"canonical_slug\":\"aa/unmeasured-$i\"}")
+    }
+    b.push_str("]}")
+    b.finish()
+}
+
+test "secret mask redacts text and json while skipping short values" {
+    let mask = agentblood.service.SecretMask.new()
+    // Short (< 6) must be ignored
+    mask.add_str("abc12")
+    assert mask.len() == 0
+
+    mask.add(std.Redacted.new("sk-ant-topsecret-9999"))
+    mask.add_env([
+        ("HOME", "/home/alice")
+        ("OPENAI_API_KEY", "sk-openai-12345678")
+        ("MY_AUTH_TOKEN", "tok-short")
+        ("SHORT_KEY", "tiny")
+    ])
+
+    let out_text = mask.mask_text("using sk-ant-topsecret-9999 and sk-openai-12345678 in /home/alice with abc12")
+    assert out_text == "using [REDACTED] and [REDACTED] in /home/alice with abc12"
+
+    let raw_json = std.json.Value.parse("{\"token\":\"sk-ant-topsecret-9999\",\"nested\":[\"tok-short\",\"ok\"]}")?
+    let masked_json = mask.mask_json(raw_json)
+    assert masked_json.get_view("token") is .Some(tv) && tv.to_owned().as_str() == .Some("[REDACTED]")
+    let nested = masked_json.get_view("nested")
+    assert nested is .Some(nv) && nv.to_owned().at_view(0) is .Some(e0) && e0.to_owned().as_str() == .Some("[REDACTED]")
+    assert nested is .Some(nv2) && nv2.to_owned().at_view(1) is .Some(e1) && e1.to_owned().as_str() == .Some("ok")
+
+    // Idempotent when masking already-redacted text
+    assert mask.mask_text(out_text) == out_text
+}
+
+test "content store keep and incremental restore under MemFs including .git" {
+    provide { std.sys.MemFs() } {
+        let store = agentblood.service.ContentStore.open("/store")?
+        let work = "/work"
+        std.sys.Fs.make_dir_all("$work/src")?
+        std.sys.Fs.make_dir_all("$work/.git/refs/heads")?
+        std.sys.write_text("$work/README.md", "v1 readme")?
+        std.sys.write_text("$work/src/main.blood", "pub fn ok() {}")?
+        std.sys.write_text("$work/.git/HEAD", "ref: refs/heads/main\n")?
+        std.sys.write_text("$work/.git/refs/heads/main", "deadbeef\n")?
+
+        let snap1 = store.keep(work)?
+        let entries = store.entries(snap1)?
+        // `.git` is treated as ordinary content
+        let has_git_head = for e in entries {
+            if e.path == ".git/HEAD" { break true }
+        } else { false }
+        assert has_git_head
+
+        // Mutate workspace: change 1 file, add 1 extra file, change .git/HEAD, leave src/main.blood untouched
+        std.sys.write_text("$work/README.md", "v2 mutated")?
+        std.sys.write_text("$work/.git/HEAD", "ref: refs/heads/other\n")?
+        std.sys.write_text("$work/extra.tmp", "delete me")?
+
+        let stats = store.restore(snap1, work)?
+        assert stats.deleted == 1
+        // Only the 2 changed files (`README.md` and `.git/HEAD`) should be rewritten!
+        assert stats.written == 2
+        // Unchanged files + directories should be skipped (`src/main.blood`, `.git/refs/heads/main`, dirs)
+        assert stats.unchanged >= 2
+
+        assert std.sys.Fs.read_text("$work/README.md")? == "v1 readme"
+        assert std.sys.Fs.read_text("$work/.git/HEAD")? == "ref: refs/heads/main\n"
+        assert std.sys.Fs.read_text("$work/src/main.blood")? == "pub fn ok() {}"
+        assert (try std.sys.Fs.stat("$work/extra.tmp")).is_err()
+
+        // Restoring again when already identical writes and deletes nothing
+        let noop_stats = store.restore(snap1, work)?
+        assert noop_stats.written == 0
+        assert noop_stats.deleted == 0
+    }
+}
+
+test "model summary enrichment and pick ranking diversity modalities and quota" {
+    let catalog: Option<models_dev.Catalog> = .Some(models_dev.Catalog.from_json(sample_catalog_json())?)
+    let scores: Option<model_scores.Scores> = .Some(model_scores.Scores.from_json(sample_scores_json())?)
+
+    let opus_sum = agentblood.service.ModelSummary.enrich("claude-opus-4", "Claude Opus 4", catalog, scores)
+    let gpt_sum = agentblood.service.ModelSummary.enrich("gpt-5", "GPT-5", catalog, scores)
+    let gemini_sum = agentblood.service.ModelSummary.enrich("gemini-3-flash", "Gemini 3 Flash", catalog, scores)
+
+    assert opus_sum.context_limit == .Some(200000)
+    assert opus_sum.mean_price == .Some(45.0)
+    assert opus_sum.measure("coding_agent") == .Some(91.0)
+    assert opus_sum.measure("website") == .Some(1410.0)
+    assert gemini_sum.takes_modality(.Video)
+    assert !gpt_sum.takes_modality(.Video)
+    assert gemini_sum.faster_than_percent == .Some(100u8)
+    assert opus_sum.faster_than_percent == .Some(0u8)
+
+    let cands: Vec<agentblood.service.Candidate> = [
+        agentblood.service.Candidate { agent_id: "claude", model_id: "claude-opus-4", vendor: "anthropic", quota: .Some(15.0), summary: opus_sum.clone() }
+        agentblood.service.Candidate { agent_id: "claude-alt", model_id: "claude-opus-4", vendor: "anthropic", quota: .Some(80.0), summary: opus_sum }
+        agentblood.service.Candidate { agent_id: "codex", model_id: "gpt-5", vendor: "openai", quota: .Some(60.0), summary: gpt_sum }
+        agentblood.service.Candidate { agent_id: "gemini", model_id: "gemini-3-flash", vendor: "google", quota: .Some(90.0), summary: gemini_sum }
+    ]
+
+    // Best coding_agent (tie breaks by higher quota -> claude-alt first)
+    let p_code = agentblood.service.pick(agentblood.service.PickRequest { best: "coding_agent" }, cands)?
+    assert p_code.len() == 4
+    assert p_code[0].agent_id == "claude-alt"
+
+    // Cheapest (-price) -> gemini-3-flash ($1.0 mean)
+    let p_cheap = agentblood.service.pick(agentblood.service.PickRequest { best: "-price" }, cands)?
+    assert p_cheap[0].model_id == "gemini-3-flash"
+
+    // Fastest (speed) -> gemini-3-flash (100%)
+    let p_fast = agentblood.service.pick(agentblood.service.PickRequest { best: "speed" }, cands)?
+    assert p_fast[0].model_id == "gemini-3-flash"
+
+    // Exclude anthropic via not_vendor -> openai/gpt-5 wins coding_agent
+    let p_no_ant = agentblood.service.pick(
+        agentblood.service.PickRequest { best: "coding_agent", not_vendor: ["anthropic"] },
+        cands,
+    )?
+    assert p_no_ant[0].vendor == "openai"
+
+    // min.quota = 50 excludes claude (15.0)
+    let min_q: Map<str, f64> = Map.new()
+    min_q.insert("quota", 50.0)
+    let p_quota = agentblood.service.pick(
+        agentblood.service.PickRequest { best: "coding_agent", min: min_q },
+        cands,
+    )?
+    assert p_quota.len() == 3
+    for c in p_quota {
+        assert c.agent_id != "claude"
+    }
+
+    // Accepts Video + Image -> only gemini-3-flash
+    let p_video = agentblood.service.pick(
+        agentblood.service.PickRequest { best: "intelligence", accepts: [.Image, .Video] },
+        cands,
+    )?
+    assert p_video.len() == 1
+    assert p_video[0].model_id == "gemini-3-flash"
+
+    // count = 3 across distinct vendors (same_vendor = false)
+    let p_diverse = agentblood.service.pick(
+        agentblood.service.PickRequest { best: "coding_agent", count: .Some(3), same_vendor: false },
+        cands,
+    )?
+    assert p_diverse.len() == 3
+    assert p_diverse[0].vendor == "anthropic"
+    assert p_diverse[1].vendor == "openai"
+    assert p_diverse[2].vendor == "google"
+
+    // Design Arena category ("website")
+    let p_elo = agentblood.service.pick(agentblood.service.PickRequest { best: "website" }, cands)?
+    assert p_elo[0].model_id == "claude-opus-4"
+}
+
+test "mcp servers store persistence and mcp_registry resolved integration" {
+    provide { std.sys.MemFs() } {
+        let env_map: std.BTreeMap<str, str> = std.BTreeMap.new()
+        env_map.insert("LOG_LEVEL", "info")
+        env_map.insert("GITHUB_API_TOKEN", "ghp_super_secret_token_999")
+        let resolved = mcp_registry.ResolvedServer.Stdio {
+            command: "npx"
+            args: ["-y", "@modelcontextprotocol/server-github"]
+            env: move env_map
+        }
+
+        let cfg = agentblood.service.McpServerConfig.from_registry_resolved("github", resolved)
+        assert cfg.command == .Some("npx")
+        assert cfg.env.get_cloned("LOG_LEVEL") == .Some("info")
+        assert cfg.env.get_cloned("GITHUB_API_TOKEN").is_none()
+        assert cfg.secret_env.get_view("GITHUB_API_TOKEN") is .Some(sec) && sec.eq_str("ghp_super_secret_token_999")
+        assert cfg.secret_keys.contains("GITHUB_API_TOKEN")
+
+        let store = agentblood.service.McpServersStore.new()
+        let replaced = store.set(move cfg)?
+        assert !replaced
+
+        let path = "/cfg/mcp_servers.json"
+        store.save(path)?
+
+        // On-disk JSON must NEVER contain the secret value, only the secret key name!
+        let disk_text = std.sys.Fs.read_text(path)?
+        assert !disk_text.contains("ghp_super_secret_token_999")
+        assert disk_text.contains("GITHUB_API_TOKEN")
+
+        let reloaded = agentblood.service.McpServersStore.load(path)?
+        let got = reloaded.get("github")
+        assert got is .Some(g) && g.command == .Some("npx") && g.secret_keys.contains("GITHUB_API_TOKEN")
+        assert reloaded.remove("github")
+        assert reloaded.list().is_empty()
+    }
+}
+
+test "prompt tracker concurrency limits queueing waiting and cancellation" {
+    provide { std.sys.Clock.Fixed } {
+        let tracker = agentblood.service.PromptTracker.new(1)
+        let p1 = tracker.start("claude", "First task", .Some("s1"), .Some("mcp"), "/repo")
+        let p2 = tracker.start("claude", "Second task", .Some("s1"), .Some("mcp"), "/repo")
+        let p3 = tracker.start("codex", "Other agent task", .Some("s2"), .Some("mcp"), "/repo")
+
+        assert p1.status == .Running
+        assert p2.status == .Queued
+        assert p3.status == .Running
+        assert tracker.list_active().len() == 2
+        assert tracker.list_queued().len() == 1
+
+        tracker.mark_waiting(p1.id, "Allow shell command?")?
+        assert tracker.get(p1.id) is .Some(w) && w.status == .WaitingQuestion
+
+        // Cancelling p1 frees the slot and promotes p2 to Running!
+        let promoted = tracker.cancel(p1.id, .Some("user"))?
+        assert promoted == .Some(p2.id)
+        assert tracker.get(p1.id) is .Some(c1) && c1.status == .Cancelled
+        assert tracker.get(p2.id) is .Some(c2) && c2.status == .Running
+        assert tracker.list_queued().is_empty()
+
+        let _ = tracker.finish(p2.id)?
+        assert tracker.get(p2.id) is .Some(f2) && f2.status == .Completed
+    }
+}
+
+test "question tracker schema_form validation and clock timeout expiry" {
+    let schema = std.json.Value.parse("""
+    {
+      "type": "object",
+      "required": ["count"],
+      "properties": {
+        "count": { "type": "integer", "minimum": 1 },
+        "confirm": { "type": "boolean" }
+      }
+    }
+    """.trim())?
+
+    provide { std.sys.Clock.Test } {
+        let tracker = agentblood.service.QuestionTracker.new()
+        let q1 = tracker.ask("claude", "How many copies?", schema, .None, .Some(5000))
+        let q2 = tracker.ask("codex", "Confirm run?", schema, .None, .Some(1000))
+
+        // Invalid answer fails schema_form validation
+        let bad = std.json.Value.parse("{\"count\": 0}")?
+        let bad_res: Result<std.json.Value, agentblood.service.Error> = try tracker.answer(q1, bad)
+        assert bad_res is .Err(.Validation { .. })
+
+        // Valid answer succeeds
+        let good = std.json.Value.parse("{\"count\": 3, \"confirm\": true}")?
+        let accepted = tracker.answer(q1, good)?
+        assert accepted.get_view("count") is .Some(cv) && cv.to_owned().as_i64() == .Some(3)
+        assert tracker.get(q1) is .Some(done_q) && done_q.status == .Answered
+
+        // Advance clock past q2's 1000ms timeout
+        std.sys.Clock.Test.advance(std.time.millis(1500))
+        let remaining = tracker.pending()
+        assert remaining.is_empty()
+        assert tracker.get(q2) is .Some(exp_q) && exp_q.status == .TimedOut
+
+        // Answering an expired question fails
+        let late_res: Result<std.json.Value, agentblood.service.Error> = try tracker.answer(q2, good)
+        assert late_res.is_err()
+    }
+}
+
+test "end to end service operations lua script bridge and decide stub" {
+    let profiles = agents.Profiles.usual()
+    let svc = agentblood.service.Service.new(move profiles)
+    svc.set_catalog(models_dev.Catalog.from_json(sample_catalog_json())?)
+    svc.set_scores(model_scores.Scores.from_json(sample_scores_json())?)
+    svc.set_agent_models("claude", [
+        agentblood.service.AdvertisedModel { id: "claude-opus-4", name: "Claude Opus 4" }
+    ])
+    svc.set_agent_models("codex", [
+        agentblood.service.AdvertisedModel { id: "gpt-5", name: "GPT-5" }
+    ])
+    svc.set_agent_quota("claude", 75.0)
+    svc.set_agent_quota("codex", 50.0)
+
+    // agent_info + pick
+    let info = svc.agent_info(.Some(agentblood.service.PickRequest { best: "coding_agent", count: .Some(1) }))?
+    assert info.agents.len() == 3
+    assert info.picked is .Some(ps) && ps.len() == 1 && ps[0].agent_id == "claude"
+
+    // hooks via Service (including secret masking in try_hook)
+    let _ = svc.set_hook(hooks.HookConfig {
+        id: "watch-prompt"
+        when: ".message.method == \"session/prompt\""
+        program: .Some("audit")
+    })?
+    assert svc.list_hooks().len() == 1
+    svc.mask.add_str("sk-secret-hook-value")
+    let trial_input = std.json.Value.parse("{\"message\":{\"method\":\"session/prompt\",\"key\":\"sk-secret-hook-value\"}}")?
+    let trials = svc.try_hook(".", .None, [trial_input])?
+    assert trials.len() == 1
+    if trials[0] is .Fires { matched, .. } {
+        assert !matched.encode().contains("sk-secret-hook-value")
+        assert matched.encode().contains("[REDACTED]")
+    } else {
+        assert false
+    }
+
+    // Lua script execution via script_engine with Service host bridge
+    let lua_src = """
+        local all_agents = list_agents()
+        local best = pick({ best = "coding_agent", not_vendor = { "anthropic" }, count = 1 })
+        local hs = hooks()
+        log("picked", best[1].model_id, "secret=sk-secret-hook-value")
+        show("summary", { agent_count = #all_agents, winner = best[1].model_id })
+        return { agent_count = #all_agents, winner = best[1].model_id, hook_count = #hs }
+    """
+    let script_res = svc.run_script(lua_src)?
+    assert script_res.value.get_view("agent_count") is .Some(ac) && ac.to_owned().as_i64() == .Some(3)
+    assert script_res.value.get_view("winner") is .Some(w) && w.to_owned().as_str() == .Some("gpt-5")
+    assert script_res.value.get_view("hook_count") is .Some(hc) && hc.to_owned().as_i64() == .Some(1)
+    assert script_res.logs.len() == 1
+    assert !script_res.logs[0].contains("sk-secret-hook-value")
+    assert script_res.logs[0].contains("[REDACTED]")
+
+    // decide and decision_models via http.Client.Stub
+    let decide_reply = "{\"id\":\"dec-1\",\"model\":\"~typesafe/jev-latest\",\"answers\":{\"urgent\":{\"type\":\"noul\",\"noul\":0.92,\"confidence\":0.92}}}"
+    let models_reply = "{\"data\":[{\"id\":\"typesafe/jev-1.14\",\"name\":\"TypeSafe Jev\",\"context_length\":32768,\"architecture\":{\"input_modalities\":[\"text\"]},\"supported_parameters\":[\"judgments\"]}]}"
+
+    svc.set_decision_client(
+        decision_models.Client.openrouter("test-key").with_base_url("https://stub.local/api/v1")
+    )
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.add_route(
+            http.StubRoute.text(.Post, .Target { target: "/api/v1/decisions" }, 200u16, decide_reply)
+        )
+        http.ClientStubCtrl.add_route(
+            http.StubRoute.text(.Get, .Target { target: "/api/v1/models?output_modalities=decisions" }, 200u16, models_reply)
+        )
+        http.ClientStubCtrl.add_route(
+            http.StubRoute.text(.Get, .Target { target: "/api/v1/models?endpoints=/api/alpha/extractions" }, 200u16, "{\"data\":[]}")
+        )
+        let req = decision_models.Request.new("Production server is down!")
+            .with_question("urgent", decision_models.Question.noul("Is this urgent?"))
+        let resp = svc.decide(req)?
+        assert resp.answers.get("urgent")? is .Noul { .. }
+
+        let dmodels = svc.decision_models(.Some("jev"))?
+        assert dmodels.len() == 1
+        assert dmodels[0].id == "typesafe/jev-1.14"
+    }
+
+    // list_scripts under MemFs
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/scripts")?
+        std.sys.write_text("/scripts/hello.lua", "-- @description Say hello\nreturn 'hi'\n")?
+        let found = svc.list_scripts("/scripts")
+        assert found.len() == 1
+        assert found[0].is_valid()
+    }
+
+    // Service MCP server, prompt, and question methods end-to-end
+    let remote_headers: std.BTreeMap<str, str> = std.BTreeMap.new()
+    remote_headers.insert("Authorization", "Bearer remote-secret-token-xyz")
+    remote_headers.insert("X-Client", "agentblood")
+    let remote_cfg = agentblood.service.McpServerConfig.from_registry_resolved(
+        "remote-api",
+        mcp_registry.ResolvedServer.Remote {
+            url: "https://mcp.example.com"
+            headers: move remote_headers
+            transport: .StreamableHttp
+        },
+    )
+    assert !svc.set_mcp_server(move remote_cfg)?
+    assert svc.list_mcp_servers().len() == 1
+    // Secret from MCP server was automatically registered in Service.mask
+    assert svc.mask.mask_text("header: Bearer remote-secret-token-xyz") == "header: [REDACTED]"
+    assert svc.remove_mcp_server("remote-api")
+
+    provide { std.sys.Clock.Fixed } {
+        svc.prompts.set_agent_limit("claude", 2)
+        let p1 = svc.prompts.start("claude", "Task 1")
+        let p2 = svc.prompts.start("claude", "Task 2")
+        let p3 = svc.prompts.start("claude", "Task 3")
+        assert p1.status == .Running
+        assert p2.status == .Running
+        assert p3.status == .Queued
+        assert svc.running_prompts().len() == 3
+        let promoted = svc.cancel_prompt(p1.id, .Some("caller"))?
+        assert promoted == .Some(p3.id)
+
+        let qschema = std.json.Value.parse("{\"type\":\"object\",\"required\":[\"ok\"],\"properties\":{\"ok\":{\"type\":\"boolean\"}}}")?
+        let q1 = svc.questions.ask("claude", "Proceed?", qschema)
+        let q2 = svc.questions.ask("claude", "Decline me?", qschema)
+        let q3 = svc.questions.ask("claude", "Cancel me?", qschema)
+        assert svc.pending_questions().len() == 3
+        let ans = svc.answer_question(q1, std.json.Value.parse("{\"ok\":true}")?)?
+        assert ans.get_view("ok") is .Some(v) && v.to_owned().as_bool() == .Some(true)
+        svc.questions.decline(q2)?
+        svc.questions.cancel(q3)?
+        assert svc.pending_questions().is_empty()
+    }
+}
+
+test "pick validation max price agents filter and same_vendor" {
+    let catalog: Option<models_dev.Catalog> = .Some(models_dev.Catalog.from_json(sample_catalog_json())?)
+    let scores: Option<model_scores.Scores> = .Some(model_scores.Scores.from_json(sample_scores_json())?)
+    let opus = agentblood.service.ModelSummary.enrich("claude-opus-4", "Claude Opus 4", catalog, scores)
+    let gpt = agentblood.service.ModelSummary.enrich("gpt-5", "GPT-5", catalog, scores)
+    let cands: Vec<agentblood.service.Candidate> = [
+        agentblood.service.Candidate { agent_id: "claude", model_id: "claude-opus-4", vendor: "anthropic", quota: .Some(90.0), summary: opus.clone() }
+        agentblood.service.Candidate { agent_id: "claude", model_id: "claude-opus-4-fast", vendor: "anthropic", quota: .Some(90.0), summary: opus }
+        agentblood.service.Candidate { agent_id: "codex", model_id: "gpt-5", vendor: "openai", quota: .Some(50.0), summary: gpt }
+    ]
+
+    // same_vendor = true allows both anthropic models
+    let same_v = agentblood.service.pick(
+        agentblood.service.PickRequest { best: "coding_agent", count: .Some(2), same_vendor: true },
+        cands,
+    )?
+    assert same_v.len() == 2
+    assert same_v[0].vendor == "anthropic" && same_v[1].vendor == "anthropic"
+
+    // max.price = 20 excludes opus ($45) leaving gpt-5 ($10)
+    let max_p: Map<str, f64> = Map.new()
+    max_p.insert("price", 20.0)
+    let under_budget = agentblood.service.pick(
+        agentblood.service.PickRequest { best: "coding_agent", max: max_p },
+        cands,
+    )?
+    assert under_budget.len() == 1 && under_budget[0].model_id == "gpt-5"
+
+    // agents / not_agents filters
+    let only_codex = agentblood.service.pick(
+        agentblood.service.PickRequest { best: "coding_agent", agents: ["codex"] },
+        cands,
+    )?
+    assert only_codex.len() == 1 && only_codex[0].agent_id == "codex"
+
+    // Invalid pick requests fail
+    assert (try agentblood.service.pick(agentblood.service.PickRequest { best: "" }, cands)).is_err()
+    assert (try agentblood.service.pick(agentblood.service.PickRequest { best: "coding_agent", count: .Some(0) }, cands)).is_err()
+
+    // Invalid MCP server config fails
+    let bad_mcp = agentblood.service.McpServerConfig {
+        name: "both"
+        command: .Some("npx")
+        url: .Some("https://example.com")
+    }
+    assert (try bad_mcp.validate()).is_err()
+}

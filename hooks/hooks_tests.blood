@@ -1,0 +1,284 @@
+/// Unit tests for the `hooks` package: filter language, engine matching, run history, and persistence.
+namespace hooks.tests
+
+priv fn json(s: str) -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(s)?
+}
+
+test "filter identity field access optional and indexing" {
+    let input = json("{\"a\":{\"b\":{\"c\":42}},\"items\":[\"x\",\"y\",\"z\"]}")?
+
+    let f_id = hooks.Filter.compile(".")?
+    assert f_id.eval(input) == input
+
+    let f_nested = hooks.Filter.compile(".a.b.c")?
+    assert f_nested.eval(input) == std.json.Value.from_i64(42)
+
+    let f_missing = hooks.Filter.compile(".a.missing.deep")?
+    assert f_missing.eval(input).is_null()
+
+    let f_opt = hooks.Filter.compile(".a.missing?.deep?")?
+    assert f_opt.eval(input).is_null()
+
+    let f_idx0 = hooks.Filter.compile(".items[0]")?
+    assert f_idx0.eval(input) == .Str { value: "x" }
+
+    let f_idx_neg = hooks.Filter.compile(".items[-1]")?
+    assert f_idx_neg.eval(input) == .Str { value: "z" }
+
+    let f_root_idx = hooks.Filter.compile(".[1]")?
+    assert f_root_idx.eval(json("[10, 20, 30]")?) == std.json.Value.from_i64(20)
+}
+
+test "filter comparisons logical ops alternative and predicates" {
+    let input = json("{\"method\":\"session/prompt\",\"count\":5,\"name\":\"claude-opus\",\"tags\":[\"fast\",\"code\"],\"meta\":{\"k\":\"v\"},\"flag\":false}")?
+
+    assert hooks.Filter.is_truthy(hooks.Filter.compile(".method == \"session/prompt\" and .count >= 5")?.eval(input))
+    assert !hooks.Filter.is_truthy(hooks.Filter.compile(".count < 5 or .flag")?.eval(input))
+    assert hooks.Filter.is_truthy(hooks.Filter.compile("not .flag")?.eval(input))
+    assert hooks.Filter.is_truthy(hooks.Filter.compile(".flag | not")?.eval(input))
+    assert hooks.Filter.compile(".missing // \"fallback\"")?.eval(input) == .Str { value: "fallback" }
+    assert hooks.Filter.compile(".count // 99")?.eval(input) == std.json.Value.from_i64(5)
+
+    assert hooks.Filter.is_truthy(hooks.Filter.compile(".name | contains(\"opus\")")?.eval(input))
+    assert hooks.Filter.is_truthy(hooks.Filter.compile(".name | startswith(\"claude\")")?.eval(input))
+    assert hooks.Filter.is_truthy(hooks.Filter.compile(".name | endswith(\"opus\")")?.eval(input))
+    assert hooks.Filter.is_truthy(hooks.Filter.compile(".meta | has(\"k\")")?.eval(input))
+    assert !hooks.Filter.is_truthy(hooks.Filter.compile(".meta | has(\"nope\")")?.eval(input))
+    assert hooks.Filter.compile(".tags | length")?.eval(input) == std.json.Value.from_u64(2)
+    assert hooks.Filter.compile(".name | type")?.eval(input) == .Str { value: "string" }
+    assert hooks.Filter.compile(".tags | type")?.eval(input) == .Str { value: "array" }
+    assert hooks.Filter.compile(".meta | type")?.eval(input) == .Str { value: "object" }
+    assert hooks.Filter.compile(".missing | type")?.eval(input) == .Str { value: "null" }
+}
+
+test "filter pipes object construction and field update transforms" {
+    let input = json("{\"message\":{\"method\":\"session/prompt\",\"params\":{\"model\":\"old\",\"prompt\":[{\"text\":\"hi\"}]}}}")?
+
+    let f_set = hooks.Filter.compile(".message | .params.model = \"new-model\"")?
+    let out = f_set.eval(input)
+    assert out.get_view("params") is .Some(p) && p.to_owned().get_view("model") is .Some(m) && m.to_owned().as_str() == .Some("new-model")
+
+    let f_append = hooks.Filter.compile(".message | .params.prompt += [{\"text\":\"brief\"}]")?
+    let out2 = f_append.eval(input)
+    assert hooks.Filter.compile(".params.prompt | length")?.eval(out2) == std.json.Value.from_u64(2)
+
+    let f_obj = hooks.Filter.compile(".message | {m: .method, ok: true}")?
+    let built = f_obj.eval(input)
+    assert built.get_view("m") is .Some(mv) && mv.to_owned().as_str() == .Some("session/prompt")
+    assert built.get_view("ok") is .Some(okv) && okv.to_owned().as_bool() == .Some(true)
+}
+
+test "filter syntax errors are rejected" {
+    let bad_filters: Vec<str> = ["", ".[", ".foo =", "unknown_fn()", "\"unterminated", ".a ! .b"]
+    for src in bad_filters {
+        let res: Result<hooks.Filter, hooks.Error> = try hooks.Filter.compile(src)
+        assert res.is_err()
+    }
+}
+
+test "config validation rejects duplicates conflicts and non-positive timeouts" {
+    let empty_id = hooks.HookConfig { id: "  ", when: ".", run: .Some("echo hi") }
+    assert (try empty_id.validate()).is_err()
+
+    let no_action = hooks.HookConfig { id: "a", when: "." }
+    assert (try no_action.validate()).is_err()
+
+    let conflict_run_prog = hooks.HookConfig { id: "a", when: ".", run: .Some("true"), program: .Some("p") }
+    assert (try conflict_run_prog.validate()).is_err()
+
+    let conflict_set_run = hooks.HookConfig { id: "a", when: ".", set: .Some("."), run: .Some("true") }
+    assert (try conflict_set_run.validate()).is_err()
+
+    let zero_timeout = hooks.HookConfig { id: "a", when: ".", run: .Some("true"), timeout: .Some(0.0) }
+    assert (try zero_timeout.validate()).is_err()
+
+    let neg_timeout = hooks.HookConfig { id: "a", when: ".", run: .Some("true"), timeout: .Some(-1.5) }
+    assert (try neg_timeout.validate()).is_err()
+
+    let dup_file = hooks.HooksFile {
+        hooks: [
+            hooks.HookConfig { id: "same", when: ".", run: .Some("true") }
+            hooks.HookConfig { id: "same", when: ".", run: .Some("true") }
+        ]
+    }
+    let dup_res: Result<(), hooks.Error> = try dup_file.validate()
+    assert dup_res is .Err(.DuplicateId { id: "same" })
+}
+
+test "engine first_match disabled hooks set_hook remove_hook and try_hook" {
+    let h_disabled = hooks.HookConfig {
+        id: "off"
+        when: "."
+        run: .Some("echo off")
+        disabled: true
+    }
+    let h_rewrite = hooks.HookConfig {
+        id: "rewrite"
+        when: ".message.method == \"session/prompt\""
+        set: .Some(".message | .params.tag = \"hooked\"")
+    }
+    let h_cmd = hooks.HookConfig {
+        id: "audit"
+        when: ".message.method == \"tools/call\""
+        run: .Some("audit.sh")
+        wait: true
+        timeout: .Some(12.5)
+    }
+    let h_prog = hooks.HookConfig {
+        id: "guard"
+        when: ".from == \"agent\""
+        program: .Some("review")
+        wait: false
+    }
+
+    let engine = hooks.Engine.from_configs([h_disabled, h_rewrite, h_cmd, h_prog])?
+
+    let prompt_msg = json("{\"from\":\"client\",\"message\":{\"method\":\"session/prompt\",\"params\":{\"text\":\"hi\"}}}")?
+    let m1 = engine.first_match(prompt_msg)
+    assert m1 is .Some(res) && res.hook_id == "rewrite"
+    if engine.evaluate(prompt_msg) is .Replace(new_msg) {
+        assert hooks.Filter.compile(".params.tag")?.eval(new_msg) == .Str { value: "hooked" }
+    } else {
+        assert false
+    }
+
+    let tool_msg = json("{\"from\":\"client\",\"message\":{\"method\":\"tools/call\"}}")?
+    assert engine.evaluate(tool_msg) == .RunCommand { command: "audit.sh", wait: true, timeout_ms: 12_500 }
+
+    let agent_msg = json("{\"from\":\"agent\",\"message\":{\"method\":\"notify\"}}")?
+    assert engine.evaluate(agent_msg) == .RunProgram { program: "review", wait: false, timeout_ms: 60_000 }
+
+    let other_msg = json("{\"from\":\"system\",\"message\":{\"method\":\"ping\"}}")?
+    assert engine.evaluate(other_msg) == .Continue
+
+    // Command and program output parsing (including Block)
+    assert hooks.Engine.parse_command_output(2, "", "forbidden tool\n") == .Block("forbidden tool")
+    assert hooks.Engine.parse_program_output(json("{\"decision\":\"deny\",\"reason\":\"nope\"}")?) == .Block("nope")
+    assert hooks.Engine.parse_program_output(json("{\"message\":{\"ok\":true}}")?) == .Replace(json("{\"ok\":true}")?)
+
+    // set_hook replaces existing, remove_hook removes
+    let replaced = engine.set_hook(hooks.HookConfig {
+        id: "audit"
+        when: ".message.method == \"tools/call\""
+        program: .Some("audit_lua")
+        wait: true
+    })?
+    assert replaced
+    assert engine.evaluate(tool_msg) == .RunProgram { program: "audit_lua", wait: true, timeout_ms: 60_000 }
+    assert engine.remove_hook("audit")
+    assert !engine.remove_hook("audit")
+    assert engine.evaluate(tool_msg) == .Continue
+
+    // try_hook tests filters without side effects
+    let trials = engine.try_hook(
+        ".from == \"client\"",
+        .Some(".message | .checked = true"),
+        [prompt_msg, agent_msg],
+        .Some("checker"),
+    )?
+    assert trials.len() == 2
+    assert trials[0] is .Fires { program: .Some("checker"), replaced: .Some(_), .. }
+    assert trials[1] is .DoesNotFire
+}
+
+test "recent capacity coalescing and run history secret safety" {
+    let recent = hooks.Recent.new(3)
+    for i in 1..=5 {
+        recent.add(json("{\"session\":{\"id\":\"s1\"},\"n\":$i}")?)
+    }
+    assert recent.len() == 3
+    let msgs = recent.messages(.Some("s1"))
+    assert msgs.len() == 3
+    assert msgs[0].get_view("n") is .Some(v) && v.to_owned().as_i64() == .Some(3)
+
+    // Coalescing consecutive chunks with same part_of
+    recent.add(json("{\"session\":{\"id\":\"s2\"},\"chunk\":1}")?, .Some("msg-9"))
+    recent.add(json("{\"session\":{\"id\":\"s2\"},\"chunk\":2}")?, .Some("msg-9"))
+    let s2 = recent.messages(.Some("s2"))
+    assert s2.len() == 1
+    assert s2[0].get_view("chunk") is .Some(v) && v.to_owned().as_i64() == .Some(2)
+
+    // Run history capped at 5 per hook and never stores raw input secrets
+    let engine = hooks.Engine.new()
+    for i in 1..=7 {
+        let secret_input = json("{\"agent\":{\"id\":\"claude\"},\"session\":{\"id\":\"sess-$i\"},\"message\":{\"api_key\":\"sk-super-secret-value-$i\"}}")?
+        engine.record_run("h1", secret_input, "allowed", false, i * 1000)
+    }
+    let runs = engine.runs("h1")
+    assert runs.len() == 5
+    assert runs[0].session == .Some("sess-3")
+    assert runs[4].session == .Some("sess-7")
+    let encoded_runs = std.json.encode(runs)
+    assert !encoded_runs.contains("sk-super-secret-value")
+}
+
+test "hooks file persistence under MemFs" {
+    provide { std.sys.MemFs() } {
+        let path = "/cfg/agentblood/hooks.json"
+        let empty = hooks.HooksFile.load(path)?
+        assert empty.hooks.is_empty()
+
+        let file = hooks.HooksFile {}
+        let was_replaced = file.upsert(hooks.HookConfig {
+            id: "tag"
+            when: ".from == \"client\""
+            set: .Some(".message | .tagged = true")
+        })?
+        assert !was_replaced
+        file.save(path)?
+
+        let reloaded = hooks.HooksFile.load(path)?
+        assert reloaded == file
+
+        let replaced = reloaded.upsert(hooks.HookConfig {
+            id: "tag"
+            when: ".from == \"agent\""
+            run: .Some("notify.sh")
+            wait: true
+            timeout: .Some(5.0)
+        })?
+        assert replaced
+        reloaded.save(path)?
+
+        let reloaded2 = hooks.HooksFile.load(path)?
+        assert reloaded2.hooks.len() == 1
+        assert reloaded2.hooks[0].run == .Some("notify.sh")
+
+        assert reloaded2.remove("tag")
+        reloaded2.save(path)?
+        assert hooks.HooksFile.load(path)?.hooks.is_empty()
+
+        // Also loads bare JSON array format (compatibility with hooks.json array form)
+        std.sys.write_text(path, "[{\"id\":\"arr-hook\",\"when\":\".\",\"run\":\"echo ok\"}]")?
+        let from_arr = hooks.HooksFile.load(path)?
+        assert from_arr.hooks.len() == 1
+        assert from_arr.hooks[0].id == "arr-hook"
+    }
+}
+
+test "filter arithmetic shorthand objects array contains and engine duplicate rejection" {
+    let input = json("{\"a\":10,\"b\":3,\"tags\":[\"rust\",\"blood\"],\"nested\":{\"x\":1,\"y\":2}}")?
+    assert hooks.Filter.compile(".a + .b - 5")?.eval(input) == std.json.Value.from_i64(8)
+    assert hooks.Filter.compile("-42")?.eval(input) == std.json.Value.from_i64(-42)
+    assert hooks.Filter.is_truthy(hooks.Filter.compile(".tags | contains([\"blood\"])")?.eval(input))
+    assert hooks.Filter.is_truthy(hooks.Filter.compile(".nested | contains({\"x\": 1})")?.eval(input))
+
+    let shorthand = hooks.Filter.compile("{a, sum: (.a + .b)}")?.eval(input)
+    assert shorthand.get_view("a") is .Some(av) && av.to_owned().as_i64() == .Some(10)
+    assert shorthand.get_view("sum") is .Some(sv) && sv.to_owned().as_i64() == .Some(13)
+
+    let dup_res: Result<hooks.Engine, hooks.Error> = try hooks.Engine.from_configs([
+        hooks.HookConfig { id: "dup", when: ".", run: .Some("true") }
+        hooks.HookConfig { id: "dup", when: ".", run: .Some("true") }
+    ])
+    assert dup_res is .Err(.DuplicateId { id: "dup" })
+
+    // Recent filtering by agent and session
+    let recent = hooks.Recent.new(10)
+    recent.add(json("{\"agent\":{\"id\":\"claude\"},\"session\":{\"id\":\"s1\"},\"v\":1}")?)
+    recent.add(json("{\"agent\":{\"id\":\"codex\"},\"session\":{\"id\":\"s1\"},\"v\":2}")?)
+    recent.add(json("{\"agent\":{\"id\":\"claude\"},\"session\":{\"id\":\"s2\"},\"v\":3}")?)
+    assert recent.messages_filtered(.Some("claude"), .None).len() == 2
+    assert recent.messages_filtered(.Some("claude"), .Some("s1")).len() == 1
+}

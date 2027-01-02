@@ -1,0 +1,212 @@
+/// Hook configuration, validation, and JSON persistence.
+namespace hooks
+
+/// Default timeout for a hook command or program, in milliseconds (60 seconds).
+pub const DEFAULT_TIMEOUT_MS: u64 = 60_000
+
+/// Errors returned by hook configuration, filter compilation, and persistence.
+@derive(std.Eq)
+pub enum Error {
+    InvalidConfig { message: str }
+    DuplicateId { id: str }
+    FilterSyntax { message: str }
+    Io { message: str }
+    Json { message: str }
+    NotFound { id: str }
+}
+
+impl std.Show for Error {
+    fn show(x: Error, mut s: str) {
+        match x {
+            .InvalidConfig { message } => s.push("invalid hook config: $message")
+            .DuplicateId { id } => s.push("duplicate hook id: '$id'")
+            .FilterSyntax { message } => s.push("filter syntax error: $message")
+            .Io { message } => s.push("hook io error: $message")
+            .Json { message } => s.push("hook json error: $message")
+            .NotFound { id } => s.push("hook not found: '$id'")
+        }
+    }
+}
+
+/// Configuration for a single hook entry.
+@derive(std.Eq, std.Json)
+pub struct HookConfig {
+    pub id: str
+    /// Filter expression that fires when its output is truthy (neither `null` nor `false`).
+    pub when: str
+    /// Filter expression whose output replaces the message.
+    @std.Json(omit_empty)
+    pub set: Option<str> = .None
+    /// Shell command executed when the hook fires.
+    @std.Json(omit_empty)
+    pub run: Option<str> = .None
+    /// Saved script program name executed when the hook fires.
+    @std.Json(omit_empty)
+    pub program: Option<str> = .None
+    /// Wait for the command or program to finish and apply its decision.
+    pub wait: bool = false
+    /// Timeout in seconds for `run` or `program` (must be positive when set).
+    @std.Json(omit_empty)
+    pub timeout: Option<f64> = .None
+    /// Keep the hook registered while preventing it from firing.
+    pub disabled: bool = false
+}
+
+/// Resolved timeout in milliseconds for `cfg`.
+pub fn HookConfig.timeout_ms(cfg: HookConfig) -> u64 {
+    let .Some(secs) = cfg.timeout else { return DEFAULT_TIMEOUT_MS }
+    if !std.f64.is_finite(secs) || secs <= 0.0 {
+        return DEFAULT_TIMEOUT_MS
+    }
+    let ms = std.f64.trunc(secs * 1000.0)
+    if ms < 1.0 { 1u64 } else { ms.to_u64() }
+}
+
+/// Validates a single hook configuration: non-empty ID, valid filters, non-conflicting
+/// action (`set`, `run`, or `program`), and positive timeout when specified.
+pub fn HookConfig.validate(cfg: HookConfig) fails { Error } {
+    if cfg.id.trim().is_empty() {
+        fail Error.InvalidConfig { message: "hook id must not be empty" }
+    }
+    let action_count: u64 = 0
+    if cfg.set.is_some() { action_count += 1 }
+    if cfg.run.is_some() { action_count += 1 }
+    if cfg.program.is_some() { action_count += 1 }
+    if action_count == 0 {
+        fail Error.InvalidConfig {
+            message: "hook '${cfg.id}' must specify one of `set`, `run`, or `program`"
+        }
+    }
+    if action_count > 1 {
+        fail Error.InvalidConfig {
+            message: "hook '${cfg.id}' has conflicting actions: specify only one of `set`, `run`, or `program`"
+        }
+    }
+    if cfg.run is .Some(cmd) && cmd.trim().is_empty() {
+        fail Error.InvalidConfig { message: "hook '${cfg.id}' `run` command must not be empty" }
+    }
+    if cfg.program is .Some(prog) && prog.trim().is_empty() {
+        fail Error.InvalidConfig { message: "hook '${cfg.id}' `program` name must not be empty" }
+    }
+    if cfg.timeout is .Some(secs) {
+        if !std.f64.is_finite(secs) || secs <= 0.0 {
+            fail Error.InvalidConfig {
+                message: "hook '${cfg.id}' timeout must be a positive finite number"
+            }
+        }
+    }
+    let _ = Filter.compile(cfg.when)?
+    if cfg.set is .Some(set_expr) {
+        let _ = Filter.compile(set_expr)?
+    }
+}
+
+/// Persisted hooks configuration file (`hooks.json`).
+@derive(std.Eq, std.Json)
+pub struct HooksFile {
+    pub hooks: Vec<HookConfig> = []
+}
+
+/// Validates all hooks in the file and rejects duplicate IDs.
+pub fn HooksFile.validate(file: HooksFile) fails { Error } {
+    let seen: Set<str> = Set.new()
+    for cfg in file.hooks {
+        cfg.validate()?
+        if !seen.insert(cfg.id.clone()) {
+            fail Error.DuplicateId { id: cfg.id.clone() }
+        }
+    }
+}
+
+/// Inserts or replaces a hook by `id`, returning `true` if an existing hook was replaced.
+pub fn HooksFile.upsert(mut file: HooksFile, move cfg: HookConfig) -> bool fails { Error } {
+    cfg.validate()?
+    for i in 0..file.hooks.len() {
+        if file.hooks[i].id == cfg.id {
+            file.hooks[i] = move cfg
+            return true
+        }
+    }
+    file.hooks.push(move cfg)
+    false
+}
+
+/// Removes the hook with `id`, returning `true` if it existed.
+pub fn HooksFile.remove(mut file: HooksFile, id: str) -> bool {
+    let kept: Vec<HookConfig> = Vec.with_capacity(file.hooks.len())
+    let removed = false
+    for cfg in file.hooks {
+        if cfg.id == id {
+            removed = true
+        } else {
+            kept.push(cfg.clone())
+        }
+    }
+    file.hooks = move kept
+    removed
+}
+
+/// Loads and validates a hooks file from `path`. Returns an empty `HooksFile` if `path` does not exist.
+/// Accepts either `{"hooks": [...]}` or a bare JSON array `[...]`.
+pub fn HooksFile.load(path: str) -> HooksFile needs { std.sys.Fs } fails { Error } {
+    let text: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound {
+                return HooksFile {}
+            }
+            fail Error.Io { message: "failed to read '$path': $kind" }
+        }
+        std.Malformed { .. } => fail Error.Io { message: "'$path' is not valid UTF-8" }
+    }
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return HooksFile {}
+    }
+    let file: HooksFile = if trimmed.starts_with("[") {
+        let list: Vec<HookConfig> = try {
+            std.json.decode<Vec<HookConfig>>(trimmed)?
+        } catch {
+            e => fail Error.Json { message: "invalid hooks array in '$path': ${e.format()}" }
+        }
+        HooksFile { hooks: move list }
+    } else {
+        try {
+            std.json.decode<HooksFile>(trimmed)?
+        } catch {
+            e => fail Error.Json { message: "invalid hooks file '$path': ${e.format()}" }
+        }
+    }
+    file.validate()?
+    file
+}
+
+/// Validates and writes `file` as pretty-printed JSON to `path`.
+pub fn HooksFile.save(file: HooksFile, path: str) needs { std.sys.Fs } fails { Error } {
+    file.validate()?
+    if (try std.path.parent(path)) is .Ok(dir) {
+        if !dir.is_empty() && dir != "." {
+            try {
+                std.sys.Fs.make_dir_all(dir)?
+            } catch {
+                std.sys.IoError { kind, .. } => fail Error.Io {
+                    message: "failed to create directory '$dir': $kind"
+                }
+            }
+        }
+    }
+    let compact = std.json.encode(file)
+    let pretty: str = try {
+        std.json.format_pretty(compact)?
+    } catch {
+        e => fail Error.Json { message: e.format() }
+    }
+    try {
+        std.sys.write_text(path, "$pretty\n")?
+    } catch {
+        std.sys.IoError { kind, .. } => fail Error.Io {
+            message: "failed to write '$path': $kind"
+        }
+    }
+}

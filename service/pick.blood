@@ -1,0 +1,247 @@
+/// Model/agent selection by benchmark indexes, Design Arena Elo, speed, price, quota, and modalities.
+namespace agentblood.service
+
+/// Selection criteria for ranking and choosing agent+model candidates.
+@derive(std.Eq)
+pub struct PickRequest {
+    /// Measure to optimize (highest wins). Prefix with `-` for lowest (e.g. `"-price"`).
+    pub best: str
+    /// Lower limits by measure name, or `"quota"` for minimum remaining quota percentage.
+    pub min: Map<str, f64> = Map.new()
+    /// Upper limits by measure name (e.g. `{"price": 5.0}`).
+    pub max: Map<str, f64> = Map.new()
+    /// Required input modalities (e.g. `[.Image, .Video]`).
+    pub accepts: Vec<models_dev.Modality> = []
+    /// Restrict to these agent IDs (empty = all agents).
+    pub agents: Vec<str> = []
+    /// Exclude these agent IDs.
+    pub not_agents: Vec<str> = []
+    /// Exclude models from these vendors/makers (e.g. `["anthropic"]`).
+    pub not_vendor: Vec<str> = []
+    /// Maximum number of picks to return. When set, enforces distinct vendors unless `same_vendor` is true.
+    pub count: Option<u64> = .None
+    /// When `count` is set, allow multiple models from the same vendor.
+    pub same_vendor: bool = false
+}
+
+/// A concrete agent + model candidate evaluated by [[pick]].
+@derive(std.Eq, std.Json)
+pub struct Candidate {
+    pub agent_id: str
+    pub model_id: str
+    pub vendor: str
+    @std.Json(omit_empty)
+    pub quota: Option<f64> = .None
+    pub summary: ModelSummary
+}
+
+/// Detailed result of [[pick_detailed]], including canonical measure name and ranked picks.
+@derive(std.Eq)
+pub struct PickResult {
+    pub best_measure: str
+    pub lowest: bool
+    pub picks: Vec<Candidate>
+    pub rejected: Vec<(str, str)>
+}
+
+priv struct ScoredCandidate {
+    priv candidate: Candidate
+    priv primary: f64
+}
+
+/// Filters and ranks `candidates` according to `req`, returning the winning candidates best-first.
+pub fn pick(req: PickRequest, candidates: Vec<Candidate>) -> Vec<Candidate> fails { Error } {
+    let result = pick_detailed(req, candidates)?
+    result.picks
+}
+
+/// Filters and ranks `candidates` according to `req`, returning both ranked picks and rejection notes.
+pub fn pick_detailed(req: PickRequest, candidates: Vec<Candidate>) -> PickResult fails { Error } {
+    let raw_best = req.best.trim()
+    if raw_best.is_empty() {
+        fail Error.InvalidInput { message: "`best` measure must not be empty" }
+    }
+    let lowest = raw_best.starts_with("-")
+    let measure_name = if lowest { raw_best[1..raw_best.len()].trim() } else { raw_best.clone() }
+    if measure_name.is_empty() {
+        fail Error.InvalidInput { message: "`best` measure name after '-' must not be empty" }
+    }
+    if req.count is .Some(0) {
+        fail Error.InvalidInput { message: "`count` must be at least 1" }
+    }
+
+    let allow_agents: Vec<str> = [comparable_name(a) for a in req.agents]
+    let deny_agents: Vec<str> = [comparable_name(a) for a in req.not_agents]
+    let deny_vendors: Vec<str> = [comparable_name(v) for v in req.not_vendor]
+
+    let scored: Vec<ScoredCandidate> = []
+    let rejected: Vec<(str, str)> = []
+
+    for c in candidates {
+        let label = "${c.agent_id}/${c.model_id}"
+        let agent_key = comparable_name(c.agent_id)
+        if !allow_agents.is_empty() && !allow_agents.contains(agent_key) {
+            rejected.push((label, "agent not in allowlist"))
+            continue
+        }
+        if deny_agents.contains(agent_key) {
+            rejected.push((label, "agent excluded by not_agents"))
+            continue
+        }
+        let eff_vendor: str = if !c.vendor.is_empty() {
+            c.vendor.clone()
+        } else if c.summary.vendor is .Some(v) {
+            v.clone()
+        } else {
+            ""
+        }
+        let vendor_key = comparable_name(eff_vendor)
+        if !deny_vendors.is_empty() && (vendor_key.is_empty() || deny_vendors.contains(vendor_key)) {
+            rejected.push((label, "vendor excluded by not_vendor"))
+            continue
+        }
+
+        // Modality checks
+        let missing_mod: Option<str> = for m in req.accepts {
+            if !c.summary.takes_modality(m) {
+                break .Some(m.as_str())
+            }
+        } else {
+            .None
+        }
+        if missing_mod is .Some(mod_name) {
+            rejected.push((label, "does not accept modality '$mod_name'"))
+            continue
+        }
+
+        // Primary measure
+        let .Some(primary) = c.summary.measure(measure_name) else {
+            rejected.push((label, "missing measure '$measure_name'"))
+            continue
+        }
+
+        // Min thresholds (including `quota`)
+        let min_fail: Option<str> = check_min_limits(c, req.min)
+        if min_fail is .Some(reason) {
+            rejected.push((label, reason))
+            continue
+        }
+
+        // Max thresholds
+        let max_fail: Option<str> = check_max_limits(c, req.max)
+        if max_fail is .Some(reason) {
+            rejected.push((label, reason))
+            continue
+        }
+
+        let normalized = c.clone()
+        if normalized.vendor.is_empty() {
+            normalized.vendor = eff_vendor
+        }
+        scored.push(ScoredCandidate { candidate: move normalized, primary })
+    }
+
+    scored.sort_by(|a, b| compare_scored(a, b, lowest))
+
+    // Deduplicate identical (agent_id, model_id)
+    let deduped: Vec<Candidate> = []
+    let seen_pairs: Set<str> = Set.new()
+    for sc in scored {
+        let key = "${sc.candidate.agent_id}\n${sc.candidate.model_id}"
+        if seen_pairs.insert(move key) {
+            deduped.push(sc.candidate.clone())
+        }
+    }
+
+    let picks: Vec<Candidate> = match req.count {
+        .None => deduped
+        .Some(limit) => select_diverse(deduped, limit, req.same_vendor)
+    }
+
+    PickResult {
+        best_measure: measure_name
+        lowest
+        picks
+        rejected
+    }
+}
+
+priv fn check_min_limits(c: Candidate, min_limits: Map<str, f64>) -> Option<str> {
+    for (k, floor) in min_limits.entries() {
+        if comparable_name(k) == "quota" {
+            let .Some(q) = c.quota else { return .Some("quota unknown") }
+            if q < floor {
+                return .Some("quota $q below minimum $floor")
+            }
+        } else {
+            let .Some(v) = c.summary.measure(k) else { return .Some("missing measure '$k'") }
+            if v < floor {
+                return .Some("'$k' $v below minimum $floor")
+            }
+        }
+    }
+    .None
+}
+
+priv fn check_max_limits(c: Candidate, max_limits: Map<str, f64>) -> Option<str> {
+    for (k, ceil) in max_limits.entries() {
+        if comparable_name(k) == "quota" {
+            let .Some(q) = c.quota else { return .Some("quota unknown") }
+            if q > ceil {
+                return .Some("quota $q above maximum $ceil")
+            }
+        } else {
+            let .Some(v) = c.summary.measure(k) else { return .Some("missing measure '$k'") }
+            if v > ceil {
+                return .Some("'$k' $v above maximum $ceil")
+            }
+        }
+    }
+    .None
+}
+
+priv fn compare_scored(a: ScoredCandidate, b: ScoredCandidate, lowest: bool) -> Ordering {
+    let primary_ord: Ordering = if a.primary < b.primary {
+        if lowest { .Less } else { .Greater }
+    } else if a.primary > b.primary {
+        if lowest { .Greater } else { .Less }
+    } else {
+        .Equal
+    }
+    if !(primary_ord is .Equal) {
+        return primary_ord
+    }
+    // Tie-break by higher quota, then agent_id, then model_id.
+    let aq = a.candidate.quota ?? -1.0
+    let bq = b.candidate.quota ?? -1.0
+    if aq > bq {
+        return .Less
+    }
+    if aq < bq {
+        return .Greater
+    }
+    let ac = std.text.cmp(a.candidate.agent_id, b.candidate.agent_id)
+    if !(ac is .Equal) {
+        return ac
+    }
+    std.text.cmp(a.candidate.model_id, b.candidate.model_id)
+}
+
+priv fn select_diverse(ranked: Vec<Candidate>, limit: u64, same_vendor: bool) -> Vec<Candidate> {
+    let out: Vec<Candidate> = []
+    let seen_keys: Set<str> = Set.new()
+    for c in ranked {
+        if out.len() >= limit {
+            break
+        }
+        let diversity_key: str = if !same_vendor && !c.vendor.is_empty() {
+            comparable_name(c.vendor)
+        } else {
+            comparable_name(c.model_id)
+        }
+        if seen_keys.insert(move diversity_key) {
+            out.push(c.clone())
+        }
+    }
+    out
+}

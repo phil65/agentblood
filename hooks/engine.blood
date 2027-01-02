@@ -1,0 +1,283 @@
+/// Standalone hook evaluation engine: compiles filters, evaluates matches, runs trials, and tracks runs.
+namespace hooks
+
+/// Outcome produced when evaluating hooks against an input message.
+@derive(std.Eq)
+pub enum HookOutcome {
+    /// Let the message proceed unchanged.
+    Continue
+    /// Replace the message with a transformed JSON value.
+    Replace(std.json.Value)
+    /// Block / deny the message with a human-readable reason.
+    Block(str)
+    /// Execute an external shell command for the matched message.
+    RunCommand { command: str, wait: bool, timeout_ms: u64 }
+    /// Execute a saved script program for the matched message.
+    RunProgram { program: str, wait: bool, timeout_ms: u64 }
+}
+
+/// Detailed match result returned by [[Engine.first_match]].
+@derive(std.Eq)
+pub struct MatchResult {
+    pub hook_id: str
+    pub matched: std.json.Value
+    pub outcome: HookOutcome
+}
+
+/// Result of trying a hook's `when` / `set` filters on a single input without executing side effects.
+@derive(std.Eq)
+pub enum TrialResult {
+    DoesNotFire
+    Fires {
+        matched: std.json.Value
+        replaced: Option<std.json.Value>
+        program: Option<str>
+    }
+}
+
+priv struct CompiledHook {
+    priv config: HookConfig
+    priv when: Filter
+    priv set: Option<Filter>
+    priv timeout_ms: u64
+}
+
+priv fn compile_hook(move cfg: HookConfig) -> CompiledHook fails { Error } {
+    cfg.validate()?
+    let when = Filter.compile(cfg.when)?
+    let set: Option<Filter> = if cfg.set is .Some(s) {
+        .Some(Filter.compile(s)?)
+    } else {
+        .None
+    }
+    let timeout_ms = cfg.timeout_ms()
+    CompiledHook { config: move cfg, when, set, timeout_ms }
+}
+
+/// In-memory hook engine with compiled filters, bounded recent-message buffer, and secret-safe run history.
+pub struct Engine {
+    priv compiled: Vec<CompiledHook> = []
+    priv history: RunHistory = RunHistory.new()
+    pub recent: Recent = Recent {}
+}
+
+/// Creates an empty hook engine.
+pub fn Engine.new() -> Engine {
+    Engine {}
+}
+
+/// Builds an engine from `configs`, validating all entries and rejecting duplicate IDs.
+pub fn Engine.from_configs(configs: Vec<HookConfig>) -> Engine fails { Error } {
+    let seen: Set<str> = Set.new()
+    let compiled: Vec<CompiledHook> = Vec.with_capacity(configs.len())
+    for cfg in configs {
+        if !seen.insert(cfg.id.clone()) {
+            fail Error.DuplicateId { id: cfg.id.clone() }
+        }
+        compiled.push(compile_hook(cfg.clone())?)
+    }
+    Engine { compiled }
+}
+
+/// Returns all configured hooks in registration order.
+pub fn Engine.configs(e: Engine) -> Vec<HookConfig> {
+    [h.config.clone() for h in e.compiled]
+}
+
+/// Finds the first enabled hook whose `when` filter fires on `input`, returning its ID,
+/// matched value, and computed [[HookOutcome]].
+pub fn Engine.first_match(e: Engine, input: std.json.Value) -> Option<MatchResult> {
+    for h in e.compiled {
+        if h.config.disabled {
+            continue
+        }
+        let matched = h.when.eval(input)
+        if !Filter.is_truthy(matched) {
+            continue
+        }
+        let outcome = outcome_for_hook(h, input, matched)
+        return .Some(MatchResult {
+            hook_id: h.config.id.clone()
+            matched
+            outcome
+        })
+    }
+    .None
+}
+
+/// Evaluates enabled hooks against `input` and returns the first matching hook's [[HookOutcome]],
+/// or `.Continue` if none match.
+pub fn Engine.evaluate(e: Engine, input: std.json.Value) -> HookOutcome {
+    if e.first_match(input) is .Some(m) {
+        return m.outcome
+    }
+    .Continue
+}
+
+/// Interprets a shell command's exit status and output as a [[HookOutcome]].
+/// Exit code `2` blocks with trimmed stderr; exit code `0` parses JSON answers.
+pub fn Engine.parse_command_output(exit_code: i32, stdout: str, stderr: str) -> HookOutcome {
+    if exit_code == 2 {
+        let reason = stderr.trim()
+        return .Block(if reason.is_empty() { "blocked by hook" } else { reason })
+    }
+    if exit_code != 0 {
+        return .Continue
+    }
+    let trimmed = stdout.trim()
+    if !trimmed.starts_with("{") {
+        return .Continue
+    }
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(trimmed)
+    if parsed is .Some(val) {
+        return Engine.parse_program_output(val)
+    }
+    .Continue
+}
+
+/// Interprets a program's JSON return value as a [[HookOutcome]].
+/// Recognizes `{"decision": "deny", "reason": "..."}` as `.Block`, and `{"message": ...}` as `.Replace`.
+pub fn Engine.parse_program_output(val: std.json.Value) -> HookOutcome {
+    if !(val is .Object { .. }) {
+        return .Continue
+    }
+    if val.get_view("decision") is .Some(dec_v) {
+        if dec_v.to_owned().as_str() == .Some("deny") {
+            let reason: str = if val.get_view("reason") is .Some(rv) {
+                rv.to_owned().as_str() ?? "denied by hook"
+            } else {
+                "denied by hook"
+            }
+            return .Block(move reason)
+        }
+        if dec_v.to_owned().as_str() == .Some("allow") {
+            return .Continue
+        }
+    }
+    if val.get_view("message") is .Some(msg_v) {
+        let msg = msg_v.to_owned()
+        if !msg.is_null() {
+            return .Replace(move msg)
+        }
+    }
+    .Continue
+}
+
+/// Inserts or replaces a hook in the engine, returning `true` if an existing hook with the same ID was replaced.
+pub fn Engine.set_hook(mut e: Engine, move cfg: HookConfig) -> bool fails { Error } {
+    let hook = compile_hook(move cfg)?
+    for i in 0..e.compiled.len() {
+        if e.compiled[i].config.id == hook.config.id {
+            e.compiled[i] = move hook
+            return true
+        }
+    }
+    e.compiled.push(move hook)
+    false
+}
+
+/// Removes the hook with `id`, returning `true` if it was present.
+pub fn Engine.remove_hook(mut e: Engine, id: str) -> bool {
+    let kept: Vec<CompiledHook> = Vec.with_capacity(e.compiled.len())
+    let removed = false
+    for h in e.compiled {
+        if h.config.id == id {
+            removed = true
+        } else {
+            kept.push(h.clone())
+        }
+    }
+    e.compiled = move kept
+    removed
+}
+
+/// Evaluates `when` and optional `set` filters over `inputs` without executing commands or programs.
+pub fn Engine.try_hook(
+    _e: Engine,
+    when: str,
+    set: Option<str>,
+    inputs: Vec<std.json.Value>,
+    program: Option<str> = .None,
+) -> Vec<TrialResult> fails { Error } {
+    let when_filter = Filter.compile(when)?
+    let set_filter: Option<Filter> = if set is .Some(s) {
+        .Some(Filter.compile(s)?)
+    } else {
+        .None
+    }
+    let out: Vec<TrialResult> = Vec.with_capacity(inputs.len())
+    for input in inputs {
+        let matched = when_filter.eval(input)
+        if !Filter.is_truthy(matched) {
+            out.push(.DoesNotFire)
+            continue
+        }
+        let with_match = attach_match(input, matched)
+        let replaced: Option<std.json.Value> = if set_filter is .Some(sf) {
+            let v = sf.eval(with_match)
+            if v.is_null() { .None } else { .Some(move v) }
+        } else {
+            .None
+        }
+        out.push(.Fires {
+            matched
+            replaced
+            program: program.clone()
+        })
+    }
+    out
+}
+
+/// Records a secret-safe run summary for `hook_id` (keeps at most 5 per hook; never stores raw input).
+pub fn Engine.record_run(
+    mut e: Engine,
+    hook_id: str,
+    input: std.json.Value,
+    outcome: str,
+    went_wrong: bool = false,
+    timestamp_ns: u64 = 0,
+) {
+    e.history.record(hook_id, input, outcome, went_wrong, timestamp_ns)
+}
+
+/// Returns the retained run summaries for `hook_id`, oldest first.
+pub fn Engine.runs(e: Engine, hook_id: str) -> Vec<HookRun> {
+    e.history.runs(hook_id)
+}
+
+priv fn outcome_for_hook(
+    h: CompiledHook,
+    input: std.json.Value,
+    matched: std.json.Value,
+) -> HookOutcome {
+    if h.set is .Some(set_filter) {
+        let with_match = attach_match(input, matched)
+        let replaced = set_filter.eval(with_match)
+        if replaced.is_null() {
+            return .Continue
+        }
+        return .Replace(move replaced)
+    }
+    if h.config.run is .Some(cmd) {
+        return .RunCommand {
+            command: cmd.clone()
+            wait: h.config.wait
+            timeout_ms: h.timeout_ms
+        }
+    }
+    if h.config.program is .Some(prog) {
+        return .RunProgram {
+            program: prog.clone()
+            wait: h.config.wait
+            timeout_ms: h.timeout_ms
+        }
+    }
+    .Continue
+}
+
+priv fn attach_match(input: std.json.Value, matched: std.json.Value) -> std.json.Value {
+    if !(input is .Object { .. }) {
+        return input.clone()
+    }
+    set_object_field(input, "match", matched.clone())
+}

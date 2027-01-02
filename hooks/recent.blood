@@ -1,0 +1,190 @@
+/// Bounded recent-message ring buffer for `try_hook` and secret-safe hook run history.
+namespace hooks
+
+/// Default maximum number of recent messages kept in memory.
+pub const DEFAULT_RECENT_CAPACITY: u64 = 64
+
+/// Maximum serialized JSON byte size for all retained recent messages (4 MiB).
+priv const MAX_RECENT_BYTES: u64 = 4 * 1024 * 1024
+
+/// Maximum number of recent executions retained per hook ID.
+pub const MAX_RUNS_PER_HOOK: u64 = 5
+
+priv struct KeptMessage {
+    priv agent: Option<str>
+    priv session: Option<str>
+    priv part_of: Option<str>
+    priv payload: std.json.Value
+    priv byte_len: u64
+}
+
+/// Bounded in-memory ring buffer of recent hook inputs (used by `try_hook`).
+pub struct Recent {
+    priv capacity: u64 = DEFAULT_RECENT_CAPACITY
+    priv total_bytes: u64 = 0
+    priv entries: Vec<KeptMessage> = []
+}
+
+/// Creates a bounded `Recent` buffer holding at most `capacity` messages (minimum 1).
+pub fn Recent.new(capacity: u64 = DEFAULT_RECENT_CAPACITY) -> Recent {
+    let cap = if capacity == 0 { 1u64 } else { capacity }
+    Recent { capacity: cap }
+}
+
+/// Records `payload` in the buffer. Consecutive messages for the same session with the same
+/// non-empty `part_of` key coalesce so only the latest chunk is kept.
+pub fn Recent.add(mut r: Recent, payload: std.json.Value, part_of: Option<str> = .None) {
+    let byte_len = payload.encode().len()
+    if byte_len > MAX_RECENT_BYTES / 4 {
+        return
+    }
+    let agent = nested_str(payload, "agent", "id")
+    let session = nested_str(payload, "session", "id")
+
+    // Coalesce consecutive chunks belonging to the same session and `part_of`.
+    if part_of is .Some(part_key) {
+        let last_for_session: Option<u64> = .None
+        let i = r.entries.len()
+        while i > 0 {
+            i -= 1
+            if r.entries[i].session == session {
+                last_for_session = .Some(i)
+                break
+            }
+        }
+        if last_for_session is .Some(idx) && r.entries[idx].part_of == .Some(part_key.clone()) {
+            let old_len = r.entries[idx].byte_len
+            if r.total_bytes >= old_len {
+                r.total_bytes -= old_len
+            }
+            remove_at(mut r.entries, idx)
+        }
+    }
+
+    r.total_bytes += byte_len
+    r.entries.push(KeptMessage {
+        agent: move agent
+        session: move session
+        part_of: part_of.clone()
+        payload: payload.clone()
+        byte_len
+    })
+
+    while r.entries.len() > r.capacity || r.total_bytes > MAX_RECENT_BYTES {
+        if r.entries.is_empty() { break }
+        let dropped_len = r.entries[0].byte_len
+        if r.total_bytes >= dropped_len {
+            r.total_bytes -= dropped_len
+        } else {
+            r.total_bytes = 0
+        }
+        remove_at(mut r.entries, 0)
+    }
+}
+
+/// Returns retained messages, optionally filtered by `session`, oldest first.
+pub fn Recent.messages(r: Recent, session: Option<str> = .None) -> Vec<std.json.Value> {
+    r.messages_filtered(.None, session)
+}
+
+/// Returns retained messages filtered by optional `agent` and `session`, oldest first.
+pub fn Recent.messages_filtered(
+    r: Recent,
+    agent: Option<str> = .None,
+    session: Option<str> = .None,
+) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for entry in r.entries {
+        if agent is .Some(want_agent) && entry.agent != .Some(want_agent.clone()) {
+            continue
+        }
+        if session is .Some(want_session) && entry.session != .Some(want_session.clone()) {
+            continue
+        }
+        out.push(entry.payload.clone())
+    }
+    out
+}
+
+/// Number of retained messages.
+pub fn Recent.len(r: Recent) -> u64 {
+    r.entries.len()
+}
+
+/// Clears all retained messages.
+pub fn Recent.clear(mut r: Recent) {
+    r.entries.clear()
+    r.total_bytes = 0
+}
+
+/// Record of one hook execution. Intentionally omits raw message payloads so secrets
+/// present in hook inputs can never leak into run history or logs.
+@derive(std.Eq, std.Json)
+pub struct HookRun {
+    pub hook_id: str
+    pub timestamp_ns: u64
+    @std.Json(omit_empty)
+    pub agent: Option<str> = .None
+    @std.Json(omit_empty)
+    pub session: Option<str> = .None
+    pub outcome: str
+    pub went_wrong: bool = false
+}
+
+/// Per-hook bounded execution history (at most [[MAX_RUNS_PER_HOOK]] entries per hook ID).
+pub struct RunHistory {
+    priv by_hook: std.OrderedMap<str, Vec<HookRun>> = std.OrderedMap.new()
+}
+
+/// Creates an empty run history.
+pub fn RunHistory.new() -> RunHistory {
+    RunHistory {}
+}
+
+/// Records an execution of `hook_id`, extracting only `agent.id` and `session.id` from `input`
+/// (never storing the raw message input). Retains at most [[MAX_RUNS_PER_HOOK]] runs per hook.
+pub fn RunHistory.record(
+    mut h: RunHistory,
+    hook_id: str,
+    input: std.json.Value,
+    outcome: str,
+    went_wrong: bool = false,
+    timestamp_ns: u64 = 0,
+) {
+    let run = HookRun {
+        hook_id: hook_id.clone()
+        timestamp_ns
+        agent: nested_str(input, "agent", "id")
+        session: nested_str(input, "session", "id")
+        outcome: outcome.clone()
+        went_wrong
+    }
+    let list: Vec<HookRun> = h.by_hook.get_cloned(hook_id) ?? []
+    list.push(move run)
+    if list.len() > MAX_RUNS_PER_HOOK {
+        let start = list.len() - MAX_RUNS_PER_HOOK
+        list = list.slice(start, list.len())
+    }
+    h.by_hook.insert(hook_id.clone(), move list)
+}
+
+/// Returns the retained runs for `hook_id`, oldest first.
+pub fn RunHistory.runs(h: RunHistory, hook_id: str) -> Vec<HookRun> {
+    h.by_hook.get_cloned(hook_id) ?? []
+}
+
+priv fn nested_str(input: std.json.Value, outer: str, inner: str) -> Option<str> {
+    let .Some(parent) = input.get_view(outer) else { return .None }
+    let .Some(child) = parent.to_owned().get_view(inner) else { return .None }
+    child.to_owned().as_str()
+}
+
+priv fn remove_at(mut items: Vec<KeptMessage>, idx: u64) {
+    let out: Vec<KeptMessage> = Vec.with_capacity(if items.len() > 0 { items.len() - 1 } else { 0 })
+    for i in 0..items.len() {
+        if i != idx {
+            out.push(items[i].clone())
+        }
+    }
+    items = move out
+}

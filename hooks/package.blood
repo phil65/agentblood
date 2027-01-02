@@ -1,0 +1,6 @@
+/// `hooks`: standalone JSON filter and hook engine with bounded recent-message and run history.
+Package {
+    name: "hooks"
+    version: "0.1.0"
+    deps: []
+}

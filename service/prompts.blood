@@ -1,0 +1,279 @@
+/// Active and queued prompt tracking with per-agent concurrency limits.
+namespace agentblood.service
+
+/// Maximum preview length kept for a running prompt.
+priv const PREVIEW_LIMIT: u64 = 100
+
+/// Unique identifier for a tracked prompt execution.
+@derive(std.Copy, std.Eq, std.Hash, std.Show, std.Json)
+pub struct PromptId {
+    pub raw: u64
+}
+
+/// Lifecycle state of a tracked prompt.
+@derive(std.Copy, std.Eq, std.Show, std.Json)
+pub enum PromptStatus {
+    Queued
+    Running
+    WaitingQuestion
+    Completed
+    Cancelled
+    Failed
+}
+
+/// Returns `true` when the prompt occupies an active concurrency slot on its agent.
+pub fn PromptStatus.is_active(s: PromptStatus) -> bool {
+    s is .Running | .WaitingQuestion
+}
+
+/// Snapshot of a tracked prompt.
+@derive(std.Eq, std.Json)
+pub struct RunningPrompt {
+    pub id: PromptId
+    pub agent_id: str
+    @std.Json(omit_empty)
+    pub session_id: Option<str> = .None
+    @std.Json(omit_empty)
+    pub caller: Option<str> = .None
+    pub cwd: str = ""
+    pub preview: str = ""
+    pub status: PromptStatus
+    pub started_ns: u64 = 0
+    @std.Json(omit_empty)
+    pub waiting_question: Option<str> = .None
+    @std.Json(omit_empty)
+    pub error: Option<str> = .None
+    @std.Json(omit_empty)
+    pub cancelled_by: Option<str> = .None
+}
+
+/// Tracks active and queued prompts across agents, enforcing per-agent concurrency limits.
+pub struct PromptTracker {
+    priv next_id: u64 = 1
+    priv default_concurrency: u64 = 1
+    priv agent_limits: Map<str, u64> = Map.new()
+    priv prompts: std.OrderedMap<u64, RunningPrompt> = std.OrderedMap.new()
+}
+
+/// Creates a `PromptTracker` with a default per-agent concurrency limit (minimum 1).
+pub fn PromptTracker.new(default_concurrency: u64 = 1) -> PromptTracker {
+    let lim = if default_concurrency == 0 { 1u64 } else { default_concurrency }
+    PromptTracker { default_concurrency: lim }
+}
+
+/// Sets a per-agent concurrency limit (minimum 1).
+pub fn PromptTracker.set_agent_limit(mut t: PromptTracker, agent_id: str, limit: u64) {
+    let lim = if limit == 0 { 1u64 } else { limit }
+    t.agent_limits.insert(agent_id.clone(), lim)
+}
+
+/// Returns the effective concurrency limit for `agent_id`.
+pub fn PromptTracker.limit_for(t: PromptTracker, agent_id: str) -> u64 {
+    t.agent_limits.lookup(agent_id) ?? t.default_concurrency
+}
+
+/// Number of currently active (`Running` or `WaitingQuestion`) prompts on `agent_id`.
+pub fn PromptTracker.active_count(t: PromptTracker, agent_id: str) -> u64 {
+    let count: u64 = 0
+    for p in t.prompts.values() {
+        if p.agent_id == agent_id && p.status.is_active() {
+            count += 1
+        }
+    }
+    count
+}
+
+/// Starts a prompt for `agent_id`. If `agent_id` is already at its concurrency limit,
+/// the prompt is automatically placed in `.Queued` status until a slot opens.
+pub fn PromptTracker.start(
+    mut t: PromptTracker,
+    agent_id: str,
+    prompt_text: str,
+    session_id: Option<str> = .None,
+    caller: Option<str> = .None,
+    cwd: str = "",
+) -> RunningPrompt needs { std.sys.Clock } {
+    let active = t.active_count(agent_id)
+    let limit = t.limit_for(agent_id)
+    let status: PromptStatus = if active < limit { .Running } else { .Queued }
+    t.insert_prompt(agent_id, prompt_text, session_id, caller, cwd, status)
+}
+
+/// Explicitly enqueues a prompt in `.Queued` status for `agent_id`.
+pub fn PromptTracker.queue(
+    mut t: PromptTracker,
+    agent_id: str,
+    prompt_text: str,
+    session_id: Option<str> = .None,
+    caller: Option<str> = .None,
+    cwd: str = "",
+) -> RunningPrompt needs { std.sys.Clock } {
+    t.insert_prompt(agent_id, prompt_text, session_id, caller, cwd, .Queued)
+}
+
+priv fn PromptTracker.insert_prompt(
+    mut t: PromptTracker,
+    agent_id: str,
+    prompt_text: str,
+    session_id: Option<str>,
+    caller: Option<str>,
+    cwd: str,
+    status: PromptStatus,
+) -> RunningPrompt needs { std.sys.Clock } {
+    let id = PromptId { raw: t.next_id }
+    t.next_id += 1
+    let entry = RunningPrompt {
+        id
+        agent_id: agent_id.clone()
+        session_id: session_id.clone()
+        caller: caller.clone()
+        cwd: cwd.clone()
+        preview: prompt_preview(prompt_text)
+        status
+        started_ns: std.sys.Clock.now()
+    }
+    t.prompts.insert(id.raw, entry.clone())
+    entry
+}
+
+/// Marks a running prompt as waiting for a user/client question answer.
+pub fn PromptTracker.mark_waiting(
+    mut t: PromptTracker,
+    id: PromptId,
+    question_summary: str,
+) fails { Error } {
+    let .Some(entry) = t.prompts.get_cloned(id.raw) else {
+        fail Error.NotFound { message: "unknown prompt ${id.raw}" }
+    }
+    if !(entry.status is .Running | .WaitingQuestion) {
+        fail Error.InvalidInput { message: "prompt ${id.raw} is not running" }
+    }
+    entry.status = .WaitingQuestion
+    entry.waiting_question = .Some(question_summary.clone())
+    t.prompts.insert(id.raw, move entry)
+}
+
+/// Clears the waiting state on a prompt, returning it to `.Running`.
+pub fn PromptTracker.clear_waiting(mut t: PromptTracker, id: PromptId) fails { Error } {
+    let .Some(entry) = t.prompts.get_cloned(id.raw) else {
+        fail Error.NotFound { message: "unknown prompt ${id.raw}" }
+    }
+    if entry.status is .WaitingQuestion {
+        entry.status = .Running
+        entry.waiting_question = .None
+        t.prompts.insert(id.raw, move entry)
+    }
+}
+
+/// Marks prompt `id` as `.Completed` and promotes the next queued prompt for the same agent, if any.
+pub fn PromptTracker.finish(mut t: PromptTracker, id: PromptId) -> Option<PromptId> fails { Error } {
+    let .Some(entry) = t.prompts.get_cloned(id.raw) else {
+        fail Error.NotFound { message: "unknown prompt ${id.raw}" }
+    }
+    let agent_id = entry.agent_id.clone()
+    let was_active = entry.status.is_active()
+    entry.status = .Completed
+    entry.waiting_question = .None
+    t.prompts.insert(id.raw, move entry)
+    if was_active { t.promote_next(agent_id) } else { .None }
+}
+
+/// Marks prompt `id` as `.Failed` with `reason` and promotes the next queued prompt for the same agent, if any.
+pub fn PromptTracker.fail_prompt(
+    mut t: PromptTracker,
+    id: PromptId,
+    reason: str,
+) -> Option<PromptId> fails { Error } {
+    let .Some(entry) = t.prompts.get_cloned(id.raw) else {
+        fail Error.NotFound { message: "unknown prompt ${id.raw}" }
+    }
+    let agent_id = entry.agent_id.clone()
+    let was_active = entry.status.is_active()
+    entry.status = .Failed
+    entry.waiting_question = .None
+    entry.error = .Some(reason.clone())
+    t.prompts.insert(id.raw, move entry)
+    if was_active { t.promote_next(agent_id) } else { .None }
+}
+
+/// Cancels prompt `id` (whether active or queued), promoting the next queued prompt if a slot opened.
+pub fn PromptTracker.cancel(
+    mut t: PromptTracker,
+    id: PromptId,
+    by: Option<str> = .None,
+) -> Option<PromptId> fails { Error } {
+    let .Some(entry) = t.prompts.get_cloned(id.raw) else {
+        fail Error.NotFound { message: "unknown prompt ${id.raw}" }
+    }
+    if !(entry.status is .Queued | .Running | .WaitingQuestion) {
+        fail Error.InvalidInput { message: "prompt ${id.raw} is already finished (${entry.status})" }
+    }
+    let agent_id = entry.agent_id.clone()
+    let was_active = entry.status.is_active()
+    entry.status = .Cancelled
+    entry.waiting_question = .None
+    entry.cancelled_by = by.clone()
+    t.prompts.insert(id.raw, move entry)
+    if was_active { t.promote_next(agent_id) } else { .None }
+}
+
+/// Looks up a prompt by ID.
+pub fn PromptTracker.get(t: PromptTracker, id: PromptId) -> Option<RunningPrompt> {
+    t.prompts.get_cloned(id.raw)
+}
+
+/// Lists all active (`Running` or `WaitingQuestion`) prompts, oldest first.
+pub fn PromptTracker.list_active(t: PromptTracker) -> Vec<RunningPrompt> {
+    [p.clone() for p in t.prompts.values() if p.status.is_active()]
+}
+
+/// Lists all `Queued` prompts, oldest first.
+pub fn PromptTracker.list_queued(t: PromptTracker) -> Vec<RunningPrompt> {
+    [p.clone() for p in t.prompts.values() if p.status is .Queued]
+}
+
+/// Lists all active and queued prompts, oldest first.
+pub fn PromptTracker.list_running_and_queued(t: PromptTracker) -> Vec<RunningPrompt> {
+    [p.clone() for p in t.prompts.values() if p.status.is_active() || p.status is .Queued]
+}
+
+priv fn PromptTracker.promote_next(mut t: PromptTracker, agent_id: str) -> Option<PromptId> {
+    if t.active_count(agent_id) >= t.limit_for(agent_id) {
+        return .None
+    }
+    for i in 0..t.prompts.len() {
+        let .Some(pv) = t.prompts.value_view_at(i) else { continue }
+        if pv.agent_id == agent_id && pv.status is .Queued {
+            let next = pv.to_owned()
+            let pid = next.id
+            next.status = .Running
+            t.prompts.insert(pid.raw, move next)
+            return .Some(pid)
+        }
+    }
+    .None
+}
+
+priv fn prompt_preview(text: str) -> str {
+    let words: Vec<str> = []
+    for line in text.lines() {
+        for part in line.split(" ") {
+            let trimmed = part.trim()
+            if !trimmed.is_empty() {
+                words.push(move trimmed)
+            }
+        }
+    }
+    let joined = std.text.join(words, " ")
+    let out = std.text.Builder.new()
+    let count: u64 = 0
+    for c in joined.chars() {
+        if count >= PREVIEW_LIMIT {
+            out.push_str("...")
+            return out.finish()
+        }
+        out.push_char(c)
+        count += 1
+    }
+    out.finish()
+}

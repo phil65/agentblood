@@ -1,0 +1,1139 @@
+/// Pure-Blood JSON filter and transform expression language for hooks.
+namespace hooks
+
+/// A compiled JSON filter/transform expression.
+@derive(std.Eq)
+pub struct Filter {
+    pub source: str
+    priv nodes: Vec<ExprNode>
+    priv root: u64
+}
+
+@derive(std.Eq)
+priv enum Token {
+    Dot
+    Pipe
+    Comma
+    Colon
+    LParen
+    RParen
+    LBracket
+    RBracket
+    LBrace
+    RBrace
+    Question
+    Alt
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+    Assign
+    PlusAssign
+    Plus
+    Minus
+    And
+    Or
+    Not
+    Null
+    True
+    False
+    Ident { text: str }
+    Str { text: str }
+    Int { value: i64 }
+    Float { value: f64 }
+    Eof
+}
+
+@derive(std.Copy, std.Eq)
+priv enum BinOp {
+    Pipe
+    Alt
+    Or
+    And
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+    Add
+    Sub
+}
+
+@derive(std.Copy, std.Eq)
+priv enum Builtin0 {
+    Length
+    TypeName
+    NotSelf
+    Keys
+}
+
+@derive(std.Copy, std.Eq)
+priv enum Builtin1 {
+    Contains
+    StartsWith
+    EndsWith
+    Has
+}
+
+@derive(std.Eq)
+priv enum PathStep {
+    Field { name: str }
+    Index { expr: u64 }
+}
+
+@derive(std.Eq)
+priv enum ObjEntry {
+    Static { key: str, value: u64 }
+    Dynamic { key_expr: u64, value: u64 }
+}
+
+@derive(std.Eq)
+priv enum ExprNode {
+    Identity
+    Null
+    Bool { value: bool }
+    Int { value: i64 }
+    Float { value: f64 }
+    Str { value: str }
+    Field { target: u64, name: str }
+    Index { target: u64, index: u64 }
+    Optional { target: u64 }
+    Not { target: u64 }
+    Neg { target: u64 }
+    Binary { op: BinOp, left: u64, right: u64 }
+    Call0 { kind: Builtin0 }
+    Call1 { kind: Builtin1, arg: u64 }
+    Array { items: Vec<u64> }
+    Object { entries: Vec<ObjEntry> }
+    Assign { steps: Vec<PathStep>, rhs: u64, plus_assign: bool }
+}
+
+/// Returns `true` when `v` is truthy under jq semantics (everything except `null` and `false`).
+pub fn Filter.is_truthy(v: std.json.Value) -> bool {
+    match v {
+        .Null => false
+        .Bool { value } => value
+        .Number { .. } | .Str { .. } | .List { .. } | .Object { .. } => true
+    }
+}
+
+/// Compiles `source` into a `Filter`, failing with `Error.FilterSyntax` on invalid syntax.
+pub fn Filter.compile(source: str) -> Filter fails { Error } {
+    let tokens = tokenize(source)?
+    let parser = Parser { tokens, pos: 0, nodes: [] }
+    let root = parser.parse_pipe()?
+    if !(parser.peek() is .Eof) {
+        fail Error.FilterSyntax { message: "unexpected trailing token in filter: '$source'" }
+    }
+    Filter { source: source.clone(), nodes: move parser.nodes, root }
+}
+
+/// Evaluates the compiled filter against `input`.
+pub fn Filter.eval(f: Filter, input: std.json.Value) -> std.json.Value {
+    eval_node(f.nodes, f.root, input)
+}
+
+// ---------------------------------------------------------------------------
+// Lexer
+// ---------------------------------------------------------------------------
+
+priv fn tokenize(source: str) -> Vec<Token> fails { Error } {
+    let out: Vec<Token> = []
+    let len = source.len()
+    let i: u64 = 0
+    while i < len {
+        let b = source.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            i += 1
+            continue
+        }
+        if b == '.' {
+            out.push(.Dot)
+            i += 1
+        } else if b == '|' {
+            out.push(.Pipe)
+            i += 1
+        } else if b == ',' {
+            out.push(.Comma)
+            i += 1
+        } else if b == ':' {
+            out.push(.Colon)
+            i += 1
+        } else if b == '(' {
+            out.push(.LParen)
+            i += 1
+        } else if b == ')' {
+            out.push(.RParen)
+            i += 1
+        } else if b == '[' {
+            out.push(.LBracket)
+            i += 1
+        } else if b == ']' {
+            out.push(.RBracket)
+            i += 1
+        } else if b == '{' {
+            out.push(.LBrace)
+            i += 1
+        } else if b == '}' {
+            out.push(.RBrace)
+            i += 1
+        } else if b == '?' {
+            out.push(.Question)
+            i += 1
+        } else if b == '/' {
+            if i + 1 < len && source.byte(i + 1) == '/' {
+                out.push(.Alt)
+                i += 2
+            } else {
+                fail Error.FilterSyntax { message: "unexpected '/' at byte $i (expected '//')" }
+            }
+        } else if b == '=' {
+            if i + 1 < len && source.byte(i + 1) == '=' {
+                out.push(.Eq)
+                i += 2
+            } else {
+                out.push(.Assign)
+                i += 1
+            }
+        } else if b == '!' {
+            if i + 1 < len && source.byte(i + 1) == '=' {
+                out.push(.Ne)
+                i += 2
+            } else {
+                fail Error.FilterSyntax { message: "unexpected '!' at byte $i (use '!=' or 'not')" }
+            }
+        } else if b == '<' {
+            if i + 1 < len && source.byte(i + 1) == '=' {
+                out.push(.Le)
+                i += 2
+            } else {
+                out.push(.Lt)
+                i += 1
+            }
+        } else if b == '>' {
+            if i + 1 < len && source.byte(i + 1) == '=' {
+                out.push(.Ge)
+                i += 2
+            } else {
+                out.push(.Gt)
+                i += 1
+            }
+        } else if b == '+' {
+            if i + 1 < len && source.byte(i + 1) == '=' {
+                out.push(.PlusAssign)
+                i += 2
+            } else {
+                out.push(.Plus)
+                i += 1
+            }
+        } else if b == '-' {
+            out.push(.Minus)
+            i += 1
+        } else if b == '"' {
+            let s = scan_string(source, mut i)?
+            out.push(.Str { text: move s })
+        } else if std.text.is_ascii_digit(b) {
+            let tok = scan_number(source, mut i)?
+            out.push(move tok)
+        } else if is_ident_start(b) {
+            let start = i
+            while i < len && is_ident_cont(source.byte(i)) {
+                i += 1
+            }
+            let word = source[start..i].clone()
+            match word {
+                "and" => out.push(.And)
+                "or" => out.push(.Or)
+                "not" => out.push(.Not)
+                "null" => out.push(.Null)
+                "true" => out.push(.True)
+                "false" => out.push(.False)
+                _ => out.push(.Ident { text: move word })
+            }
+        } else {
+            fail Error.FilterSyntax { message: "unexpected character at byte $i" }
+        }
+    }
+    out.push(.Eof)
+    out
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    std.text.is_ascii_alpha(b) || b == '_'
+}
+
+priv fn is_ident_cont(b: u8) -> bool {
+    std.text.is_ascii_alpha(b) || std.text.is_ascii_digit(b) || b == '_'
+}
+
+priv fn scan_string(source: str, mut i: u64) -> str fails { Error } {
+    let len = source.len()
+    i += 1 // opening '"'
+    let buf = std.text.Builder.new()
+    while i < len {
+        let b = source.byte(i)
+        if b == '"' {
+            i += 1
+            return buf.finish()
+        }
+        if b == '\\' {
+            i += 1
+            if i >= len {
+                fail Error.FilterSyntax { message: "unterminated escape in string literal" }
+            }
+            let esc = source.byte(i)
+            match esc {
+                '"' => buf.push_byte('"')
+                '\\' => buf.push_byte('\\')
+                '/' => buf.push_byte('/')
+                'n' => buf.push_byte('\n')
+                'r' => buf.push_byte('\r')
+                't' => buf.push_byte('\t')
+                _ => fail Error.FilterSyntax { message: "unsupported escape sequence in string literal" }
+            }
+            i += 1
+        } else {
+            let dec = std.text.decode_char(source, i)
+            buf.push_char(dec.c)
+            i += dec.len
+        }
+    }
+    fail Error.FilterSyntax { message: "unterminated string literal" }
+}
+
+priv fn scan_number(source: str, mut i: u64) -> Token fails { Error } {
+    let len = source.len()
+    let start = i
+    while i < len && std.text.is_ascii_digit(source.byte(i)) {
+        i += 1
+    }
+    let is_float = false
+    if i < len && source.byte(i) == '.' && i + 1 < len && std.text.is_ascii_digit(source.byte(i + 1)) {
+        is_float = true
+        i += 1
+        while i < len && std.text.is_ascii_digit(source.byte(i)) {
+            i += 1
+        }
+    }
+    if i < len && (source.byte(i) == 'e' || source.byte(i) == 'E') {
+        is_float = true
+        i += 1
+        if i < len && (source.byte(i) == '+' || source.byte(i) == '-') {
+            i += 1
+        }
+        let exp_start = i
+        while i < len && std.text.is_ascii_digit(source.byte(i)) {
+            i += 1
+        }
+        if i == exp_start {
+            fail Error.FilterSyntax { message: "invalid exponent in number literal" }
+        }
+    }
+    let raw = source[start..i].clone()
+    if is_float {
+        let v: f64 = try {
+            std.num.parse_f64(raw)?
+        } catch {
+            std.Malformed { .. } => fail Error.FilterSyntax { message: "invalid float literal '$raw'" }
+        }
+        .Float { value: v }
+    } else {
+        let v: i64 = try {
+            std.num.parse_i64(raw)?
+        } catch {
+            std.Malformed { .. } => fail Error.FilterSyntax { message: "invalid integer literal '$raw'" }
+            std.Overflow => fail Error.FilterSyntax { message: "integer literal overflow '$raw'" }
+        }
+        .Int { value: v }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Recursive-descent parser into flat node arena
+// ---------------------------------------------------------------------------
+
+priv struct Parser {
+    priv tokens: Vec<Token>
+    priv pos: u64
+    priv nodes: Vec<ExprNode>
+}
+
+priv fn Parser.peek(p: Parser) -> Token {
+    p.tokens.get_cloned(p.pos) ?? .Eof
+}
+
+priv fn Parser.advance(mut p: Parser) -> Token {
+    let tok = p.peek()
+    if p.pos < p.tokens.len() {
+        p.pos += 1
+    }
+    tok
+}
+
+priv fn Parser.push(mut p: Parser, move node: ExprNode) -> u64 {
+    let idx = p.nodes.len()
+    p.nodes.push(move node)
+    idx
+}
+
+priv fn Parser.expect_rparen(mut p: Parser) fails { Error } {
+    if !(p.advance() is .RParen) {
+        fail Error.FilterSyntax { message: "expected ')'" }
+    }
+}
+
+priv fn Parser.expect_rbracket(mut p: Parser) fails { Error } {
+    if !(p.advance() is .RBracket) {
+        fail Error.FilterSyntax { message: "expected ']'" }
+    }
+}
+
+priv fn Parser.parse_pipe(mut p: Parser) -> u64 fails { Error } {
+    let left = p.parse_assign()?
+    while p.peek() is .Pipe {
+        let _ = p.advance()
+        let right = p.parse_assign()?
+        left = p.push(.Binary { op: .Pipe, left, right })
+    }
+    left
+}
+
+priv fn Parser.parse_assign(mut p: Parser) -> u64 fails { Error } {
+    let left = p.parse_alt()?
+    let tok = p.peek()
+    if tok is .Assign || tok is .PlusAssign {
+        let plus_assign = tok is .PlusAssign
+        let _ = p.advance()
+        let steps = extract_path(p.nodes, left)?
+        let rhs = p.parse_assign()?
+        return p.push(.Assign { steps, rhs, plus_assign })
+    }
+    left
+}
+
+priv fn extract_path(nodes: Vec<ExprNode>, idx: u64) -> Vec<PathStep> fails { Error } {
+    let rev: Vec<PathStep> = []
+    let cur = idx
+    while true {
+        match nodes[cur] {
+            .Identity => break
+            .Optional { target } => cur = target
+            .Field { target, name } => {
+                rev.push(.Field { name: name.clone() })
+                cur = target
+            }
+            .Index { target, index } => {
+                rev.push(.Index { expr: index })
+                cur = target
+            }
+            _ => fail Error.FilterSyntax { message: "assignment left-hand side must be a field/index path" }
+        }
+    }
+    let steps: Vec<PathStep> = Vec.with_capacity(rev.len())
+    let k = rev.len()
+    while k > 0 {
+        k -= 1
+        steps.push(rev[k].clone())
+    }
+    steps
+}
+
+priv fn Parser.parse_alt(mut p: Parser) -> u64 fails { Error } {
+    let left = p.parse_or()?
+    while p.peek() is .Alt {
+        let _ = p.advance()
+        let right = p.parse_or()?
+        left = p.push(.Binary { op: .Alt, left, right })
+    }
+    left
+}
+
+priv fn Parser.parse_or(mut p: Parser) -> u64 fails { Error } {
+    let left = p.parse_and()?
+    while p.peek() is .Or {
+        let _ = p.advance()
+        let right = p.parse_and()?
+        left = p.push(.Binary { op: .Or, left, right })
+    }
+    left
+}
+
+priv fn Parser.parse_and(mut p: Parser) -> u64 fails { Error } {
+    let left = p.parse_cmp()?
+    while p.peek() is .And {
+        let _ = p.advance()
+        let right = p.parse_cmp()?
+        left = p.push(.Binary { op: .And, left, right })
+    }
+    left
+}
+
+priv fn Parser.parse_cmp(mut p: Parser) -> u64 fails { Error } {
+    let left = p.parse_add()?
+    let op_opt: Option<BinOp> = match p.peek() {
+        .Eq => .Some(.Eq)
+        .Ne => .Some(.Ne)
+        .Lt => .Some(.Lt)
+        .Le => .Some(.Le)
+        .Gt => .Some(.Gt)
+        .Ge => .Some(.Ge)
+        _ => .None
+    }
+    if op_opt is .Some(op) {
+        let _ = p.advance()
+        let right = p.parse_add()?
+        return p.push(.Binary { op, left, right })
+    }
+    left
+}
+
+priv fn Parser.parse_add(mut p: Parser) -> u64 fails { Error } {
+    let left = p.parse_unary()?
+    while true {
+        let op_opt: Option<BinOp> = match p.peek() {
+            .Plus => .Some(.Add)
+            .Minus => .Some(.Sub)
+            _ => .None
+        }
+        let .Some(op) = op_opt else { break }
+        let _ = p.advance()
+        let right = p.parse_unary()?
+        left = p.push(.Binary { op, left, right })
+    }
+    left
+}
+
+priv fn is_expr_terminator(tok: Token) -> bool {
+    match tok {
+        .Eof | .Pipe | .Comma | .RParen | .RBracket | .RBrace | .And | .Or | .Alt | .Eq | .Ne | .Lt | .Le | .Gt | .Ge => true
+        _ => false
+    }
+}
+
+priv fn Parser.parse_unary(mut p: Parser) -> u64 fails { Error } {
+    if p.peek() is .Not {
+        let _ = p.advance()
+        if is_expr_terminator(p.peek()) {
+            return p.push(.Call0 { kind: .NotSelf })
+        }
+        let target = p.parse_unary()?
+        return p.push(.Not { target })
+    }
+    if p.peek() is .Minus {
+        let _ = p.advance()
+        let target = p.parse_unary()?
+        return p.push(.Neg { target })
+    }
+    p.parse_postfix()?
+}
+
+priv fn Parser.parse_postfix(mut p: Parser) -> u64 fails { Error } {
+    let expr = p.parse_primary()?
+    while true {
+        match p.peek() {
+            .Dot => {
+                let _ = p.advance()
+                match p.advance() {
+                    .Ident { text } => expr = p.push(.Field { target: expr, name: move text })
+                    .Str { text } => expr = p.push(.Field { target: expr, name: move text })
+                    _ => fail Error.FilterSyntax { message: "expected field name after '.'" }
+                }
+            }
+            .LBracket => {
+                let _ = p.advance()
+                let idx = p.parse_pipe()?
+                p.expect_rbracket()?
+                expr = p.push(.Index { target: expr, index: idx })
+            }
+            .Question => {
+                let _ = p.advance()
+                expr = p.push(.Optional { target: expr })
+            }
+            _ => break
+        }
+    }
+    expr
+}
+
+priv fn Parser.parse_primary(mut p: Parser) -> u64 fails { Error } {
+    match p.advance() {
+        .Dot => {
+            let base = p.push(.Identity)
+            match p.peek() {
+                .Ident { text } => {
+                    let _ = p.advance()
+                    p.push(.Field { target: base, name: move text })
+                }
+                .Str { text } => {
+                    let _ = p.advance()
+                    p.push(.Field { target: base, name: move text })
+                }
+                _ => base
+            }
+        }
+        .Null => p.push(.Null)
+        .True => p.push(.Bool { value: true })
+        .False => p.push(.Bool { value: false })
+        .Int { value } => p.push(.Int { value })
+        .Float { value } => p.push(.Float { value })
+        .Str { text } => p.push(.Str { value: move text })
+        .LParen => {
+            let inner = p.parse_pipe()?
+            p.expect_rparen()?
+            inner
+        }
+        .LBracket => {
+            let items: Vec<u64> = []
+            if !(p.peek() is .RBracket) {
+                while true {
+                    items.push(p.parse_pipe()?)
+                    if p.peek() is .Comma {
+                        let _ = p.advance()
+                    } else {
+                        break
+                    }
+                }
+            }
+            p.expect_rbracket()?
+            p.push(.Array { items })
+        }
+        .LBrace => p.parse_object()?
+        .Ident { text } => p.parse_builtin(text)?
+        _ => fail Error.FilterSyntax { message: "unexpected token in filter expression" }
+    }
+}
+
+priv fn Parser.parse_object(mut p: Parser) -> u64 fails { Error } {
+    let entries: Vec<ObjEntry> = []
+    if !(p.peek() is .RBrace) {
+        while true {
+            match p.advance() {
+                .Ident { text } => {
+                    if p.peek() is .Colon {
+                        let _ = p.advance()
+                        let val = p.parse_pipe()?
+                        entries.push(.Static { key: move text, value: val })
+                    } else {
+                        // Shorthand `{foo}` means `{"foo": .foo}`.
+                        let id = p.push(.Identity)
+                        let val = p.push(.Field { target: id, name: text.clone() })
+                        entries.push(.Static { key: move text, value: val })
+                    }
+                }
+                .Str { text } => {
+                    if !(p.advance() is .Colon) {
+                        fail Error.FilterSyntax { message: "expected ':' after object key '$text'" }
+                    }
+                    let val = p.parse_pipe()?
+                    entries.push(.Static { key: move text, value: val })
+                }
+                .LParen => {
+                    let key_expr = p.parse_pipe()?
+                    p.expect_rparen()?
+                    if !(p.advance() is .Colon) {
+                        fail Error.FilterSyntax { message: "expected ':' after computed object key" }
+                    }
+                    let val = p.parse_pipe()?
+                    entries.push(.Dynamic { key_expr, value: val })
+                }
+                _ => fail Error.FilterSyntax { message: "expected object key" }
+            }
+            if p.peek() is .Comma {
+                let _ = p.advance()
+                if p.peek() is .RBrace {
+                    break
+                }
+            } else {
+                break
+            }
+        }
+    }
+    if !(p.advance() is .RBrace) {
+        fail Error.FilterSyntax { message: "expected '}'" }
+    }
+    p.push(.Object { entries })
+}
+
+priv fn Parser.parse_builtin(mut p: Parser, name: str) -> u64 fails { Error } {
+    match name {
+        "length" => p.push(.Call0 { kind: .Length })
+        "type" => p.push(.Call0 { kind: .TypeName })
+        "keys" => p.push(.Call0 { kind: .Keys })
+        "contains" => p.parse_call1(.Contains)?
+        "startswith" => p.parse_call1(.StartsWith)?
+        "endswith" => p.parse_call1(.EndsWith)?
+        "has" => p.parse_call1(.Has)?
+        _ => fail Error.FilterSyntax { message: "unknown filter function '$name'" }
+    }
+}
+
+priv fn Parser.parse_call1(mut p: Parser, kind: Builtin1) -> u64 fails { Error } {
+    if !(p.advance() is .LParen) {
+        fail Error.FilterSyntax { message: "expected '(' after function name" }
+    }
+    let arg = p.parse_pipe()?
+    p.expect_rparen()?
+    p.push(.Call1 { kind, arg })
+}
+
+// ---------------------------------------------------------------------------
+// Evaluator
+// ---------------------------------------------------------------------------
+
+priv fn eval_node(nodes: Vec<ExprNode>, idx: u64, input: std.json.Value) -> std.json.Value {
+    match nodes[idx] {
+        .Identity => input.clone()
+        .Null => .Null
+        .Bool { value } => .Bool { value }
+        .Int { value } => std.json.Value.from_i64(value)
+        .Float { value } => std.json.Value.from_f64(value)
+        .Str { value } => .Str { value: value.clone() }
+        .Field { target, name } => {
+            let obj = eval_node(nodes, target, input)
+            get_field(obj, name)
+        }
+        .Index { target, index } => {
+            let container = eval_node(nodes, target, input)
+            let idx_val = eval_node(nodes, index, input)
+            get_index(container, idx_val)
+        }
+        .Optional { target } => eval_node(nodes, target, input)
+        .Not { target } => {
+            let v = eval_node(nodes, target, input)
+            .Bool { value: !Filter.is_truthy(v) }
+        }
+        .Neg { target } => {
+            let v = eval_node(nodes, target, input)
+            if v.as_i64() is .Some(n) {
+                std.json.Value.from_i64(-n)
+            } else if v.as_f64() is .Some(f) {
+                std.json.Value.from_f64(-f)
+            } else {
+                .Null
+            }
+        }
+        .Binary { op, left, right } => eval_binary(nodes, op, left, right, input)
+        .Call0 { kind } => eval_builtin0(kind, input)
+        .Call1 { kind, arg } => {
+            let arg_val = eval_node(nodes, arg, input)
+            eval_builtin1(kind, input, arg_val)
+        }
+        .Array { items } => {
+            let out: Vec<std.json.Value> = Vec.with_capacity(items.len())
+            for item_idx in items {
+                out.push(eval_node(nodes, item_idx, input))
+            }
+            .List { items: move out.items }
+        }
+        .Object { entries } => {
+            let obj = std.json.object()
+            for entry in entries {
+                match entry {
+                    .Static { key, value } => {
+                        let v = eval_node(nodes, value, input)
+                        obj.push(key, v)
+                    }
+                    .Dynamic { key_expr, value } => {
+                        let kv = eval_node(nodes, key_expr, input)
+                        if kv.as_str() is .Some(k) {
+                            let v = eval_node(nodes, value, input)
+                            obj.push(k, v)
+                        }
+                    }
+                }
+            }
+            obj.finish()
+        }
+        .Assign { steps, rhs, plus_assign } => {
+            let rhs_val = eval_node(nodes, rhs, input)
+            apply_assign(nodes, input, steps, 0, rhs_val, plus_assign, input)
+        }
+    }
+}
+
+priv fn eval_binary(
+    nodes: Vec<ExprNode>,
+    op: BinOp,
+    left: u64,
+    right: u64,
+    input: std.json.Value,
+) -> std.json.Value {
+    match op {
+        .Pipe => {
+            let mid = eval_node(nodes, left, input)
+            eval_node(nodes, right, mid)
+        }
+        .Alt => {
+            let lv = eval_node(nodes, left, input)
+            if Filter.is_truthy(lv) { lv } else { eval_node(nodes, right, input) }
+        }
+        .Or => {
+            let lv = eval_node(nodes, left, input)
+            if Filter.is_truthy(lv) {
+                return .Bool { value: true }
+            }
+            let rv = eval_node(nodes, right, input)
+            .Bool { value: Filter.is_truthy(rv) }
+        }
+        .And => {
+            let lv = eval_node(nodes, left, input)
+            if !Filter.is_truthy(lv) {
+                return .Bool { value: false }
+            }
+            let rv = eval_node(nodes, right, input)
+            .Bool { value: Filter.is_truthy(rv) }
+        }
+        .Eq => {
+            let lv = eval_node(nodes, left, input)
+            let rv = eval_node(nodes, right, input)
+            .Bool { value: json_eq(lv, rv) }
+        }
+        .Ne => {
+            let lv = eval_node(nodes, left, input)
+            let rv = eval_node(nodes, right, input)
+            .Bool { value: !json_eq(lv, rv) }
+        }
+        .Lt => {
+            let lv = eval_node(nodes, left, input)
+            let rv = eval_node(nodes, right, input)
+            .Bool { value: json_cmp(lv, rv) is .Some(.Less) }
+        }
+        .Le => {
+            let lv = eval_node(nodes, left, input)
+            let rv = eval_node(nodes, right, input)
+            let c = json_cmp(lv, rv)
+            .Bool { value: c is .Some(.Less) || c is .Some(.Equal) }
+        }
+        .Gt => {
+            let lv = eval_node(nodes, left, input)
+            let rv = eval_node(nodes, right, input)
+            .Bool { value: json_cmp(lv, rv) is .Some(.Greater) }
+        }
+        .Ge => {
+            let lv = eval_node(nodes, left, input)
+            let rv = eval_node(nodes, right, input)
+            let c = json_cmp(lv, rv)
+            .Bool { value: c is .Some(.Greater) || c is .Some(.Equal) }
+        }
+        .Add => {
+            let lv = eval_node(nodes, left, input)
+            let rv = eval_node(nodes, right, input)
+            json_add(lv, rv)
+        }
+        .Sub => {
+            let lv = eval_node(nodes, left, input)
+            let rv = eval_node(nodes, right, input)
+            json_sub(lv, rv)
+        }
+    }
+}
+
+priv fn get_field(val: std.json.Value, name: str) -> std.json.Value {
+    if val.get_view(name) is .Some(v) {
+        return v.to_owned()
+    }
+    .Null
+}
+
+priv fn get_index(container: std.json.Value, idx_val: std.json.Value) -> std.json.Value {
+    if idx_val.as_str() is .Some(key) {
+        return get_field(container, key)
+    }
+    let .Some(raw_idx) = idx_val.as_i64() else { return .Null }
+    match container {
+        .List { items } => {
+            let n = items.len().to_i64()
+            let resolved = if raw_idx < 0 { n + raw_idx } else { raw_idx }
+            if resolved < 0 || resolved >= n {
+                return .Null
+            }
+            items.get(resolved.to_u64()).clone()
+        }
+        _ => .Null
+    }
+}
+
+priv fn eval_builtin0(kind: Builtin0, input: std.json.Value) -> std.json.Value {
+    match kind {
+        .NotSelf => .Bool { value: !Filter.is_truthy(input) }
+        .TypeName => {
+            let t = match input {
+                .Null => "null"
+                .Bool { .. } => "boolean"
+                .Number { .. } => "number"
+                .Str { .. } => "string"
+                .List { .. } => "array"
+                .Object { .. } => "object"
+            }
+            .Str { value: t.clone() }
+        }
+        .Length => {
+            let n: u64 = match input {
+                .Null => 0
+                .Str { value } => {
+                    let count: u64 = 0
+                    for _ in value.chars() { count += 1 }
+                    count
+                }
+                .List { items } => items.len()
+                .Object { keys, .. } => keys.len()
+                .Bool { .. } | .Number { .. } => 0
+            }
+            std.json.Value.from_u64(n)
+        }
+        .Keys => {
+            match input {
+                .Object { keys, .. } => {
+                    let out: Vec<std.json.Value> = Vec.with_capacity(keys.len())
+                    for i in 0..keys.len() {
+                        out.push(.Str { value: keys.get(i).clone() })
+                    }
+                    .List { items: move out.items }
+                }
+                .List { items } => {
+                    let out: Vec<std.json.Value> = Vec.with_capacity(items.len())
+                    for i in 0..items.len() {
+                        out.push(std.json.Value.from_u64(i))
+                    }
+                    .List { items: move out.items }
+                }
+                _ => .Null
+            }
+        }
+    }
+}
+
+priv fn eval_builtin1(kind: Builtin1, input: std.json.Value, arg: std.json.Value) -> std.json.Value {
+    match kind {
+        .Contains => .Bool { value: json_contains(input, arg) }
+        .StartsWith => {
+            let .Some(s) = input.as_str() else { return .Bool { value: false } }
+            let .Some(prefix) = arg.as_str() else { return .Bool { value: false } }
+            .Bool { value: s.starts_with(prefix) }
+        }
+        .EndsWith => {
+            let .Some(s) = input.as_str() else { return .Bool { value: false } }
+            let .Some(suffix) = arg.as_str() else { return .Bool { value: false } }
+            .Bool { value: s.ends_with(suffix) }
+        }
+        .Has => {
+            match input {
+                .Object { .. } => {
+                    let .Some(key) = arg.as_str() else { return .Bool { value: false } }
+                    .Bool { value: input.get_view(key).is_some() }
+                }
+                .List { items } => {
+                    let .Some(i) = arg.as_i64() else { return .Bool { value: false } }
+                    .Bool { value: i >= 0 && i.to_u64() < items.len() }
+                }
+                _ => .Bool { value: false }
+            }
+        }
+    }
+}
+
+priv fn json_contains(haystack: std.json.Value, needle: std.json.Value) -> bool {
+    match (haystack, needle) {
+        (.Str { value: hs }, .Str { value: ns }) => hs.contains(ns)
+        (.List { items: hi }, .List { items: ni }) => {
+            for j in 0..ni.len() {
+                let want = ni.get(j)
+                let found = for i in 0..hi.len() {
+                    if json_contains(hi.get(i), want) { break true }
+                } else { false }
+                if !found { return false }
+            }
+            true
+        }
+        (.List { items: hi }, other) => {
+            for i in 0..hi.len() {
+                if json_eq(hi.get(i), other) { return true }
+            }
+            false
+        }
+        (.Object { .. }, .Object { keys: nk, values: nv }) => {
+            let n = std.num.min<u64>(nk.len(), nv.len())
+            for i in 0..n {
+                let .Some(hv) = haystack.get_view(nk.get(i)) else { return false }
+                if !json_contains(hv.to_owned(), nv.get(i)) { return false }
+            }
+            true
+        }
+        _ => json_eq(haystack, needle)
+    }
+}
+
+priv fn json_eq(a: std.json.Value, b: std.json.Value) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true
+        (.Bool { value: x }, .Bool { value: y }) => x == y
+        (.Str { value: x }, .Str { value: y }) => x == y
+        (.Number { .. }, .Number { .. }) => {
+            if a.as_i64() is .Some(x) && b.as_i64() is .Some(y) {
+                return x == y
+            }
+            if a.as_f64() is .Some(x) && b.as_f64() is .Some(y) {
+                return x == y
+            }
+            false
+        }
+        (.List { items: xs }, .List { items: ys }) => {
+            if xs.len() != ys.len() { return false }
+            for i in 0..xs.len() {
+                if !json_eq(xs.get(i), ys.get(i)) { return false }
+            }
+            true
+        }
+        (.Object { keys: xk, values: xv }, .Object { keys: yk, values: yv }) => {
+            if xk.len() != yk.len() { return false }
+            for i in 0..xk.len() {
+                let .Some(other) = b.get_view(xk.get(i)) else { return false }
+                if !json_eq(xv.get(i), other.to_owned()) { return false }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn json_cmp(a: std.json.Value, b: std.json.Value) -> Option<Ordering> {
+    match (a, b) {
+        (.Number { .. }, .Number { .. }) => {
+            if a.as_i64() is .Some(x) && b.as_i64() is .Some(y) {
+                if x < y { return .Some(.Less) }
+                if x > y { return .Some(.Greater) }
+                return .Some(.Equal)
+            }
+            let .Some(x) = a.as_f64() else { return .None }
+            let .Some(y) = b.as_f64() else { return .None }
+            if x < y { .Some(.Less) } else if x > y { .Some(.Greater) } else if x == y { .Some(.Equal) } else { .None }
+        }
+        (.Str { value: x }, .Str { value: y }) => .Some(std.text.cmp(x, y))
+        (.Bool { value: x }, .Bool { value: y }) => {
+            if x == y { .Some(.Equal) } else if !x && y { .Some(.Less) } else { .Some(.Greater) }
+        }
+        _ => .None
+    }
+}
+
+priv fn json_add(a: std.json.Value, b: std.json.Value) -> std.json.Value {
+    match (a, b) {
+        (.Null, other) => other.clone()
+        (other, .Null) => other.clone()
+        (.Str { value: x }, .Str { value: y }) => .Str { value: "$x$y" }
+        (.Number { .. }, .Number { .. }) => {
+            if a.as_i64() is .Some(x) && b.as_i64() is .Some(y) {
+                return std.json.Value.from_i64(x + y)
+            }
+            let .Some(x) = a.as_f64() else { return .Null }
+            let .Some(y) = b.as_f64() else { return .Null }
+            std.json.Value.from_f64(x + y)
+        }
+        (.List { items: xs }, .List { items: ys }) => {
+            let out: Vec<std.json.Value> = Vec.with_capacity(xs.len() + ys.len())
+            for i in 0..xs.len() { out.push(xs.get(i).clone()) }
+            for j in 0..ys.len() { out.push(ys.get(j).clone()) }
+            .List { items: move out.items }
+        }
+        (.Object { keys: xk, values: xv }, .Object { keys: yk, values: yv }) => {
+            let merged: std.OrderedMap<str, std.json.Value> = std.OrderedMap.new()
+            let xn = std.num.min<u64>(xk.len(), xv.len())
+            for i in 0..xn { merged.insert(xk.get(i).clone(), xv.get(i).clone()) }
+            let yn = std.num.min<u64>(yk.len(), yv.len())
+            for j in 0..yn { merged.insert(yk.get(j).clone(), yv.get(j).clone()) }
+            let obj = std.json.object()
+            for i in 0..merged.len() {
+                let .Some(k) = merged.key_view_at(i) else { continue }
+                let .Some(v) = merged.value_view_at(i) else { continue }
+                obj.push(k.to_owned(), v.to_owned())
+            }
+            obj.finish()
+        }
+        _ => .Null
+    }
+}
+
+priv fn json_sub(a: std.json.Value, b: std.json.Value) -> std.json.Value {
+    if a.as_i64() is .Some(x) && b.as_i64() is .Some(y) {
+        return std.json.Value.from_i64(x - y)
+    }
+    if a.as_f64() is .Some(x) && b.as_f64() is .Some(y) {
+        return std.json.Value.from_f64(x - y)
+    }
+    .Null
+}
+
+priv fn apply_assign(
+    nodes: Vec<ExprNode>,
+    target: std.json.Value,
+    steps: Vec<PathStep>,
+    depth: u64,
+    rhs: std.json.Value,
+    plus_assign: bool,
+    root_input: std.json.Value,
+) -> std.json.Value {
+    if depth >= steps.len() {
+        return if plus_assign { json_add(target, rhs) } else { rhs.clone() }
+    }
+    match steps[depth] {
+        .Field { name } => {
+            let cur_child = get_field(target, name)
+            let new_child = apply_assign(nodes, cur_child, steps, depth + 1, rhs, plus_assign, root_input)
+            set_object_field(target, name, move new_child)
+        }
+        .Index { expr } => {
+            let idx_val = eval_node(nodes, expr, root_input)
+            if idx_val.as_str() is .Some(key) {
+                let cur_child = get_field(target, key)
+                let new_child = apply_assign(nodes, cur_child, steps, depth + 1, rhs, plus_assign, root_input)
+                return set_object_field(target, key, move new_child)
+            }
+            let .Some(raw_idx) = idx_val.as_i64() else { return target.clone() }
+            match target {
+                .List { items } => {
+                    let n = items.len().to_i64()
+                    let resolved = if raw_idx < 0 { n + raw_idx } else { raw_idx }
+                    if resolved < 0 || resolved >= n {
+                        return target.clone()
+                    }
+                    let u = resolved.to_u64()
+                    let new_child = apply_assign(nodes, items.get(u), steps, depth + 1, rhs, plus_assign, root_input)
+                    let out: Vec<std.json.Value> = Vec.with_capacity(items.len())
+                    for i in 0..items.len() {
+                        if i == u {
+                            out.push(new_child.clone())
+                        } else {
+                            out.push(items.get(i).clone())
+                        }
+                    }
+                    .List { items: move out.items }
+                }
+                _ => target.clone()
+            }
+        }
+    }
+}
+
+priv fn set_object_field(target: std.json.Value, name: str, move new_val: std.json.Value) -> std.json.Value {
+    let obj = std.json.object()
+    let replaced = false
+    if target is .Object { keys, values } {
+        let n = std.num.min<u64>(keys.len(), values.len())
+        for i in 0..n {
+            let k = keys.get(i)
+            if k == name {
+                obj.push(k, new_val)
+                replaced = true
+            } else {
+                obj.push(k, values.get(i))
+            }
+        }
+    }
+    if !replaced {
+        obj.push(name, new_val)
+    }
+    obj.finish()
+}

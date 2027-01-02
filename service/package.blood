@@ -1,0 +1,16 @@
+/// `agentblood.service`: shared service library backing MCP servers and frontends.
+Package {
+    name: "agentblood.service"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "agents", source: .Path { path: "../core" }, allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "models_dev", source: .Path { path: "../models_dev" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "model_scores", source: .Path { path: "../model_scores" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "mcp_registry", source: .Path { path: "../mcp_registry" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "decision_models", source: .Path { path: "../decision_models" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "schema_form", source: .Path { path: "../schema_form" } }
+        Dep { name: "script_engine", source: .Path { path: "../script_engine" } }
+        Dep { name: "hooks", source: .Path { path: "../hooks" } }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

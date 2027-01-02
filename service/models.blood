@@ -1,0 +1,244 @@
+/// Model metadata enrichment combining `models_dev.Catalog` and `model_scores.Scores`.
+namespace agentblood.service
+
+/// Enriched model summary combining capabilities/limits/pricing from `models_dev`
+/// with benchmark indexes, Design Arena Elo, and speed percentiles from `model_scores`.
+@derive(std.Eq, std.Json)
+pub struct ModelSummary {
+    pub id: str
+    pub name: str
+    @std.Json(omit_empty)
+    pub vendor: Option<str> = .None
+    @std.Json(omit_empty)
+    pub catalog_id: Option<str> = .None
+    pub input_modalities: Vec<str> = []
+    pub output_modalities: Vec<str> = []
+    @std.Json(omit_empty)
+    pub context_limit: Option<u64> = .None
+    @std.Json(omit_empty)
+    pub output_limit: Option<u64> = .None
+    @std.Json(omit_empty)
+    pub input_usd_per_mtok: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub output_usd_per_mtok: Option<f64> = .None
+    /// Mean of base input and output USD per million tokens.
+    @std.Json(omit_empty)
+    pub mean_price: Option<f64> = .None
+    pub reasoning: bool = false
+    pub tool_call: bool = false
+    @std.Json(omit_empty)
+    pub knowledge: Option<str> = .None
+    @std.Json(omit_empty)
+    pub release_date: Option<str> = .None
+    @std.Json(omit_empty)
+    pub status: Option<str> = .None
+    pub indexes: std.OrderedMap<str, f64> = std.OrderedMap.new()
+    pub design_arena_elo: std.OrderedMap<str, std.OrderedMap<str, f64>> = std.OrderedMap.new()
+    @std.Json(omit_empty)
+    pub faster_than_percent: Option<u8> = .None
+}
+
+/// Looks up a model in `models_dev.Catalog` by advertised ID, falling back to its human name.
+pub fn find_catalog_model(catalog: models_dev.Catalog, id: str, name: str) -> Option<models_dev.Model> {
+    if catalog.find(id) is .Some(m) {
+        return .Some(m)
+    }
+    catalog.find_by_name(name)
+}
+
+/// Looks up a model in `model_scores.Scores` by advertised ID, falling back to its human name.
+pub fn find_scored_model(scores: model_scores.Scores, id: str, name: str) -> Option<model_scores.Model> {
+    if scores.find(id) is .Some(m) {
+        return .Some(m)
+    }
+    scores.find_by_name(name)
+}
+
+/// Extracts the vendor/maker prefix from an OpenRouter/canonical ID (e.g. `~anthropic/claude-opus` -> `anthropic`).
+pub fn extract_vendor(model_id: str) -> Option<str> {
+    let idx: Option<u64> = try model_id.find("/")
+    let .Some(i) = idx else { return .None }
+    let raw = model_id[0..i].clone()
+    let trimmed = if raw.starts_with("~") { raw[1..raw.len()].clone() } else { raw }
+    if trimmed.is_empty() { .None } else { .Some(trimmed) }
+}
+
+/// Enriches an agent's advertised `(id, name)` with optional `models_dev.Catalog` and `model_scores.Scores`.
+pub fn ModelSummary.enrich(
+    id: str,
+    name: str,
+    catalog: Option<models_dev.Catalog> = .None,
+    scores: Option<model_scores.Scores> = .None,
+) -> ModelSummary {
+    let summary = ModelSummary {
+        id: id.clone()
+        name: name.clone()
+        vendor: extract_vendor(id)
+    }
+
+    if catalog is .Some(cat) {
+        if find_catalog_model(cat, id, name) is .Some(cm) {
+            summary.catalog_id = cm.canonical_model_id.clone()
+            if summary.catalog_id is .None {
+                summary.catalog_id = .Some(cm.id.clone())
+            }
+            if summary.vendor is .None {
+                if cm.canonical_model_id is .Some(cid) {
+                    summary.vendor = extract_vendor(cid)
+                }
+            }
+            summary.input_modalities = [m.as_str() for m in cm.modalities.input]
+            summary.output_modalities = [m.as_str() for m in cm.modalities.output]
+            if cm.limit.context > 0 {
+                summary.context_limit = .Some(cm.limit.context)
+            }
+            if cm.limit.output > 0 {
+                summary.output_limit = .Some(cm.limit.output)
+            }
+            if cm.cost is .Some(cost) {
+                summary.input_usd_per_mtok = .Some(cost.input)
+                summary.output_usd_per_mtok = .Some(cost.output)
+                summary.mean_price = .Some((cost.input + cost.output) / 2.0)
+            }
+            summary.reasoning = cm.reasoning
+            summary.tool_call = cm.tool_call
+            summary.knowledge = cm.knowledge.clone()
+            summary.release_date = cm.release_date.clone()
+            if cm.status is .Some(st) {
+                summary.status = .Some(st.as_str())
+            }
+        }
+    }
+
+    if scores is .Some(sc) {
+        if find_scored_model(sc, id, name) is .Some(sm) {
+            if extract_vendor(sm.id) is .Some(v) {
+                summary.vendor = .Some(v)
+            }
+            summary.indexes = sm.indexes.clone()
+            summary.design_arena_elo = sm.elo.clone()
+            summary.faster_than_percent = sm.faster_than_percent
+        }
+    }
+
+    summary
+}
+
+/// Returns `true` if this model accepts the given input `modality`.
+/// When modality metadata is absent, only `Modality.Text` is assumed.
+pub fn ModelSummary.takes_modality(s: ModelSummary, modality: models_dev.Modality) -> bool {
+    let want = modality.as_str()
+    if s.input_modalities.is_empty() {
+        return want == "text"
+    }
+    for m in s.input_modalities {
+        if std.text.eq_ignore_ascii_case(m, want) {
+            return true
+        }
+    }
+    false
+}
+
+/// Evaluates any named benchmark/price/speed measure on this model summary:
+/// - `"speed"` / `"faster_than_percent"`
+/// - `"price"` (mean base input/output USD per million tokens)
+/// - Any Artificial Analysis index name (e.g. `"coding_agent"`, `"intelligence"`, `"legal"`)
+/// - Any Design Arena category (`"website"`, `"models/website"`, `"agents/androidnative"`)
+pub fn ModelSummary.measure(s: ModelSummary, name: str) -> Option<f64> {
+    let norm = comparable_name(name)
+    if norm == "speed" || norm == "fasterthanpercent" {
+        let .Some(pct) = s.faster_than_percent else { return .None }
+        return .Some(pct.to_f64())
+    }
+    if norm == "price" {
+        return s.mean_price
+    }
+    // Check Artificial Analysis indexes first (exact or normalized match).
+    if s.indexes.get_cloned(name) is .Some(v) {
+        return .Some(v)
+    }
+    for i in 0..s.indexes.len() {
+        let .Some(k) = s.indexes.key_view_at(i) else { continue }
+        if comparable_name(k.to_owned()) == norm {
+            if s.indexes.value_view_at(i) is .Some(v) {
+                return .Some(v)
+            }
+        }
+    }
+    // Check Design Arena Elo (`arena/category` or bare `category`).
+    if split_once_str(name, "/") is .Some((want_arena, want_cat)) {
+        let na = comparable_name(want_arena)
+        let nc = comparable_name(want_cat)
+        for i in 0..s.design_arena_elo.len() {
+            let .Some(ak) = s.design_arena_elo.key_view_at(i) else { continue }
+            if comparable_name(ak.to_owned()) != na { continue }
+            let .Some(cats) = s.design_arena_elo.value_view_at(i) else { continue }
+            for j in 0..cats.len() {
+                let .Some(ck) = cats.key_view_at(j) else { continue }
+                if comparable_name(ck.to_owned()) == nc {
+                    if cats.value_view_at(j) is .Some(v) {
+                        return .Some(v)
+                    }
+                }
+            }
+        }
+        return .None
+    }
+    // Bare category: prefer "models", then "agents", then any arena.
+    if lookup_elo_arena(s.design_arena_elo, "models", norm) is .Some(v) {
+        return .Some(v)
+    }
+    if lookup_elo_arena(s.design_arena_elo, "agents", norm) is .Some(v) {
+        return .Some(v)
+    }
+    for i in 0..s.design_arena_elo.len() {
+        let .Some(cats) = s.design_arena_elo.value_view_at(i) else { continue }
+        for j in 0..cats.len() {
+            let .Some(ck) = cats.key_view_at(j) else { continue }
+            if comparable_name(ck.to_owned()) == norm {
+                if cats.value_view_at(j) is .Some(v) {
+                    return .Some(v)
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn lookup_elo_arena(
+    elo: std.OrderedMap<str, std.OrderedMap<str, f64>>,
+    arena: str,
+    norm_cat: str,
+) -> Option<f64> {
+    let .Some(cats) = elo.get_view(arena) else { return .None }
+    for j in 0..cats.len() {
+        let .Some(ck) = cats.key_view_at(j) else { continue }
+        if comparable_name(ck.to_owned()) == norm_cat {
+            if cats.value_view_at(j) is .Some(v) {
+                return .Some(v)
+            }
+        }
+    }
+    .None
+}
+
+/// Normalizes a measure or vendor name for fuzzy comparison (`Coding Agent` -> `codingagent`, `x-ai` -> `xai`).
+pub fn comparable_name(name: str) -> str {
+    let b = std.text.Builder.with_capacity(name.len())
+    for c in name.chars() {
+        let u: u32 = c
+        if u >= 'A' && u <= 'Z' {
+            b.push_byte((u + 32).to_u8())
+        } else if (u >= 'a' && u <= 'z') || (u >= '0' && u <= '9') {
+            b.push_byte(u.to_u8())
+        }
+    }
+    b.finish()
+}
+
+priv fn split_once_str(s: str, sep: str) -> Option<(str, str)> {
+    let idx: Option<u64> = try s.find(sep)
+    let .Some(i) = idx else { return .None }
+    let after = i + sep.len()
+    .Some((s[0..i].clone(), s[after..s.len()].clone()))
+}

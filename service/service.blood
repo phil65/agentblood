@@ -1,0 +1,486 @@
+/// Core service unifying agent profiles, model catalogs/scores, hooks, MCP servers,
+/// prompt/question tracking, decision models, secret masking, and Lua script execution.
+namespace agentblood.service
+
+/// Unified service error type.
+@derive(std.Eq)
+pub enum Error {
+    InvalidInput { message: str }
+    NotFound { message: str }
+    Validation { message: str }
+    Io { message: str }
+    Json { message: str }
+    Hook { message: str }
+    Decision { message: str }
+    Script { message: str }
+}
+
+impl std.Show for Error {
+    fn show(x: Error, mut s: str) {
+        match x {
+            .InvalidInput { message } => s.push("invalid input: $message")
+            .NotFound { message } => s.push("not found: $message")
+            .Validation { message } => s.push("validation error: $message")
+            .Io { message } => s.push("io error: $message")
+            .Json { message } => s.push("json error: $message")
+            .Hook { message } => s.push("hook error: $message")
+            .Decision { message } => s.push("decision model error: $message")
+            .Script { message } => s.push("script error: $message")
+        }
+    }
+}
+
+/// A model advertised by an agent profile before enrichment.
+@derive(std.Eq, std.Json)
+pub struct AdvertisedModel {
+    pub id: str
+    pub name: str
+    @std.Json(omit_empty)
+    pub vendor: Option<str> = .None
+}
+
+/// Enriched agent entry returned by [[Service.agent_info]].
+@derive(std.Eq)
+pub struct AgentEntry {
+    pub profile: agents.Profile
+    pub quota: Option<f64> = .None
+    pub models: Vec<ModelSummary> = []
+}
+
+/// Combined result of [[Service.agent_info]]: configured agents, enriched models, and optional pick results.
+@derive(std.Eq)
+pub struct AgentInfoResult {
+    pub agents: Vec<AgentEntry>
+    pub picked: Option<Vec<Candidate>> = .None
+}
+
+/// Shared service state backing MCP servers and frontends.
+pub struct Service {
+    pub profiles: agents.Profiles
+    pub hooks: hooks.Engine = hooks.Engine.new()
+    pub catalog: Option<models_dev.Catalog> = .None
+    pub scores: Option<model_scores.Scores> = .None
+    pub mcp_servers: McpServersStore = McpServersStore.new()
+    pub prompts: PromptTracker = PromptTracker {}
+    pub questions: QuestionTracker = QuestionTracker.new()
+    pub mask: SecretMask = SecretMask.new()
+    pub decision_client: Option<decision_models.Client> = .None
+    priv agent_models: std.OrderedMap<str, Vec<AdvertisedModel>> = std.OrderedMap.new()
+    priv agent_quotas: Map<str, f64> = Map.new()
+}
+
+/// Creates a new `Service` for `profiles`.
+pub fn Service.new(move profiles: agents.Profiles) -> Service {
+    Service { profiles }
+}
+
+/// Sets the `models_dev.Catalog` used to enrich advertised models.
+pub fn Service.set_catalog(mut s: Service, move catalog: models_dev.Catalog) {
+    s.catalog = .Some(move catalog)
+}
+
+/// Sets the `model_scores.Scores` used to enrich and rank advertised models.
+pub fn Service.set_scores(mut s: Service, move scores: model_scores.Scores) {
+    s.scores = .Some(move scores)
+}
+
+/// Sets the `decision_models.Client` used by [[Service.decide]] and [[Service.decision_models]].
+pub fn Service.set_decision_client(mut s: Service, move client: decision_models.Client) {
+    s.decision_client = .Some(move client)
+}
+
+/// Records the models advertised by `agent_id`.
+pub fn Service.set_agent_models(mut s: Service, agent_id: str, move models: Vec<AdvertisedModel>) {
+    s.agent_models.insert(agent_id.clone(), move models)
+}
+
+/// Records the remaining quota percentage (0..100) for `agent_id`.
+pub fn Service.set_agent_quota(mut s: Service, agent_id: str, quota: f64) {
+    s.agent_quotas.insert(agent_id.clone(), quota)
+}
+
+/// Lists all configured profiles with enriched model summaries, and optionally runs a `pick` query.
+pub fn Service.agent_info(
+    s: Service,
+    pick_req: Option<PickRequest> = .None,
+) -> AgentInfoResult fails { Error } {
+    let entries: Vec<AgentEntry> = Vec.with_capacity(s.profiles.agents.len())
+    for prof in s.profiles.agents {
+        let advertised = s.agent_models.get_cloned(prof.id) ?? []
+        let summaries: Vec<ModelSummary> = [
+            ModelSummary.enrich(m.id, m.name, s.catalog, s.scores)
+            for m in advertised
+        ]
+        entries.push(AgentEntry {
+            profile: prof.clone()
+            quota: s.agent_quotas.lookup(prof.id)
+            models: move summaries
+        })
+    }
+    let picked: Option<Vec<Candidate>> = if pick_req is .Some(req) {
+        .Some(s.pick_models(req)?)
+    } else {
+        .None
+    }
+    AgentInfoResult { agents: move entries, picked }
+}
+
+/// Builds the full candidate list across all configured agents and their advertised models.
+pub fn Service.candidates(s: Service) -> Vec<Candidate> {
+    let out: Vec<Candidate> = []
+    for prof in s.profiles.agents {
+        let quota = s.agent_quotas.lookup(prof.id)
+        let advertised = s.agent_models.get_cloned(prof.id) ?? []
+        for m in advertised {
+            let summary = ModelSummary.enrich(m.id, m.name, s.catalog, s.scores)
+            let vendor: str = if m.vendor is .Some(v) {
+                v.clone()
+            } else if summary.vendor is .Some(v) {
+                v.clone()
+            } else {
+                ""
+            }
+            out.push(Candidate {
+                agent_id: prof.id.clone()
+                model_id: m.id.clone()
+                vendor
+                quota
+                summary
+            })
+        }
+    }
+    out
+}
+
+/// Ranks and selects models across configured agents using [[pick]].
+pub fn Service.pick_models(s: Service, req: PickRequest) -> Vec<Candidate> fails { Error } {
+    let cands = s.candidates()
+    pick(req, cands)?
+}
+
+/// Runs a decision-model request via the configured `decision_models.Client`.
+pub fn Service.decide(
+    s: Service,
+    req: decision_models.Request,
+) -> decision_models.Response needs { http.Client } fails { Error } {
+    let .Some(client) = s.decision_client else {
+        fail Error.InvalidInput { message: "decision_models client is not configured" }
+    }
+    try {
+        client.decide(req)?
+    } catch {
+        e => fail Error.Decision { message: "$e" }
+    }
+}
+
+/// Lists available decision models from the configured `decision_models.Client`,
+/// optionally filtered by whitespace-separated search terms matching ID or name.
+pub fn Service.decision_models(
+    s: Service,
+    search: Option<str> = .None,
+) -> Vec<decision_models.ModelInfo> needs { http.Client } fails { Error } {
+    let .Some(client) = s.decision_client else {
+        fail Error.InvalidInput { message: "decision_models client is not configured" }
+    }
+    let models_opt: Option<Vec<decision_models.ModelInfo>> = try {
+        client.models()?
+    } catch {
+        e => fail Error.Decision { message: "$e" }
+    }
+    let all = models_opt ?? []
+    let .Some(raw_query) = search else { return all }
+    let terms = split_search_terms(raw_query)
+    if terms.is_empty() {
+        return all
+    }
+    let filtered: Vec<decision_models.ModelInfo> = []
+    for m in all {
+        let hay = std.text.ascii_lower_str("${m.id} ${m.name ?? ""}")
+        let ok = for term in terms {
+            if !hay.contains(term) { break false }
+        } else { true }
+        if ok {
+            filtered.push(m.clone())
+        }
+    }
+    filtered
+}
+
+/// Lists all registered hooks.
+pub fn Service.list_hooks(s: Service) -> Vec<hooks.HookConfig> {
+    s.hooks.configs()
+}
+
+/// Adds or replaces a hook in the service's hook engine.
+pub fn Service.set_hook(mut s: Service, move cfg: hooks.HookConfig) -> bool fails { Error } {
+    try {
+        s.hooks.set_hook(move cfg)?
+    } catch {
+        e => fail Error.Hook { message: "$e" }
+    }
+}
+
+/// Removes a hook by ID from the service's hook engine.
+pub fn Service.remove_hook(mut s: Service, id: str) -> bool {
+    s.hooks.remove_hook(id)
+}
+
+/// Tests `when` and optional `set` filters over `inputs` after masking any registered secrets.
+pub fn Service.try_hook(
+    s: Service,
+    when: str,
+    set: Option<str>,
+    inputs: Vec<std.json.Value>,
+    program: Option<str> = .None,
+) -> Vec<hooks.TrialResult> fails { Error } {
+    let masked_inputs: Vec<std.json.Value> = [s.mask.mask_json(inp) for inp in inputs]
+    try {
+        s.hooks.try_hook(when, set, masked_inputs, program)?
+    } catch {
+        e => fail Error.Hook { message: "$e" }
+    }
+}
+
+/// Lists all configured MCP servers.
+pub fn Service.list_mcp_servers(s: Service) -> Vec<McpServerConfig> {
+    s.mcp_servers.list()
+}
+
+/// Registers any secrets on `cfg` in `s.mask` and adds or replaces the MCP server config.
+pub fn Service.set_mcp_server(mut s: Service, move cfg: McpServerConfig) -> bool fails { Error } {
+    cfg.register_secrets(mut s.mask)
+    s.mcp_servers.set(move cfg)?
+}
+
+/// Removes a named MCP server configuration.
+pub fn Service.remove_mcp_server(mut s: Service, name: str) -> bool {
+    s.mcp_servers.remove(name)
+}
+
+/// Discovers saved Lua programs in `dir` via `script_engine.discover`.
+pub fn Service.list_scripts(_s: Service, dir: str) -> Vec<script_engine.SavedProgram> needs { std.sys.Fs } {
+    script_engine.discover(dir)
+}
+
+/// Executes a sandboxed Lua script with a host bridge exposing `list_agents`, `pick`,
+/// `hooks`, `mcp_servers`, `running_prompts`, and `pending_questions` (in addition to
+/// `script_engine`'s built-in `log` and `show`). Output values and logs are masked through `s.mask`.
+pub fn Service.run_script(
+    s: Service,
+    source: str,
+    options: script_engine.RunOptions = script_engine.RunOptions {},
+) -> script_engine.RunResult fails { Error } {
+    let snap = s.clone()
+    let raw: script_engine.RunResult = provide { ServiceScriptHost(move snap) } {
+        try {
+            script_engine.run(source, options)?
+        } catch {
+            e => fail Error.Script { message: "$e" }
+        }
+    }
+    let masked_logs: Vec<str> = [s.mask.mask_text(line) for line in raw.logs]
+    let masked_value = s.mask.mask_json(raw.value)
+    script_engine.RunResult {
+        value: move masked_value
+        trace: raw.trace
+        logs: move masked_logs
+    }
+}
+
+/// Lists all active and queued prompts.
+pub fn Service.running_prompts(s: Service) -> Vec<RunningPrompt> {
+    s.prompts.list_running_and_queued()
+}
+
+/// Cancels a tracked prompt by ID, promoting the next queued prompt if a slot freed up.
+pub fn Service.cancel_prompt(
+    mut s: Service,
+    id: PromptId,
+    by: Option<str> = .None,
+) -> Option<PromptId> fails { Error } {
+    s.prompts.cancel(id, by)?
+}
+
+/// Expires timed-out questions and returns all remaining pending questions.
+pub fn Service.pending_questions(mut s: Service) -> Vec<PendingQuestion> needs { std.sys.Clock } {
+    s.questions.pending()
+}
+
+/// Validates and records an answer to a pending question.
+pub fn Service.answer_question(
+    mut s: Service,
+    id: QuestionId,
+    answer: std.json.Value,
+) -> std.json.Value needs { std.sys.Clock } fails { Error } {
+    s.questions.answer(id, answer)?
+}
+
+// ---------------------------------------------------------------------------
+// Script engine host bridge
+// ---------------------------------------------------------------------------
+
+priv layer ServiceScriptHost(move svc: Service): script_engine.Host {
+    fn functions() -> Vec<str> {
+        ["list_agents", "pick", "hooks", "mcp_servers", "running_prompts", "pending_questions"]
+    }
+
+    fn call(name: str, args: [std.json.Value]) -> std.json.Value fails { script_engine.Error } {
+        match name {
+            "list_agents" => host_list_agents(svc)
+            "pick" => host_pick(svc, args)?
+            "hooks" => host_hooks(svc)
+            "mcp_servers" => host_mcp_servers(svc)
+            "running_prompts" => host_running_prompts(svc)
+            "pending_questions" => host_pending_questions(svc)
+            _ => fail script_engine.Error.host("unknown service host function '$name'")
+        }
+    }
+}
+
+priv fn host_list_agents(svc: Service) -> std.json.Value {
+    let items: Vec<std.json.Value> = []
+    for p in svc.profiles.agents {
+        let obj = std.json.object()
+        obj.push("id", .Str { value: p.id.clone() })
+        obj.push("name", .Str { value: p.name.clone() })
+        obj.push("command", .Str { value: p.command.clone() })
+        obj.push("url", .Str { value: p.url.clone() })
+        items.push(obj.finish())
+    }
+    .List { items: move items.items }
+}
+
+priv fn host_pick(svc: Service, args: [std.json.Value]) -> std.json.Value fails { script_engine.Error } {
+    if args.len() == 0 {
+        fail script_engine.Error.host("pick(req) requires a request object argument")
+    }
+    let req = parse_pick_request_json(args[0])?
+    let picks: Vec<Candidate> = try {
+        svc.pick_models(req)?
+    } catch {
+        e => fail script_engine.Error.host("$e")
+    }
+    let items: Vec<std.json.Value> = []
+    for c in picks {
+        let obj = std.json.object()
+        obj.push("agent_id", .Str { value: c.agent_id.clone() })
+        obj.push("model_id", .Str { value: c.model_id.clone() })
+        obj.push("vendor", .Str { value: c.vendor.clone() })
+        if c.quota is .Some(q) {
+            obj.push("quota", std.json.Value.from_f64(q))
+        }
+        items.push(obj.finish())
+    }
+    .List { items: move items.items }
+}
+
+priv fn host_hooks(svc: Service) -> std.json.Value {
+    let encoded = std.json.encode(svc.list_hooks())
+    std.json.Value.parse(encoded) ?? .List { items: Vec.new<std.json.Value>().items }
+}
+
+priv fn host_mcp_servers(svc: Service) -> std.json.Value {
+    let items: Vec<std.json.Value> = [cfg.public_json() for cfg in svc.list_mcp_servers()]
+    .List { items: move items.items }
+}
+
+priv fn host_running_prompts(svc: Service) -> std.json.Value {
+    let encoded = std.json.encode(svc.running_prompts())
+    std.json.Value.parse(encoded) ?? .List { items: Vec.new<std.json.Value>().items }
+}
+
+priv fn host_pending_questions(svc: Service) -> std.json.Value {
+    let items: Vec<std.json.Value> = []
+    for q in svc.questions.list_pending() {
+        let obj = std.json.object()
+        obj.push("id", std.json.Value.from_u64(q.id.raw))
+        obj.push("agent_id", .Str { value: q.agent_id.clone() })
+        obj.push("message", .Str { value: q.message.clone() })
+        items.push(obj.finish())
+    }
+    .List { items: move items.items }
+}
+
+priv fn parse_pick_request_json(v: std.json.Value) -> PickRequest fails { script_engine.Error } {
+    let .Some(best_v) = v.get_view("best") else {
+        fail script_engine.Error.host("pick request requires string field 'best'")
+    }
+    let .Some(best) = best_v.to_owned().as_str() else {
+        fail script_engine.Error.host("pick 'best' must be a string")
+    }
+    let req = PickRequest { best }
+    if v.get_view("min") is .Some(mv) {
+        req.min = parse_f64_map(mv.to_owned())?
+    }
+    if v.get_view("max") is .Some(mv) {
+        req.max = parse_f64_map(mv.to_owned())?
+    }
+    if v.get_view("accepts") is .Some(av) {
+        let names = parse_str_list(av.to_owned())?
+        req.accepts = [models_dev.Modality.from_str(n) for n in names]
+    }
+    if v.get_view("agents") is .Some(av) {
+        req.agents = parse_str_list(av.to_owned())?
+    }
+    if v.get_view("not_agents") is .Some(av) {
+        req.not_agents = parse_str_list(av.to_owned())?
+    }
+    if v.get_view("not_vendor") is .Some(av) {
+        req.not_vendor = parse_str_list(av.to_owned())?
+    }
+    if v.get_view("count") is .Some(cv) {
+        if cv.to_owned().as_u64() is .Some(n) {
+            req.count = .Some(n)
+        }
+    }
+    if v.get_view("same_vendor") is .Some(sv) {
+        if sv.to_owned().as_bool() is .Some(b) {
+            req.same_vendor = b
+        }
+    }
+    req
+}
+
+priv fn parse_f64_map(v: std.json.Value) -> Map<str, f64> fails { script_engine.Error } {
+    let out: Map<str, f64> = Map.new()
+    match v {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let .Some(num) = values.get(i).as_f64() else {
+                    fail script_engine.Error.host("expected numeric threshold for '${keys.get(i)}'")
+                }
+                out.insert(keys.get(i).clone(), num)
+            }
+            out
+        }
+        _ => fail script_engine.Error.host("expected JSON object for thresholds")
+    }
+}
+
+priv fn parse_str_list(v: std.json.Value) -> Vec<str> fails { script_engine.Error } {
+    match v {
+        .List { items } => {
+            let out: Vec<str> = Vec.with_capacity(items.len())
+            for i in 0..items.len() {
+                let .Some(s) = items.get(i).as_str() else {
+                    fail script_engine.Error.host("expected string array element")
+                }
+                out.push(move s)
+            }
+            out
+        }
+        _ => fail script_engine.Error.host("expected JSON array of strings")
+    }
+}
+
+priv fn split_search_terms(query: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in std.text.ascii_lower_str(query).split(" ") {
+        let t = part.trim()
+        if !t.is_empty() {
+            out.push(move t)
+        }
+    }
+    out
+}

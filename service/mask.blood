@@ -1,0 +1,185 @@
+/// Output and JSON redaction for collected secrets.
+namespace agentblood.service
+
+/// Replacement marker inserted in place of masked secrets.
+pub const REDACTED_MARKER: str = "[REDACTED]"
+
+/// Minimum byte length of a secret value eligible for masking (avoids false positives).
+pub const MIN_SECRET_LEN: u64 = 6
+
+/// Environment variable / header key patterns that typically carry secrets.
+priv const SECRET_KEY_TOKENS: [str; 10] = [
+    "KEY", "TOKEN", "SECRET", "PASSWORD", "PASS", "CREDENTIAL", "AUTH", "BEARER", "PRIVATE", "COOKIE"
+]
+
+/// Returns `true` when an env variable or HTTP header `name` looks like it holds a secret.
+pub fn looks_secret_key(name: str) -> bool {
+    let upper = ascii_upper(name)
+    for tok in SECRET_KEY_TOKENS {
+        if upper.contains(tok) {
+            return true
+        }
+    }
+    false
+}
+
+/// Collects secret strings and masks occurrences in output text and JSON values.
+pub struct SecretMask {
+    /// Stored longest-first so longer secrets are replaced before shorter substrings.
+    priv secrets: Vec<std.Redacted<str>> = []
+}
+
+/// Creates an empty secret mask.
+pub fn SecretMask.new() -> SecretMask {
+    SecretMask {}
+}
+
+/// Number of distinct secret patterns tracked (including JSON-escaped variants).
+pub fn SecretMask.len(m: SecretMask) -> u64 {
+    m.secrets.len()
+}
+
+/// Registers a secret value to mask. Values shorter than [[MIN_SECRET_LEN]] bytes are skipped.
+pub fn SecretMask.add(mut m: SecretMask, secret: std.Redacted<str>) {
+    let raw = secret.expose().to_owned()
+    if raw.len() < MIN_SECRET_LEN {
+        return
+    }
+    insert_secret(mut m.secrets, raw.clone())
+    let escaped = json_escaped_inner(raw)
+    if escaped != raw && escaped.len() >= MIN_SECRET_LEN {
+        insert_secret(mut m.secrets, move escaped)
+    }
+}
+
+/// Convenience wrapper for registering a plain string secret.
+pub fn SecretMask.add_str(mut m: SecretMask, secret: str) {
+    m.add(std.Redacted.new(secret.clone()))
+}
+
+/// Collects values from `entries` whose key matches [[looks_secret_key]].
+pub fn SecretMask.add_env(mut m: SecretMask, entries: Vec<(str, str)>) {
+    for entry in entries {
+        if looks_secret_key(entry.0) {
+            m.add_str(entry.1)
+        }
+    }
+}
+
+/// Masks all registered secrets in `text`, replacing occurrences with [[REDACTED_MARKER]].
+/// Preserves valid JSON structure if `text` is a serialized JSON object or array.
+pub fn SecretMask.mask_text(m: SecretMask, text: str) -> str {
+    if m.secrets.is_empty() || !contains_any_secret(text, m.secrets) {
+        return text.clone()
+    }
+    let trimmed = text.trim()
+    for s in m.secrets {
+        if s.eq_str(trimmed) {
+            return REDACTED_MARKER.clone()
+        }
+    }
+    if trimmed.starts_with("{") || trimmed.starts_with("[") {
+        let parsed: Option<std.json.Value> = try std.json.Value.parse(trimmed)
+        if parsed is .Some(val) {
+            return m.mask_json(val).encode()
+        }
+    }
+    replace_all_secrets(text, m.secrets)
+}
+
+/// Recursively masks all registered secrets in strings and object keys inside `value`.
+pub fn SecretMask.mask_json(m: SecretMask, value: std.json.Value) -> std.json.Value {
+    if m.secrets.is_empty() {
+        return value.clone()
+    }
+    match value {
+        .Null | .Bool { .. } | .Number { .. } => value.clone()
+        .Str { value: s } => .Str { value: replace_all_secrets(s, m.secrets) }
+        .List { items } => {
+            let out: Vec<std.json.Value> = Vec.with_capacity(items.len())
+            for i in 0..items.len() {
+                out.push(m.mask_json(items.get(i)))
+            }
+            .List { items: move out.items }
+        }
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            let obj = std.json.object()
+            for i in 0..n {
+                let k = replace_all_secrets(keys.get(i), m.secrets)
+                let v = m.mask_json(values.get(i))
+                obj.push(k, v)
+            }
+            obj.finish()
+        }
+    }
+}
+
+priv fn insert_secret(mut secrets: Vec<std.Redacted<str>>, move value: str) {
+    for existing in secrets {
+        if existing.eq_str(value) {
+            return
+        }
+    }
+    secrets.push(std.Redacted.new(move value))
+    secrets.sort_by(|a, b| {
+        let al = a.expose().len()
+        let bl = b.expose().len()
+        if bl < al {
+            .Less
+        } else if bl > al {
+            .Greater
+        } else {
+            .Equal
+        }
+    })
+}
+
+priv fn contains_any_secret(text: str, secrets: Vec<std.Redacted<str>>) -> bool {
+    for s in secrets {
+        if text.contains(s.expose().to_owned()) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn replace_all_secrets(text: str, secrets: Vec<std.Redacted<str>>) -> str {
+    let out = text.clone()
+    for s in secrets {
+        let raw = s.expose().to_owned()
+        if !out.contains(raw) {
+            continue
+        }
+        if REDACTED_MARKER.contains(raw) && out.contains(REDACTED_MARKER) {
+            let parts = out.split(REDACTED_MARKER)
+            let replaced: Vec<str> = [p.replace(raw, REDACTED_MARKER) for p in parts]
+            out = std.text.join(replaced, REDACTED_MARKER)
+        } else {
+            out = out.replace(raw, REDACTED_MARKER)
+        }
+    }
+    out
+}
+
+priv fn json_escaped_inner(s: str) -> str {
+    let encoded = std.json.encode(s)
+    if encoded.len() >= 2 {
+        encoded[1..encoded.len() - 1].clone()
+    } else {
+        s.clone()
+    }
+}
+
+priv fn ascii_upper(s: str) -> str {
+    let b = std.text.Builder.with_capacity(s.len())
+    for c in s.chars() {
+        let u: u32 = c
+        if u >= 'a' && u <= 'z' {
+            b.push_byte((u - 32).to_u8())
+        } else {
+            b.push_char(c)
+        }
+    }
+    b.finish()
+}

@@ -1,0 +1,181 @@
+/// Pending agent elicitation questions backed by `schema_form.Form` with clock-based timeouts.
+namespace agentblood.service
+
+/// Unique identifier for a pending elicitation question.
+@derive(std.Copy, std.Eq, std.Hash, std.Show, std.Json)
+pub struct QuestionId {
+    pub raw: u64
+}
+
+/// Lifecycle state of a tracked question.
+@derive(std.Copy, std.Eq, std.Show, std.Json)
+pub enum QuestionStatus {
+    Pending
+    Answered
+    Declined
+    Cancelled
+    TimedOut
+}
+
+/// Recorded answer for a resolved question.
+@derive(std.Eq)
+pub enum QuestionAnswer {
+    Accept(std.json.Value)
+    Decline
+    Cancel
+}
+
+/// A structured elicitation question wrapping a `schema_form.Form`.
+pub struct PendingQuestion {
+    pub id: QuestionId
+    pub agent_id: str
+    pub prompt_id: Option<PromptId> = .None
+    pub message: str
+    pub schema: std.json.Value
+    pub form: schema_form.Form
+    pub created_ns: u64
+    pub timeout_ns: Option<u64> = .None
+    pub status: QuestionStatus = .Pending
+    pub answer: Option<QuestionAnswer> = .None
+}
+
+/// Tracks pending agent questions, validates answers against `schema_form`, and expires timeouts.
+pub struct QuestionTracker {
+    priv next_id: u64 = 1
+    priv questions: std.OrderedMap<u64, PendingQuestion> = std.OrderedMap.new()
+}
+
+/// Creates an empty question tracker.
+pub fn QuestionTracker.new() -> QuestionTracker {
+    QuestionTracker {}
+}
+
+/// Registers a new structured elicitation question backed by `schema_form.Form`.
+pub fn QuestionTracker.ask(
+    mut t: QuestionTracker,
+    agent_id: str,
+    message: str,
+    schema: std.json.Value,
+    prompt_id: Option<PromptId> = .None,
+    timeout_ms: Option<u64> = .None,
+) -> QuestionId needs { std.sys.Clock } {
+    let id = QuestionId { raw: t.next_id }
+    t.next_id += 1
+    let timeout_ns: Option<u64> = match timeout_ms {
+        .Some(ms) => .Some(ms * 1_000_000)
+        .None => .None
+    }
+    let form = schema_form.Form.new(schema)
+    let q = PendingQuestion {
+        id
+        agent_id: agent_id.clone()
+        prompt_id
+        message: message.clone()
+        schema: schema.clone()
+        form: move form
+        created_ns: std.sys.Clock.now()
+        timeout_ns
+    }
+    t.questions.insert(id.raw, move q)
+    id
+}
+
+/// Validates `value` against the question's `schema_form.Form` and records the answer.
+/// Fails with `Error.Validation` if the value does not satisfy the form schema, or `Error.InvalidInput`
+/// if the question is no longer pending (including if it has timed out).
+pub fn QuestionTracker.answer(
+    mut t: QuestionTracker,
+    id: QuestionId,
+    value: std.json.Value,
+) -> std.json.Value needs { std.sys.Clock } fails { Error } {
+    let _ = t.expire_timed_out()
+    let .Some(q) = t.questions.get_cloned(id.raw) else {
+        fail Error.NotFound { message: "unknown question ${id.raw}" }
+    }
+    if !(q.status is .Pending) {
+        fail Error.InvalidInput { message: "question ${id.raw} is not pending (${q.status})" }
+    }
+    let filled = schema_form.Form.with_value(q.schema, value)
+    let (checked_val, problems) = filled.check()
+    if !problems.is_empty() {
+        let msgs: Vec<str> = [format_problem(p) for p in problems]
+        fail Error.Validation {
+            message: "answer does not match form schema: ${std.text.join(msgs, "; ")}"
+        }
+    }
+    q.form = move filled
+    q.status = .Answered
+    q.answer = .Some(.Accept(checked_val.clone()))
+    t.questions.insert(id.raw, move q)
+    checked_val
+}
+
+/// Marks a pending question as declined.
+pub fn QuestionTracker.decline(mut t: QuestionTracker, id: QuestionId) fails { Error } {
+    let .Some(q) = t.questions.get_cloned(id.raw) else {
+        fail Error.NotFound { message: "unknown question ${id.raw}" }
+    }
+    if !(q.status is .Pending) {
+        fail Error.InvalidInput { message: "question ${id.raw} is not pending (${q.status})" }
+    }
+    q.status = .Declined
+    q.answer = .Some(.Decline)
+    t.questions.insert(id.raw, move q)
+}
+
+/// Marks a pending question as cancelled.
+pub fn QuestionTracker.cancel(mut t: QuestionTracker, id: QuestionId) fails { Error } {
+    let .Some(q) = t.questions.get_cloned(id.raw) else {
+        fail Error.NotFound { message: "unknown question ${id.raw}" }
+    }
+    if !(q.status is .Pending) {
+        fail Error.InvalidInput { message: "question ${id.raw} is not pending (${q.status})" }
+    }
+    q.status = .Cancelled
+    q.answer = .Some(.Cancel)
+    t.questions.insert(id.raw, move q)
+}
+
+/// Transitions any pending questions whose `timeout_ns` has elapsed to `.TimedOut`,
+/// returning the IDs of newly expired questions.
+pub fn QuestionTracker.expire_timed_out(mut t: QuestionTracker) -> Vec<QuestionId> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let expired: Vec<QuestionId> = []
+    for i in 0..t.questions.len() {
+        let .Some(qv) = t.questions.value_view_at(i) else { continue }
+        if !(qv.status is .Pending) { continue }
+        let .Some(limit_ns) = qv.timeout_ns else { continue }
+        if now >= qv.created_ns && (now - qv.created_ns) >= limit_ns {
+            let q = qv.to_owned()
+            let qid = q.id
+            q.status = .TimedOut
+            t.questions.insert(qid.raw, move q)
+            expired.push(qid)
+        }
+    }
+    expired
+}
+
+/// Looks up a question by ID.
+pub fn QuestionTracker.get(t: QuestionTracker, id: QuestionId) -> Option<PendingQuestion> {
+    t.questions.get_cloned(id.raw)
+}
+
+/// Expires timed-out questions and returns all remaining pending questions, oldest first.
+pub fn QuestionTracker.pending(mut t: QuestionTracker) -> Vec<PendingQuestion> needs { std.sys.Clock } {
+    let _ = t.expire_timed_out()
+    t.list_pending()
+}
+
+/// Returns currently pending questions without advancing timeout state.
+pub fn QuestionTracker.list_pending(t: QuestionTracker) -> Vec<PendingQuestion> {
+    [q.clone() for q in t.questions.values() if q.status is .Pending]
+}
+
+priv fn format_problem(p: schema_form.Problem) -> str {
+    if p.path.is_empty() {
+        p.message.clone()
+    } else {
+        "${p.path}: ${p.message}"
+    }
+}
