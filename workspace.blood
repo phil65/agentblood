@@ -13,10 +13,12 @@ Workspace {
         "script_engine"
         "hooks"
         "service"
+        "mcp"
     ]
     toolchain: "0.0.30"
     grants: [
         Grant { source: .Blood, via: ["acp", "http", "schedule"], caps: [.Clock] }
         Grant { source: .Blood, via: ["acp", "tls.io"], caps: [.Fs, .Net] }
+        Grant { source: .Blood, via: ["mcp", "http.tls"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
 }

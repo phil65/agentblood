@@ -25,9 +25,10 @@ wgpu-native v29. Headers outside `/usr/include` and `/usr/local/include` are onl
 blood build agentblood.main -o build/agentblood
 blood build agentblood.cli.main -o build/agentblood-cli
 blood build agentblood.tui.main -o build/agentblood-tui
+blood build agentblood.mcp.main -o build/agentblood-mcp
 ```
 
-The last two need none of the libraries for the window.
+The last three need none of the libraries for the window.
 
 ## Use
 
@@ -35,6 +36,7 @@ The last two need none of the libraries for the window.
 build/agentblood --agent codex --cwd ~/project
 build/agentblood-cli --cwd ~/project codex "What is this project about?"
 build/agentblood-tui --cwd ~/project codex        # in the terminal; also a URL, or "my-agent --acp"
+build/agentblood-mcp                              # MCP server over stdio (or --http 8080 for Streamable HTTP)
 build/agentblood --demo chat                      # a made-up session
 build/agentblood --demo chat --shot chat.png      # the same as a picture, without a window
 ```

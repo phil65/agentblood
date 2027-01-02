@@ -1,0 +1,19 @@
+/// `agentblood.mcp`: Model Context Protocol server exposing `agentblood.service` over stdio and HTTP.
+Package {
+    name: "agentblood.mcp"
+    version: "0.1.0"
+    entry: "agentblood.mcp.main"
+    deps: [
+        Dep { name: "mcp", source: .Git { url: "https://github.com/phil65/mcp-blood", branch: "main" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "jsonrpc", source: .Blood }
+        Dep { name: "agentblood.service", source: .Path { path: "../service" }, allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "agents", source: .Path { path: "../core" }, allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "hooks", source: .Path { path: "../hooks" }, caps: [.Fs] }
+        Dep { name: "decision_models", source: .Path { path: "../decision_models" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "script_engine", source: .Path { path: "../script_engine" }, caps: [.Fs] }
+        Dep { name: "models_dev", source: .Path { path: "../models_dev" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "model_scores", source: .Path { path: "../model_scores" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+}

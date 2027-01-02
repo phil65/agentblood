@@ -12,6 +12,11 @@ agents (tasks) ──Heard──▶ Pool ──draw──▶ window
 | `cli/` (`agentblood.cli`) | One prompt from the command line, on the same core. Keeps the core honest. |
 | `app/` (`agentblood`) | The window: draws the state, turns input into messages. |
 | `tui/` (`agentblood.tui`) | The same in a terminal, on Blood's `tui`. |
+| `service/` (`agentblood.service`) | Shared service library unifying agent profiles, model enrichment and `pick`, hooks, named MCP servers, prompt/question tracking, decision models, secret masking, content snapshots, and Lua script execution. |
+| `mcp/` (`agentblood.mcp`) | Model Context Protocol server (`agentblood-mcp`) exposing `agentblood.service` via `@derive(mcp.Tools)` over stdio and Streamable HTTP (`phil65/mcp-blood`). |
+| `hooks/`, `script_engine/` | Standalone JSON filter/hook engine (`hooks.json`, secret-safe run history) and sandboxed Lua 5.1 runner with static `@meta`/`@input`/`@options`/`@gives` script inspection. |
+| `models_dev/`, `model_scores/`, `mcp_registry/`, `decision_models/` | Typed HTTP clients and caches for `models.dev`, Artificial Analysis / Design Arena scores, the official MCP Registry, and OpenRouter / System One decision models. |
+| `schema_form/`, `excalidraw/` | JSON Schema elicitation form state/validation (`schema_form`) and Excalidraw scene rendering/conversion (`excalidraw`). |
 
 ## Core
 

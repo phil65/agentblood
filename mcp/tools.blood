@@ -1,0 +1,216 @@
+/// Typed MCP tool definitions for `agentblood.mcp`, derived with `@derive(mcp.Tools)`.
+namespace agentblood.mcp
+
+/// Model-selection criteria for `agent_info.pick`.
+@derive(mcp.Schema)
+pub struct PickArgs {
+    /// Measure to optimize (highest wins). Prefix with `-` for lowest (e.g. `"-price"`).
+    pub best: str
+    /// Lower limits by measure name, or `"quota"` for minimum remaining quota percentage (JSON object of `{measure: number}`).
+    pub min: Option<std.json.Value>
+    /// Upper limits by measure name (JSON object of `{measure: number}`).
+    pub max: Option<std.json.Value>
+    /// Required input modalities (e.g. `["text", "image", "video"]`).
+    pub accepts: Option<Vec<str>>
+    /// Restrict candidates to these agent IDs.
+    pub agents: Option<Vec<str>>
+    /// Exclude candidates from these agent IDs.
+    pub not_agents: Option<Vec<str>>
+    /// Exclude models from these vendors or makers (e.g. `["anthropic"]`).
+    pub not_vendor: Option<Vec<str>>
+    /// Maximum number of picks to return. When set, enforces distinct vendors unless `same_vendor` is true.
+    pub count: Option<u64>
+    /// When `count` is set, allow multiple models from the same vendor.
+    pub same_vendor: bool = false
+}
+
+/// Resolution action for `answer_question`.
+@derive(std.Copy, std.Eq, mcp.Schema)
+pub enum QuestionAction {
+    Accept
+    Decline
+    Cancel
+}
+
+/// Hook configuration payload for `set_hook`.
+@derive(mcp.Schema)
+pub struct HookSpec {
+    /// Unique identifier for the hook. An existing hook with the same ID is replaced.
+    pub id: str
+    /// Filter expression that fires when its output is truthy (neither `null` nor `false`).
+    pub when: str
+    /// Filter expression whose output replaces the message. Mutually exclusive with `run` and `program`.
+    pub set: Option<str>
+    /// Shell command executed when the hook fires. Mutually exclusive with `set` and `program`.
+    pub run: Option<str>
+    /// Saved Lua script name executed when the hook fires. Mutually exclusive with `set` and `run`.
+    pub program: Option<str>
+    /// Wait for the command or program to finish and apply its decision.
+    pub wait: bool = false
+    /// Timeout in seconds for `run` or `program` (defaults to 60).
+    pub timeout: Option<f64>
+    /// Keep the hook registered while preventing it from firing.
+    pub disabled: bool = false
+}
+
+/// Management action for `mcp_servers`.
+@derive(std.Copy, std.Eq, mcp.Schema)
+pub enum McpServersAction {
+    List
+    Set
+    Remove
+}
+
+/// Configuration for a named MCP server (either stdio `command` or remote HTTP `url`).
+@derive(mcp.Schema)
+pub struct McpServerSpec {
+    /// Unique server name.
+    pub name: str
+    /// Executable command for a stdio MCP server. Mutually exclusive with `url`.
+    pub command: Option<str>
+    /// Arguments passed to `command` for a stdio MCP server.
+    pub args: Option<Vec<str>>
+    /// Environment variables object `{KEY: VALUE}` for a stdio MCP server (secret-looking keys are redacted).
+    pub env: Option<std.json.Value>
+    /// Remote HTTP endpoint URL for an HTTP MCP server. Mutually exclusive with `command`.
+    pub url: Option<str>
+    /// HTTP headers object `{NAME: VALUE}` for an HTTP MCP server (secret-looking headers are redacted).
+    pub headers: Option<std.json.Value>
+}
+
+/// All MCP tools exposed by `agentblood-mcp`.
+@derive(mcp.Tools)
+pub enum ToolCall {
+    /// List configured agents with their enriched models and remaining quota, inspect one agent, or pick the best models by benchmark score, price, speed, modality, and quota.
+    @mcp.Tools(read_only: true)
+    AgentInfo {
+        /// Optional agent ID to inspect a single configured agent.
+        agent: Option<str>
+        /// Optional model-selection query to rank and pick the best models across agents.
+        pick: Option<PickArgs>
+    }
+
+    /// Show active and queued prompts along with any pending structured questions.
+    @mcp.Tools(read_only: true)
+    RunningPrompts {
+        /// Optional agent ID filter.
+        agent: Option<str>
+    }
+
+    /// Cancel a running or queued prompt by ID, promoting the next queued prompt if a slot opens.
+    @mcp.Tools(destructive: true)
+    CancelPrompt {
+        /// Numeric ID of the prompt to cancel.
+        id: u64
+        /// Optional identifier of who cancelled the prompt.
+        by: Option<str>
+    }
+
+    /// Answer, decline, or cancel a pending schema-form question from an agent.
+    @mcp.Tools(idempotent: true)
+    AnswerQuestion {
+        /// Numeric ID of the pending question.
+        id: u64
+        /// Resolution action: "accept" (default), "decline", or "cancel".
+        action: Option<QuestionAction>
+        /// Answer JSON object validated against the question's schema (required when action is "accept").
+        answer: Option<std.json.Value>
+    }
+
+    /// Run a sandboxed Lua 5.1 script (inline `code` or saved script `name`) with Service host bindings, returning its JSON value, trace, and masked logs.
+    RunScript {
+        /// Inline Lua 5.1 source code to execute. Mutually exclusive with `name`.
+        code: Option<str>
+        /// Name of a saved `.lua` script in the scripts directory. Mutually exclusive with `code`.
+        name: Option<str>
+        /// JSON value passed to the script as the global `args`.
+        args: Option<std.json.Value>
+        /// Optional option values passed to a saved script as the global `set`.
+        options: Option<std.json.Value>
+        /// Whether to record structured trace events during execution.
+        trace: bool = true
+        /// Optional Lua instruction step budget overriding the default limit.
+        max_steps: Option<u64>
+    }
+
+    /// List saved Lua scripts in the scripts directory with parsed metadata, triggers, schemas, and any validation errors.
+    @mcp.Tools(read_only: true)
+    Scripts {
+        /// Optional trigger name filter (e.g. "prompt" or "hook").
+        trigger: Option<str>
+    }
+
+    /// List configured hooks and their recent secret-safe execution summaries.
+    @mcp.Tools(read_only: true)
+    Hooks {
+        /// Optional hook ID to inspect a single hook.
+        id: Option<str>
+    }
+
+    /// Add, update, disable, or delete a hook and persist changes to hooks.json.
+    @mcp.Tools(destructive: true, idempotent: true)
+    SetHook {
+        /// Hook definition to add or replace. Mutually exclusive with `remove`.
+        hook: Option<HookSpec>
+        /// ID of an existing hook to delete. Mutually exclusive with `hook`.
+        remove: Option<str>
+    }
+
+    /// Test a hook filter expression (`when` and optional `set`) against an inline JSON `input` or recent messages without running side effects.
+    @mcp.Tools(read_only: true)
+    TryHook {
+        /// Filter expression to evaluate (`.` matches every input).
+        when: str
+        /// Optional replacement filter expression to preview.
+        set: Option<str>
+        /// Optional saved program name to report on matches without running it.
+        program: Option<str>
+        /// Optional inline JSON input to evaluate instead of recent messages.
+        input: Option<std.json.Value>
+        /// Filter recent messages by agent ID (when `input` is omitted).
+        agent: Option<str>
+        /// Filter recent messages by session ID (when `input` is omitted).
+        session: Option<str>
+        /// Maximum number of recent messages to evaluate when `input` is omitted.
+        limit: u64 = 5
+    }
+
+    /// Run a decision-model request (classification, routing, or structured extraction) against the configured OpenRouter or System One backend.
+    @mcp.Tools(read_only: true, open_world: true)
+    Decide {
+        /// Input state: plain text, a JSON object, or an array of text/media parts.
+        state: Option<std.json.Value>
+        /// Object mapping question names to typed question definitions.
+        questions: std.json.Value
+        /// Optional model ID overriding the configured default model.
+        model: Option<str>
+        /// Optional named media assets map.
+        assets: Option<std.json.Value>
+        /// Optional ISO YYYY-MM-DD reference date.
+        reference_date: Option<str>
+        /// Optional provider routing options object.
+        provider: Option<std.json.Value>
+        /// Optional session identifier.
+        session_id: Option<str>
+        /// Optional end-user identifier.
+        user: Option<str>
+    }
+
+    /// List available decision models from the configured backend, optionally filtered by search terms.
+    @mcp.Tools(read_only: true, open_world: true)
+    DecisionModels {
+        /// Space-separated search terms that must match the model ID or name.
+        search: Option<str>
+    }
+
+    /// List, add/update, or remove named MCP server configurations (secrets are masked and never persisted in plaintext).
+    @mcp.Tools(idempotent: true)
+    McpServers {
+        /// Action to perform: "list" (default), "set", or "remove".
+        action: Option<McpServersAction>
+        /// Server configuration to add or replace (required when action is "set").
+        server: Option<McpServerSpec>
+        /// Name of the MCP server to remove (required when action is "remove").
+        name: Option<str>
+    }
+}

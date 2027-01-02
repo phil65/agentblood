@@ -1,0 +1,210 @@
+/// CLI entrypoint for `agentblood-mcp`: serves the `agentblood.service` MCP toolset over stdio or Streamable HTTP.
+namespace agentblood.mcp
+
+pub const USAGE: str = """
+agentblood-mcp: MCP server for agentblood.service (stdio by default, or Streamable HTTP)
+
+Usage: agentblood-mcp [--agents FILE] [--hooks FILE] [--scripts DIR] [--mcp-servers FILE] [--http PORT]
+       agentblood-mcp --version
+       agentblood-mcp --help
+
+Options:
+  --agents FILE       Agent profiles JSON file (default: agentblood settings / agents.json)
+  --hooks FILE        Hooks JSON file to load and persist (default: ~/.config/agentblood/hooks.json)
+  --scripts DIR       Directory containing saved Lua scripts (default: ~/.config/agentblood/scripts)
+  --mcp-servers FILE  Named MCP servers JSON file (default: ~/.config/agentblood/mcp_servers.json)
+  --http PORT         Serve over Streamable HTTP on 127.0.0.1:PORT/mcp instead of stdio
+  --version           Print version and exit
+  -h, --help          Print this help text and exit
+"""
+
+/// Parsed command-line options for `agentblood-mcp`.
+@derive(std.Eq)
+pub struct CliOptions {
+    pub agents_file: Option<str> = .None
+    pub hooks_file: Option<str> = .None
+    pub scripts_dir: Option<str> = .None
+    pub mcp_servers_file: Option<str> = .None
+    pub http_port: Option<u16> = .None
+    pub show_version: bool = false
+    pub show_help: bool = false
+}
+
+/// Parses command-line arguments into [[CliOptions]].
+pub fn parse_args(args: Vec<str>) -> Result<CliOptions, str> {
+    let opts = CliOptions {}
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        match arg {
+            "--version" => opts.show_version = true
+            "--help" | "-h" => opts.show_help = true
+            "--agents" => {
+                if i + 1 >= args.len() {
+                    return .Err("--agents requires a file path")
+                }
+                i += 1
+                opts.agents_file = .Some(args[i].clone())
+            }
+            "--hooks" => {
+                if i + 1 >= args.len() {
+                    return .Err("--hooks requires a file path")
+                }
+                i += 1
+                opts.hooks_file = .Some(args[i].clone())
+            }
+            "--scripts" => {
+                if i + 1 >= args.len() {
+                    return .Err("--scripts requires a directory path")
+                }
+                i += 1
+                opts.scripts_dir = .Some(args[i].clone())
+            }
+            "--mcp-servers" => {
+                if i + 1 >= args.len() {
+                    return .Err("--mcp-servers requires a file path")
+                }
+                i += 1
+                opts.mcp_servers_file = .Some(args[i].clone())
+            }
+            "--http" => {
+                if i + 1 >= args.len() {
+                    return .Err("--http requires a port number")
+                }
+                i += 1
+                let .Some(port) = (try std.num.parse_u16(args[i])).ok() else {
+                    return .Err("--http requires a valid port number (0-65535), got '${args[i]}'")
+                }
+                opts.http_port = .Some(port)
+            }
+            other => return .Err("unknown argument '$other'")
+        }
+        i += 1
+    }
+    .Ok(opts)
+}
+
+priv fn load_state(opts: CliOptions) -> State
+    needs { std.sys.Env, std.sys.Fs }
+    fails { agentblood.service.Error }
+{
+    let cfg_dir = agents.config_dir()
+    let profiles: agents.Profiles = try {
+        if opts.agents_file is .Some(path) {
+            agents.Profiles.load(path)?
+        } else {
+            agents.Settings.present()?
+        }
+    } catch {
+        agents.ProfileError.Broken { path, why } => fail agentblood.service.Error.Io { message: "$path: $why" }
+    }
+
+    let hooks_path: str = if opts.hooks_file is .Some(p) { p.clone() } else { std.path.join(cfg_dir, "hooks.json") }
+    let scripts_dir: str = if opts.scripts_dir is .Some(d) { d.clone() } else { std.path.join(cfg_dir, "scripts") }
+    let mcp_servers_path: str = if opts.mcp_servers_file is .Some(p) { p.clone() } else { std.path.join(cfg_dir, "mcp_servers.json") }
+
+    let svc = agentblood.service.Service.new(move profiles)
+
+    let hooks_engine: hooks.Engine = try {
+        let hooks_file = hooks.HooksFile.load(hooks_path)?
+        hooks.Engine.from_configs(hooks_file.hooks)?
+    } catch {
+        e => fail agentblood.service.Error.Hook { message: "$e" }
+    }
+    svc.hooks = move hooks_engine
+
+    let mcp_store = agentblood.service.McpServersStore.load(mcp_servers_path)?
+    for cfg in mcp_store.list() {
+        cfg.register_secrets(mut svc.mask)
+    }
+    svc.mcp_servers = move mcp_store
+
+    // Auto-wire decision_models client from environment if credentials are configured.
+    if (try decision_models.Client.openrouter_from_env()) is .Ok(client) {
+        svc.mask.add(client.config.api_key.clone())
+        svc.set_decision_client(move client)
+    } else if (try decision_models.Client.system_one_from_env(decision_models.DEFAULT_MODEL)) is .Ok(client) {
+        svc.mask.add(client.config.api_key.clone())
+        svc.set_decision_client(move client)
+    } else if std.sys.Env.var("OPENROUTER_API_KEY").is_none() {
+        // Allow public model discovery even without an API key.
+        svc.set_decision_client(decision_models.Client.openrouter(""))
+    }
+
+    State.new(move svc, .Some(hooks_path), scripts_dir, .Some(mcp_servers_path))
+}
+
+priv fn run(opts: CliOptions) -> u8
+    needs {
+        std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio
+        std.tasks.Tasks, http.Client
+    }
+{
+    if opts.show_help {
+        return try {
+            std.sys.Stdio.write_out("$USAGE\n")?
+            0
+        } catch {
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("$SERVER_NAME: $path: $kind")
+                1
+            }
+        }
+    }
+    if opts.show_version {
+        return try {
+            std.sys.Stdio.write_out("$SERVER_NAME $SERVER_VERSION\n")?
+            0
+        } catch {
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("$SERVER_NAME: $path: $kind")
+                1
+            }
+        }
+    }
+
+    let state: State = try {
+        load_state(opts)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("$SERVER_NAME: $e")
+            return 1
+        }
+    }
+
+    let server = new_server()
+    let served: Result<(), std.sys.IoError> = if opts.http_port is .Some(port) {
+        std.sys.Stdio.eprintln("$SERVER_NAME $SERVER_VERSION listening on http://127.0.0.1:$port/mcp")
+        let config = mcp.HttpConfig {
+            address: .V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }
+            sse_path: .Some("/sse")
+        }
+        try mcp.serve_http(config, mut server, mut state) { mut st, move ev, mut srv =>
+            handle_event(mut st, move ev, mut srv)
+        }
+    } else {
+        try mcp.serve_stdio(mut server, mut state) { mut st, move ev, mut srv =>
+            handle_event(mut st, move ev, mut srv)
+        }
+    }
+
+    match move served {
+        .Ok(_) => 0
+        .Err(std.sys.IoError { path, kind }) => {
+            std.sys.Stdio.eprintln("$SERVER_NAME: $path: $kind")
+            1
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited, http.Client.Live } {
+        match parse_args(std.os.args()) {
+            .Ok(opts) => run(opts)
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("$SERVER_NAME: $msg\n\n$USAGE")
+                2
+            }
+        }
+    }
+}

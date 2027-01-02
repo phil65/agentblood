@@ -1,0 +1,831 @@
+/// Sans-I/O MCP server state and event handler backed by `agentblood.service.Service`.
+namespace agentblood.mcp
+
+pub const SERVER_NAME: str = "agentblood-mcp"
+pub const SERVER_VERSION: str = "0.1.0"
+
+pub const SERVER_INSTRUCTIONS: str = "Inspect configured coding agents, pick optimal models by score/price/speed/modality/quota, track prompts and schema-form questions, manage hooks and named MCP servers, run sandboxed Lua scripts with Service host bindings, and query decision models."
+
+/// Mutable state owned by an `agentblood-mcp` server instance.
+pub struct State {
+    pub service: agentblood.service.Service
+    pub hooks_path: Option<str> = .None
+    pub scripts_dir: str = ""
+    pub mcp_servers_path: Option<str> = .None
+}
+
+/// Constructs a new MCP server `State` wrapping `service` and optional persistence paths.
+pub fn State.new(
+    move service: agentblood.service.Service,
+    hooks_path: Option<str> = .None,
+    scripts_dir: str = "",
+    mcp_servers_path: Option<str> = .None,
+) -> State {
+    State {
+        service
+        hooks_path: hooks_path.clone()
+        scripts_dir: scripts_dir.clone()
+        mcp_servers_path: mcp_servers_path.clone()
+    }
+}
+
+/// Builds a configured `mcp.Server` with tool capabilities and server instructions.
+pub fn new_server() -> mcp.Server {
+    let server = mcp.Server.new(
+        mcp.Implementation { name: SERVER_NAME, version: SERVER_VERSION },
+        mcp.ServerCapabilities { tools: .Some(mcp.ServerCapabilitiesTools {}) },
+    )
+    server.instructions = .Some(SERVER_INSTRUCTIONS)
+    server
+}
+
+/// Sans-I/O MCP server event handler; testable directly in memory via `mcp.Server` + `mcp.StdioCore`.
+pub fn handle_event(
+    mut state: State,
+    move event: mcp.ServerEvent,
+    mut server: mcp.Server,
+) needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    let .Call { req, call } = event else { return }
+    match call {
+        .ListTools(_) => server.reply(req.key, mcp.ListToolsResult { tools: mcp.tools_of<ToolCall>() })
+        .CallTool(p) => {
+            let .Some(tool) = server.read_tool<ToolCall>(req, p) else { return }
+            let result: Result<str, agentblood.service.Error> = try execute_tool(mut state, move tool)
+            match move result {
+                .Ok(text) => {
+                    let masked = state.service.mask.mask_text(text)
+                    server.reply(req.key, mcp.text_result(masked))
+                }
+                .Err(err) => {
+                    let masked = state.service.mask.mask_text("$err")
+                    server.tool_error(req.key, masked)
+                }
+            }
+        }
+        _ => server.reject(req.key, jsonrpc.RpcError.method_not_found_name(req.method))
+    }
+}
+
+priv fn execute_tool(
+    mut state: State,
+    move tool: ToolCall,
+) -> str needs { http.Client, std.sys.Fs, std.sys.Clock } fails { agentblood.service.Error } {
+    match move tool {
+        .AgentInfo { agent, pick } => handle_agent_info(state, agent, pick)?
+        .RunningPrompts { agent } => handle_running_prompts(mut state, agent)
+        .CancelPrompt { id, by } => handle_cancel_prompt(mut state, id, by)?
+        .AnswerQuestion { id, action, answer } => handle_answer_question(mut state, id, action, answer)?
+        .RunScript { code, name, args, options, trace, max_steps } => {
+            handle_run_script(state, code, name, args, options, trace, max_steps)?
+        }
+        .Scripts { trigger } => handle_scripts(state, trigger)
+        .Hooks { id } => handle_hooks(state, id)?
+        .SetHook { hook, remove } => handle_set_hook(mut state, hook, remove)?
+        .TryHook { when, set, program, input, agent, session, limit } => {
+            handle_try_hook(state, when, set, program, input, agent, session, limit)?
+        }
+        .Decide { state: input_state, questions, model, assets, reference_date, provider, session_id, user } => {
+            handle_decide(state, input_state, questions, model, assets, reference_date, provider, session_id, user)?
+        }
+        .DecisionModels { search } => handle_decision_models(state, search)?
+        .McpServers { action, server, name } => handle_mcp_servers(mut state, action, server, name)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tool handlers
+// ---------------------------------------------------------------------------
+
+priv fn handle_agent_info(
+    state: State,
+    agent: Option<str>,
+    pick: Option<PickArgs>,
+) -> str fails { agentblood.service.Error } {
+    let pick_req: Option<agentblood.service.PickRequest> = if pick is .Some(pa) {
+        .Some(convert_pick_args(pa)?)
+    } else {
+        .None
+    }
+    let info = state.service.agent_info(pick_req)?
+    let entries: Vec<agentblood.service.AgentEntry> = if agent is .Some(want_id) {
+        let matched = [e.clone() for e in info.agents if e.profile.id == want_id]
+        if matched.is_empty() {
+            fail agentblood.service.Error.NotFound { message: "unknown agent '$want_id'" }
+        }
+        matched
+    } else {
+        info.agents
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("agents")
+    w.begin_array()
+    for entry in entries {
+        write_agent_entry(mut w, entry)
+    }
+    w.end_array()
+    if info.picked is .Some(picked) {
+        w.field("picked", picked)
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn write_agent_entry(mut w: std.json.Writer, entry: agentblood.service.AgentEntry) {
+    w.begin_object()
+    w.field_str("id", entry.profile.id)
+    w.field_str("name", entry.profile.name)
+    if !entry.profile.command.is_empty() {
+        w.field_str("command", entry.profile.command)
+    }
+    if !entry.profile.args.is_empty() {
+        w.field("args", entry.profile.args)
+    }
+    if !entry.profile.url.is_empty() {
+        w.field_str("url", entry.profile.url)
+    }
+    if !entry.profile.about.is_empty() {
+        w.field_str("about", entry.profile.about)
+    }
+    if entry.profile.found is .Some(found) {
+        w.field_bool("found", found)
+    }
+    if entry.quota is .Some(quota) {
+        w.field_f64("quota", quota)
+    }
+    w.field("models", entry.models)
+    w.end_object()
+}
+
+priv fn handle_running_prompts(
+    mut state: State,
+    agent: Option<str>,
+) -> str needs { std.sys.Clock } {
+    let all_prompts = state.service.running_prompts()
+    let all_questions = state.service.pending_questions()
+    let prompts: Vec<agentblood.service.RunningPrompt> = if agent is .Some(want_id) {
+        [p.clone() for p in all_prompts if p.agent_id == want_id]
+    } else {
+        all_prompts
+    }
+    let questions: Vec<agentblood.service.PendingQuestion> = if agent is .Some(want_id) {
+        [q.clone() for q in all_questions if q.agent_id == want_id]
+    } else {
+        all_questions
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field("prompts", prompts)
+    w.key("pending_questions")
+    w.begin_array()
+    for q in questions {
+        write_pending_question(mut w, q)
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn write_pending_question(mut w: std.json.Writer, q: agentblood.service.PendingQuestion) {
+    w.begin_object()
+    w.field_u64("id", q.id.raw)
+    w.field_str("agent_id", q.agent_id)
+    if q.prompt_id is .Some(pid) {
+        w.field_u64("prompt_id", pid.raw)
+    }
+    w.field_str("message", q.message)
+    w.field("schema", q.schema)
+    w.field_u64("created_ns", q.created_ns)
+    if q.timeout_ns is .Some(tns) {
+        w.field_u64("timeout_ns", tns)
+    }
+    w.field("status", q.status)
+    w.end_object()
+}
+
+priv fn handle_cancel_prompt(
+    mut state: State,
+    id: u64,
+    by: Option<str>,
+) -> str fails { agentblood.service.Error } {
+    let promoted = state.service.cancel_prompt(agentblood.service.PromptId { raw: id }, by)?
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("cancelled", id)
+    match promoted {
+        .Some(pid) => w.field_u64("promoted", pid.raw)
+        .None => w.field_null("promoted")
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn handle_answer_question(
+    mut state: State,
+    id: u64,
+    action: Option<QuestionAction>,
+    answer: Option<std.json.Value>,
+) -> str needs { std.sys.Clock } fails { agentblood.service.Error } {
+    let qid = agentblood.service.QuestionId { raw: id }
+    let act = action ?? .Accept
+    match act {
+        .Accept => {
+            let .Some(ans_val) = answer else {
+                fail agentblood.service.Error.InvalidInput { message: "`answer` is required when action is 'accept'" }
+            }
+            let accepted = state.service.answer_question(qid, ans_val)?
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_u64("id", id)
+            w.field_str("status", "answered")
+            w.field("answer", accepted)
+            w.end_object()
+            w.finish()
+        }
+        .Decline => {
+            let _ = state.service.questions.expire_timed_out()
+            state.service.questions.decline(qid)?
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_u64("id", id)
+            w.field_str("status", "declined")
+            w.end_object()
+            w.finish()
+        }
+        .Cancel => {
+            let _ = state.service.questions.expire_timed_out()
+            state.service.questions.cancel(qid)?
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_u64("id", id)
+            w.field_str("status", "cancelled")
+            w.end_object()
+            w.finish()
+        }
+    }
+}
+
+priv fn handle_run_script(
+    state: State,
+    code: Option<str>,
+    name: Option<str>,
+    args: Option<std.json.Value>,
+    options: Option<std.json.Value>,
+    trace: bool,
+    max_steps: Option<u64>,
+) -> str needs { std.sys.Fs } fails { agentblood.service.Error } {
+    let run_opts = script_engine.RunOptions {
+        args: if args is .Some(a) { a.clone() } else { .Null }
+        trace
+    }
+    if max_steps is .Some(ms) {
+        if ms == 0 {
+            fail agentblood.service.Error.InvalidInput { message: "`max_steps` must be at least 1" }
+        }
+        run_opts.max_steps = ms
+    }
+
+    match (code, name) {
+        (.Some(_), .Some(_)) => fail agentblood.service.Error.InvalidInput {
+            message: "specify either `code` or `name`, not both"
+        }
+        (.None, .None) => fail agentblood.service.Error.InvalidInput {
+            message: "specify either inline `code` or saved script `name`"
+        }
+        (.Some(src), .None) => {
+            let res = state.service.run_script(src, run_opts)?
+            encode_script_result(.None, res, state.service.mask)
+        }
+        (.None, .Some(prog_name)) => {
+            let programs = state.service.list_scripts(state.scripts_dir)
+            let found: Option<script_engine.SavedProgram> = for p in programs {
+                if p.name() == prog_name {
+                    break .Some(p.clone())
+                }
+            } else {
+                .None
+            }
+            let .Some(prog) = found else {
+                fail agentblood.service.Error.NotFound {
+                    message: "saved script '$prog_name' not found in '${state.scripts_dir}'"
+                }
+            }
+            match move prog {
+                .Invalid { error, .. } => fail agentblood.service.Error.Script {
+                    message: "saved script '$prog_name' is invalid: $error"
+                }
+                .Valid { info, source } => {
+                    let (filled_args, filled_opts) = try {
+                        script_engine.prepare_args(info, run_opts.args, options ?? .Null)?
+                    } catch {
+                        e => fail agentblood.service.Error.Script { message: "$e" }
+                    }
+                    run_opts.args = move filled_args
+                    run_opts.globals = [("set", move filled_opts)]
+                    let res = state.service.run_script(source, run_opts)?
+                    encode_script_result(.Some(prog_name.clone()), res, state.service.mask)
+                }
+            }
+        }
+    }
+}
+
+priv fn encode_script_result(
+    script_name: Option<str>,
+    res: script_engine.RunResult,
+    mask: agentblood.service.SecretMask,
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if script_name is .Some(n) {
+        w.field_str("script", n)
+    }
+    w.field("value", res.value)
+    w.field("logs", res.logs)
+    w.key("trace")
+    w.begin_array()
+    for ev in res.trace {
+        write_trace_event(mut w, ev, mask)
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn write_trace_event(
+    mut w: std.json.Writer,
+    ev: script_engine.TraceEvent,
+    mask: agentblood.service.SecretMask,
+) {
+    w.begin_object()
+    match ev {
+        .Call { id, name, args } => {
+            w.field_str("type", "call")
+            w.field_u64("id", id)
+            w.field_str("name", name)
+            let masked_args: Vec<std.json.Value> = [mask.mask_json(a) for a in args]
+            w.field("args", masked_args)
+        }
+        .Result { id, ok, value } => {
+            w.field_str("type", "result")
+            w.field_u64("id", id)
+            w.field_bool("ok", ok)
+            w.field("value", mask.mask_json(value))
+        }
+        .Show { title, data } => {
+            w.field_str("type", "show")
+            w.field_str("title", mask.mask_text(title))
+            w.field("data", mask.mask_json(data))
+        }
+        .Log { message } => {
+            w.field_str("type", "log")
+            w.field_str("message", mask.mask_text(message))
+        }
+        .Error { message } => {
+            w.field_str("type", "error")
+            w.field_str("message", mask.mask_text(message))
+        }
+    }
+    w.end_object()
+}
+
+priv fn handle_scripts(
+    state: State,
+    trigger: Option<str>,
+) -> str needs { std.sys.Fs } {
+    let programs = state.service.list_scripts(state.scripts_dir)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("dir", state.scripts_dir)
+    w.key("scripts")
+    w.begin_array()
+    for p in programs {
+        match p {
+            .Valid { info, .. } => {
+                if trigger is .Some(want_trigger) && !info.triggers.contains(want_trigger) {
+                    continue
+                }
+                w.begin_object()
+                w.field_str("name", info.name)
+                w.field_str("path", info.path)
+                w.field_bool("valid", true)
+                w.field_str("description", info.description)
+                w.field("triggers", info.triggers)
+                w.field_str("source_hash", info.source_hash)
+                if info.input is .Some(schema) {
+                    w.field("input", schema)
+                }
+                if info.options is .Some(schema) {
+                    w.field("options", schema)
+                }
+                if info.gives is .Some(schema) {
+                    w.field("gives", schema)
+                }
+                w.end_object()
+            }
+            .Invalid { name, path, error } => {
+                if trigger.is_some() {
+                    continue
+                }
+                w.begin_object()
+                w.field_str("name", name)
+                w.field_str("path", path)
+                w.field_bool("valid", false)
+                w.field_str("error", "$error")
+                w.end_object()
+            }
+        }
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn handle_hooks(
+    state: State,
+    id: Option<str>,
+) -> str fails { agentblood.service.Error } {
+    let configs = state.service.list_hooks()
+    let selected: Vec<hooks.HookConfig> = if id is .Some(want_id) {
+        let matched = [c.clone() for c in configs if c.id == want_id]
+        if matched.is_empty() {
+            fail agentblood.service.Error.NotFound { message: "hook '$want_id' not found" }
+        }
+        matched
+    } else {
+        configs
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if state.hooks_path is .Some(path) {
+        w.field_str("file", path)
+    }
+    w.key("hooks")
+    w.begin_array()
+    for cfg in selected {
+        let runs = state.service.hooks.runs(cfg.id)
+        w.begin_object()
+        w.field("hook", cfg)
+        w.field("last_runs", runs)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn handle_set_hook(
+    mut state: State,
+    hook: Option<HookSpec>,
+    remove: Option<str>,
+) -> str needs { std.sys.Fs } fails { agentblood.service.Error } {
+    match (hook, remove) {
+        (.Some(_), .Some(_)) | (.None, .None) => fail agentblood.service.Error.InvalidInput {
+            message: "specify either `hook` or `remove`"
+        }
+        (.Some(spec), .None) => {
+            let hook_id = spec.id.clone()
+            let cfg = hooks.HookConfig {
+                id: spec.id.clone()
+                when: spec.when.clone()
+                set: spec.set.clone()
+                run: spec.run.clone()
+                program: spec.program.clone()
+                wait: spec.wait
+                timeout: spec.timeout
+                disabled: spec.disabled
+            }
+            let replaced = state.service.set_hook(move cfg)?
+            persist_hooks(state)?
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("action", if replaced { "updated" } else { "added" })
+            w.field_str("id", hook_id)
+            w.field_bool("persisted", state.hooks_path.is_some())
+            w.end_object()
+            w.finish()
+        }
+        (.None, .Some(rm_id)) => {
+            if !state.service.remove_hook(rm_id) {
+                fail agentblood.service.Error.NotFound { message: "hook '$rm_id' not found" }
+            }
+            persist_hooks(state)?
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("action", "removed")
+            w.field_str("id", rm_id)
+            w.field_bool("persisted", state.hooks_path.is_some())
+            w.end_object()
+            w.finish()
+        }
+    }
+}
+
+priv fn persist_hooks(state: State) needs { std.sys.Fs } fails { agentblood.service.Error } {
+    let .Some(path) = state.hooks_path else { return }
+    let file = hooks.HooksFile { hooks: state.service.list_hooks() }
+    try {
+        file.save(path)?
+    } catch {
+        e => fail agentblood.service.Error.Hook { message: "$e" }
+    }
+}
+
+priv fn handle_try_hook(
+    state: State,
+    when: str,
+    set: Option<str>,
+    program: Option<str>,
+    input: Option<std.json.Value>,
+    agent: Option<str>,
+    session: Option<str>,
+    limit: u64,
+) -> str fails { agentblood.service.Error } {
+    let inputs: Vec<std.json.Value> = if input is .Some(v) {
+        [v.clone()]
+    } else {
+        let msgs = state.service.hooks.recent.messages_filtered(agent, session)
+        if limit == 0 {
+            []
+        } else if msgs.len() > limit {
+            msgs.slice(msgs.len() - limit, msgs.len())
+        } else {
+            msgs
+        }
+    }
+    let trials = state.service.try_hook(when, set, inputs, program)?
+    let match_count: u64 = 0
+    for t in trials {
+        if t is .Fires { .. } {
+            match_count += 1
+        }
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("evaluated", trials.len())
+    w.field_u64("matches", match_count)
+    w.key("results")
+    w.begin_array()
+    for i in 0..trials.len() {
+        w.begin_object()
+        w.field_u64("index", i)
+        match trials[i] {
+            .DoesNotFire => w.field_bool("fires", false)
+            .Fires { matched, replaced, program: prog } => {
+                w.field_bool("fires", true)
+                w.field("matched", matched)
+                if replaced is .Some(rep) {
+                    w.field("replaced", rep)
+                }
+                if prog is .Some(p) {
+                    w.field_str("program", p)
+                }
+            }
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn handle_decide(
+    state: State,
+    input_state: Option<std.json.Value>,
+    questions: std.json.Value,
+    model: Option<str>,
+    assets: Option<std.json.Value>,
+    reference_date: Option<str>,
+    provider: Option<std.json.Value>,
+    session_id: Option<str>,
+    user: Option<str>,
+) -> str needs { http.Client } fails { agentblood.service.Error } {
+    let req_obj = std.json.object()
+    if model is .Some(m) {
+        req_obj.push("model", .Str { value: m.clone() })
+    }
+    if input_state is .Some(sv) {
+        req_obj.push("state", sv)
+    }
+    req_obj.push("questions", questions)
+    if assets is .Some(av) {
+        req_obj.push("assets", av)
+    }
+    if reference_date is .Some(rd) {
+        req_obj.push("reference_date", .Str { value: rd.clone() })
+    }
+    if provider is .Some(pv) {
+        req_obj.push("provider", pv)
+    }
+    if session_id is .Some(sid) {
+        req_obj.push("session_id", .Str { value: sid.clone() })
+    }
+    if user is .Some(u) {
+        req_obj.push("user", .Str { value: u.clone() })
+    }
+    let raw = req_obj.finish().encode()
+    let req: decision_models.Request = try {
+        std.json.decode<decision_models.Request>(raw)?
+    } catch {
+        e => fail agentblood.service.Error.InvalidInput { message: "invalid decision request: ${e.format()}" }
+    }
+    let resp = state.service.decide(req)?
+    std.json.encode(resp)
+}
+
+priv fn handle_decision_models(
+    state: State,
+    search: Option<str>,
+) -> str needs { http.Client } fails { agentblood.service.Error } {
+    let models = state.service.decision_models(search)?
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("total", models.len())
+    w.key("models")
+    w.begin_array()
+    for m in models {
+        w.begin_object()
+        w.field_str("id", m.id)
+        if m.name is .Some(n) {
+            w.field_str("name", n)
+        }
+        if m.context_length is .Some(cl) {
+            w.field_u64("context_length", cl)
+        }
+        w.field("input_modalities", m.input_modalities)
+        w.field_bool("judgments", m.judgments)
+        w.field_bool("values", m.values)
+        w.field("pricing", m.pricing)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn handle_mcp_servers(
+    mut state: State,
+    action: Option<McpServersAction>,
+    server: Option<McpServerSpec>,
+    name: Option<str>,
+) -> str needs { std.sys.Fs } fails { agentblood.service.Error } {
+    let act = action ?? .List
+    match act {
+        .List => {
+            let items: Vec<std.json.Value> = [cfg.public_json() for cfg in state.service.list_mcp_servers()]
+            let w = std.json.Writer.new()
+            w.begin_object()
+            if state.mcp_servers_path is .Some(path) {
+                w.field_str("file", path)
+            }
+            w.field("servers", items)
+            w.end_object()
+            w.finish()
+        }
+        .Set => {
+            let .Some(spec) = server else {
+                fail agentblood.service.Error.InvalidInput { message: "`server` is required when action is 'set'" }
+            }
+            let srv_name = spec.name.clone()
+            let env_map = if spec.env is .Some(ev) {
+                parse_string_ordered_map(ev, "env")?
+            } else {
+                std.OrderedMap.new<str, str>()
+            }
+            let hdr_map = if spec.headers is .Some(hv) {
+                parse_string_ordered_map(hv, "headers")?
+            } else {
+                std.OrderedMap.new<str, str>()
+            }
+            let cfg = agentblood.service.McpServerConfig {
+                name: spec.name.clone()
+                command: spec.command.clone()
+                args: if spec.args is .Some(a) { a.clone() } else { [] }
+                env: move env_map
+                url: spec.url.clone()
+                headers: move hdr_map
+            }
+            let replaced = state.service.set_mcp_server(move cfg)?
+            // Also register any secrets that `sanitize_secrets` moved from `env`/`headers`.
+            if state.service.mcp_servers.get(srv_name) is .Some(stored) {
+                stored.register_secrets(mut state.service.mask)
+            }
+            if state.mcp_servers_path is .Some(path) {
+                state.service.mcp_servers.save(path)?
+            }
+            let pub_json: std.json.Value = if state.service.mcp_servers.get(srv_name) is .Some(stored) {
+                stored.public_json()
+            } else {
+                .Null
+            }
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("action", if replaced { "updated" } else { "added" })
+            w.field("server", pub_json)
+            w.field_bool("persisted", state.mcp_servers_path.is_some())
+            w.end_object()
+            w.finish()
+        }
+        .Remove => {
+            let .Some(rm_name) = name else {
+                fail agentblood.service.Error.InvalidInput { message: "`name` is required when action is 'remove'" }
+            }
+            if !state.service.remove_mcp_server(rm_name) {
+                fail agentblood.service.Error.NotFound { message: "MCP server '$rm_name' not found" }
+            }
+            if state.mcp_servers_path is .Some(path) {
+                state.service.mcp_servers.save(path)?
+            }
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("action", "removed")
+            w.field_str("name", rm_name)
+            w.field_bool("persisted", state.mcp_servers_path.is_some())
+            w.end_object()
+            w.finish()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Argument conversion helpers
+// ---------------------------------------------------------------------------
+
+priv fn convert_pick_args(pa: PickArgs) -> agentblood.service.PickRequest fails { agentblood.service.Error } {
+    let min_map = if pa.min is .Some(mv) {
+        parse_f64_map(mv, "pick.min")?
+    } else {
+        Map.new<str, f64>()
+    }
+    let max_map = if pa.max is .Some(mv) {
+        parse_f64_map(mv, "pick.max")?
+    } else {
+        Map.new<str, f64>()
+    }
+    let accepts: Vec<models_dev.Modality> = if pa.accepts is .Some(names) {
+        [models_dev.Modality.from_str(n) for n in names]
+    } else {
+        []
+    }
+    agentblood.service.PickRequest {
+        best: pa.best.clone()
+        min: move min_map
+        max: move max_map
+        accepts
+        agents: if pa.agents is .Some(a) { a.clone() } else { [] }
+        not_agents: if pa.not_agents is .Some(a) { a.clone() } else { [] }
+        not_vendor: if pa.not_vendor is .Some(v) { v.clone() } else { [] }
+        count: pa.count
+        same_vendor: pa.same_vendor
+    }
+}
+
+priv fn parse_f64_map(v: std.json.Value, field_name: str) -> Map<str, f64> fails { agentblood.service.Error } {
+    let out: Map<str, f64> = Map.new()
+    match v {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let .Some(num) = values.get(i).as_f64() else {
+                    fail agentblood.service.Error.InvalidInput {
+                        message: "$field_name.${keys.get(i)} must be a finite number"
+                    }
+                }
+                if !std.f64.is_finite(num) {
+                    fail agentblood.service.Error.InvalidInput {
+                        message: "$field_name.${keys.get(i)} must be a finite number"
+                    }
+                }
+                out.insert(keys.get(i).clone(), num)
+            }
+            out
+        }
+        _ => fail agentblood.service.Error.InvalidInput { message: "$field_name must be a JSON object of numbers" }
+    }
+}
+
+priv fn parse_string_ordered_map(
+    v: std.json.Value,
+    field_name: str,
+) -> std.OrderedMap<str, str> fails { agentblood.service.Error } {
+    let out: std.OrderedMap<str, str> = std.OrderedMap.new()
+    match v {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let .Some(s) = values.get(i).as_str() else {
+                    fail agentblood.service.Error.InvalidInput {
+                        message: "$field_name.${keys.get(i)} must be a string"
+                    }
+                }
+                out.insert(keys.get(i).clone(), move s)
+            }
+            out
+        }
+        _ => fail agentblood.service.Error.InvalidInput { message: "$field_name must be a JSON object of strings" }
+    }
+}

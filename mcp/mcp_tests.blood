@@ -1,0 +1,597 @@
+/// In-memory protocol and unit tests for `agentblood.mcp`.
+namespace agentblood.mcp.tests
+
+priv const INIT_LINE: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test-client\",\"version\":\"1.0\"}}}\n"
+priv const INITIALIZED_LINE: str = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n"
+priv const STATELESS_META: str = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{},\"io.modelcontextprotocol/clientInfo\":{\"name\":\"stateless-client\",\"version\":\"1.0\"}}"
+
+/// Drives `StdioCore` + `mcp.Server` + `handle_event` for one raw JSON-RPC line and returns all emitted lines.
+priv fn drive(
+    mut core: mcp.StdioCore,
+    mut server: mcp.Server,
+    mut state: agentblood.mcp.State,
+    line: str,
+) -> Vec<str> needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    core.received(line, mut server)
+    while server.next_event() is .Some(ev) {
+        agentblood.mcp.handle_event(mut state, move ev, mut server)
+    }
+    core.route(mut server)
+    let raw: str = core.output.to_str() ?? ""
+    core.output.clear()
+    let out: Vec<str> = []
+    for l in raw.lines() {
+        let t = l.trim()
+        if !t.is_empty() {
+            out.push(move t)
+        }
+    }
+    out
+}
+
+priv fn init_session(
+    mut core: mcp.StdioCore,
+    mut server: mcp.Server,
+    mut state: agentblood.mcp.State,
+) -> std.json.Value needs { http.Client, std.sys.Fs, std.sys.Clock } fails { std.json.Bad } {
+    let lines = drive(mut core, mut server, mut state, INIT_LINE)
+    assert lines.len() == 1
+    let _ = drive(mut core, mut server, mut state, INITIALIZED_LINE)
+    std.json.Value.parse(lines[0])?
+}
+
+/// Calls a tool over an initialized session and returns `(is_error, parsed_or_raw_text)`.
+priv fn call_tool(
+    mut core: mcp.StdioCore,
+    mut server: mcp.Server,
+    mut state: agentblood.mcp.State,
+    id: u64,
+    tool_name: str,
+    args_json: str,
+) -> (bool, str) needs { http.Client, std.sys.Fs, std.sys.Clock } fails { std.json.Bad } {
+    let compact_args = std.json.Value.parse(args_json)?.encode()
+    let req = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":${std.json.encode(tool_name)},\"arguments\":$compact_args}}\n"
+    let lines = drive(mut core, mut server, mut state, req)
+    assert lines.len() == 1
+    let msg = std.json.Value.parse(lines[0])?
+    let .Some(res_v) = msg.get_view("result") else {
+        assert false
+        return (true, lines[0].clone())
+    }
+    let res = res_v.to_owned()
+    let is_err: bool = if res.get_view("isError") is .Some(ev) {
+        ev.to_owned().as_bool() ?? false
+    } else {
+        false
+    }
+    let text: str = if res.get_view("content") is .Some(cv) {
+        if cv.to_owned().at_view(0) is .Some(first) {
+            if first.to_owned().get_view("text") is .Some(tv) {
+                tv.to_owned().as_str() ?? ""
+            } else { "" }
+        } else { "" }
+    } else { "" }
+    (is_err, move text)
+}
+
+priv fn sample_catalog_json() -> str {
+    """
+    {
+      "anthropic": {
+        "id": "anthropic",
+        "name": "Anthropic",
+        "models": {
+          "claude-opus-4": {
+            "id": "claude-opus-4",
+            "name": "Claude Opus 4",
+            "canonical_model_id": "anthropic/claude-opus-4",
+            "reasoning": true,
+            "tool_call": true,
+            "modalities": { "input": ["text", "image", "pdf"], "output": ["text"] },
+            "limit": { "context": 200000, "output": 32000 },
+            "cost": { "input": 15.0, "output": 75.0 }
+          }
+        }
+      },
+      "openai": {
+        "id": "openai",
+        "name": "OpenAI",
+        "models": {
+          "gpt-5": {
+            "id": "gpt-5",
+            "name": "GPT-5",
+            "canonical_model_id": "openai/gpt-5",
+            "reasoning": true,
+            "tool_call": true,
+            "modalities": { "input": ["text", "image"], "output": ["text"] },
+            "limit": { "context": 256000, "output": 64000 },
+            "cost": { "input": 5.0, "output": 15.0 }
+          }
+        }
+      },
+      "google": {
+        "id": "google",
+        "name": "Google",
+        "models": {
+          "gemini-3-flash": {
+            "id": "gemini-3-flash",
+            "name": "Gemini 3 Flash",
+            "canonical_model_id": "google/gemini-3-flash",
+            "reasoning": true,
+            "tool_call": true,
+            "modalities": { "input": ["text", "image", "audio", "video"], "output": ["text"] },
+            "limit": { "context": 1000000, "output": 65536 },
+            "cost": { "input": 0.5, "output": 1.5 }
+          }
+        }
+      }
+    }
+    """.trim()
+}
+
+priv fn sample_scores_json() -> str {
+    let b = std.text.Builder.new()
+    b.push_str("{\"data\":[")
+    b.push_str("{\"id\":\"google/gemini-3-flash\",\"name\":\"Google: Gemini 3 Flash\",\"canonical_slug\":\"google/gemini-3-flash\",\"benchmarks\":{\"artificial_analysis\":{\"coding_agent_index\":72.0,\"intelligence_index\":68.0}}},")
+    b.push_str("{\"id\":\"openai/gpt-5\",\"name\":\"OpenAI: GPT-5\",\"canonical_slug\":\"openai/gpt-5\",\"benchmarks\":{\"artificial_analysis\":{\"coding_agent_index\":84.0,\"intelligence_index\":86.0}}},")
+    b.push_str("{\"id\":\"anthropic/claude-opus-4\",\"name\":\"Anthropic: Claude Opus 4\",\"canonical_slug\":\"anthropic/claude-opus-4\",\"benchmarks\":{\"artificial_analysis\":{\"coding_agent_index\":91.0,\"intelligence_index\":88.0}}}")
+    for i in 10..30 {
+        b.push_str(",{\"id\":\"aa/unmeasured-$i\",\"name\":\"Unmeasured $i\",\"canonical_slug\":\"aa/unmeasured-$i\"}")
+    }
+    b.push_str("]}")
+    b.finish()
+}
+
+priv fn sample_service() -> agentblood.service.Service fails { models_dev.Error, model_scores.Error } {
+    let profiles = agents.Profiles {
+        agents: [
+            agents.Profile { id: "claude", name: "Claude Code", command: "claude-agent-acp" }
+            agents.Profile { id: "codex", name: "Codex", command: "codex-acp" }
+            agents.Profile { id: "gemini", name: "Gemini", command: "agy", args: ["acp"] }
+        ]
+    }
+    let svc = agentblood.service.Service.new(move profiles)
+    svc.set_catalog(models_dev.Catalog.from_json(sample_catalog_json())?)
+    svc.set_scores(model_scores.Scores.from_json(sample_scores_json())?)
+    svc.set_agent_models("claude", [
+        agentblood.service.AdvertisedModel { id: "claude-opus-4", name: "Claude Opus 4" }
+    ])
+    svc.set_agent_models("codex", [
+        agentblood.service.AdvertisedModel { id: "gpt-5", name: "GPT-5" }
+    ])
+    svc.set_agent_models("gemini", [
+        agentblood.service.AdvertisedModel { id: "gemini-3-flash", name: "Gemini 3 Flash" }
+    ])
+    svc.set_agent_quota("claude", 25.0)
+    svc.set_agent_quota("codex", 70.0)
+    svc.set_agent_quota("gemini", 95.0)
+    svc
+}
+
+test "initialize tools/list unknown tool and invalid arguments" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let server = agentblood.mcp.new_server()
+        let core = mcp.StdioCore.new()
+        let state = agentblood.mcp.State.new(sample_service()?)
+
+        let init_msg = init_session(mut core, mut server, mut state)?
+        let .Some(init_res) = init_msg.get_view("result") else { assert false; return }
+        let server_info = init_res.to_owned().get_view("serverInfo")
+        assert server_info is .Some(si) && si.to_owned().get_view("name") is .Some(nv) && nv.to_owned().as_str() == .Some("agentblood-mcp")
+        assert init_res.to_owned().get_view("instructions").is_some()
+
+        // tools/list returns all 12 expected tools
+        let list_lines = drive(
+            mut core, mut server, mut state,
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}\n",
+        )
+        assert list_lines.len() == 1
+        let list_msg = std.json.Value.parse(list_lines[0])?
+        let .Some(res_v) = list_msg.get_view("result") else { assert false; return }
+        let .Some(tools_v) = res_v.to_owned().get_view("tools") else { assert false; return }
+        let .List { items } = tools_v.to_owned() else { assert false; return }
+        assert items.len() == 12
+
+        let names: Vec<str> = []
+        for i in 0..items.len() {
+            let item = items.get(i)
+            let .Some(nv) = item.get_view("name") else { assert false; return }
+            let .Some(n) = nv.to_owned().as_str() else { assert false; return }
+            names.push(move n)
+            assert item.get_view("description").is_some()
+            assert item.get_view("inputSchema").is_some()
+        }
+        for expected in [
+            "agent_info", "running_prompts", "cancel_prompt", "answer_question",
+            "run_script", "scripts", "hooks", "set_hook", "try_hook",
+            "decide", "decision_models", "mcp_servers",
+        ] {
+            assert names.contains(expected)
+        }
+
+        // Stateless 2026-07-28 tools/list also works seamlessly
+        let stateless_lines = drive(
+            mut core, mut server, mut state,
+            "{\"jsonrpc\":\"2.0\",\"id\":\"s1\",\"method\":\"tools/list\",\"params\":{$STATELESS_META}}\n",
+        )
+        assert stateless_lines.len() == 1
+        assert stateless_lines[0].contains("\"agent_info\"")
+
+        // Unknown tool -> JSON-RPC error -32602
+        let unk_lines = drive(
+            mut core, mut server, mut state,
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"no_such_tool\",\"arguments\":{}}}\n",
+        )
+        assert unk_lines.len() == 1
+        assert unk_lines[0].contains("-32602")
+
+        // Invalid argument type / unknown property -> tool_error (isError: true)
+        let (bad_err, bad_text) = call_tool(mut core, mut server, mut state, 4, "cancel_prompt", "{\"bogus\":1}")?
+        assert bad_err
+        assert bad_text.contains("invalid arguments")
+    }
+}
+
+test "agent_info lists agents inspects one and picks models" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let server = agentblood.mcp.new_server()
+        let core = mcp.StdioCore.new()
+        let state = agentblood.mcp.State.new(sample_service()?)
+        let _ = init_session(mut core, mut server, mut state)?
+
+        // List all agents
+        let (err1, text1) = call_tool(mut core, mut server, mut state, 10, "agent_info", "{}")?
+        assert !err1
+        let val1 = std.json.Value.parse(text1)?
+        let .Some(ag1) = val1.get_view("agents") else { assert false; return }
+        let .List { items: list1 } = ag1.to_owned() else { assert false; return }
+        assert list1.len() == 3
+
+        // Inspect single agent
+        let (err2, text2) = call_tool(mut core, mut server, mut state, 11, "agent_info", "{\"agent\":\"codex\"}")?
+        assert !err2
+        let val2 = std.json.Value.parse(text2)?
+        let .Some(ag2) = val2.get_view("agents") else { assert false; return }
+        let .List { items: list2 } = ag2.to_owned() else { assert false; return }
+        assert list2.len() == 1
+        assert list2.get(0).get_view("id") is .Some(idv) && idv.to_owned().as_str() == .Some("codex")
+
+        // Pick best coding_agent with min quota 50 and not_vendor anthropic -> codex/gpt-5
+        let pick_args = "{\"pick\":{\"best\":\"coding_agent\",\"min\":{\"quota\":50},\"not_vendor\":[\"anthropic\"],\"count\":2}}"
+        let (err3, text3) = call_tool(mut core, mut server, mut state, 12, "agent_info", pick_args)?
+        assert !err3
+        let val3 = std.json.Value.parse(text3)?
+        let .Some(pv) = val3.get_view("picked") else { assert false; return }
+        let .List { items: picks } = pv.to_owned() else { assert false; return }
+        assert picks.len() == 2
+        assert picks.get(0).get_view("agent_id") is .Some(a0) && a0.to_owned().as_str() == .Some("codex")
+        assert picks.get(1).get_view("agent_id") is .Some(a1) && a1.to_owned().as_str() == .Some("gemini")
+
+        // Pick requiring video modality -> gemini only
+        let vid_args = "{\"pick\":{\"best\":\"-price\",\"accepts\":[\"video\"]}}"
+        let (err4, text4) = call_tool(mut core, mut server, mut state, 13, "agent_info", vid_args)?
+        assert !err4
+        let val4 = std.json.Value.parse(text4)?
+        let .Some(pv4) = val4.get_view("picked") else { assert false; return }
+        let .List { items: picks4 } = pv4.to_owned() else { assert false; return }
+        assert picks4.len() == 1
+        assert picks4.get(0).get_view("model_id") is .Some(m0) && m0.to_owned().as_str() == .Some("gemini-3-flash")
+
+        // Unknown agent returns tool error
+        let (err5, text5) = call_tool(mut core, mut server, mut state, 14, "agent_info", "{\"agent\":\"ghost\"}")?
+        assert err5
+        assert text5.contains("unknown agent")
+    }
+}
+
+test "hooks set_hook and try_hook with MemFs persistence and secret masking" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let server = agentblood.mcp.new_server()
+        let core = mcp.StdioCore.new()
+        let svc = sample_service()?
+        svc.mask.add_str("sk-live-super-secret-42")
+        let recent_msg = std.json.Value.parse("{\"agent\":{\"id\":\"claude\"},\"session\":{\"id\":\"s1\"},\"message\":{\"method\":\"session/prompt\",\"token\":\"sk-live-super-secret-42\"}}")?
+        svc.hooks.recent.add(recent_msg)
+        let state = agentblood.mcp.State.new(move svc, .Some("/cfg/hooks.json"))
+        let _ = init_session(mut core, mut server, mut state)?
+
+        // Add hook via set_hook
+        let add_args = "{\"hook\":{\"id\":\"audit-prompt\",\"when\":\".message.method == \\\"session/prompt\\\"\",\"program\":\"audit\"}}"
+        let (e1, t1) = call_tool(mut core, mut server, mut state, 20, "set_hook", add_args)?
+        assert !e1
+        assert t1.contains("\"action\":\"added\"")
+        assert t1.contains("\"persisted\":true")
+
+        // Persisted to MemFs
+        let saved_json = std.sys.Fs.read_text("/cfg/hooks.json")?
+        assert saved_json.contains("audit-prompt")
+
+        // Record a secret-safe run and inspect via hooks tool
+        state.service.hooks.record_run("audit-prompt", recent_msg, "allowed", false, 12345)
+        let (e2, t2) = call_tool(mut core, mut server, mut state, 21, "hooks", "{}")?
+        assert !e2
+        assert t2.contains("audit-prompt")
+        assert t2.contains("\"outcome\":\"allowed\"")
+        assert !t2.contains("sk-live-super-secret-42")
+
+        // Update hook to disabled
+        let upd_args = "{\"hook\":{\"id\":\"audit-prompt\",\"when\":\".\",\"program\":\"audit\",\"disabled\":true}}"
+        let (e3, t3) = call_tool(mut core, mut server, mut state, 22, "set_hook", upd_args)?
+        assert !e3
+        assert t3.contains("\"action\":\"updated\"")
+
+        // try_hook against recent messages masks secret values
+        let try_args = "{\"when\":\".message.method == \\\"session/prompt\\\"\",\"agent\":\"claude\",\"program\":\"audit\"}"
+        let (e4, t4) = call_tool(mut core, mut server, mut state, 23, "try_hook", try_args)?
+        assert !e4
+        assert t4.contains("\"matches\":1")
+        assert t4.contains("\"program\":\"audit\"")
+        assert !t4.contains("sk-live-super-secret-42")
+        // Verify inline try_hook with `.` shows [REDACTED] instead of the raw secret
+        let (e5, t5) = call_tool(mut core, mut server, mut state, 24, "try_hook", "{\"when\":\".\",\"agent\":\"claude\"}")?
+        assert !e5
+        assert !t5.contains("sk-live-super-secret-42")
+        assert t5.contains("[REDACTED]")
+
+        // Remove hook
+        let (e6, t6) = call_tool(mut core, mut server, mut state, 25, "set_hook", "{\"remove\":\"audit-prompt\"}")?
+        assert !e6
+        assert t6.contains("\"action\":\"removed\"")
+        let after_rm = std.sys.Fs.read_text("/cfg/hooks.json")?
+        assert !after_rm.contains("audit-prompt")
+    }
+}
+
+test "scripts discovery and run_script inline and saved with host bridge" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        std.sys.Fs.make_dir_all("/scripts")?
+        let saved_lua = """
+        --- @description Pick the top coding model
+        --- @on prompt, hook
+        --- @input {"type":"object","properties":{"exclude":{"type":"string","default":"anthropic"}}}
+        local picks = pick({ best = "coding_agent", not_vendor = { args.exclude }, count = 1 })
+        log("selected", picks[1].model_id)
+        return { winner = picks[1].model_id, exclude = args.exclude }
+        """.trim()
+        std.sys.write_text("/scripts/pick_best.lua", saved_lua)?
+        std.sys.write_text("/scripts/broken.lua", "function oops(")?
+
+        let server = agentblood.mcp.new_server()
+        let core = mcp.StdioCore.new()
+        let svc = sample_service()?
+        svc.mask.add_str("sk-script-secret-999")
+        let state = agentblood.mcp.State.new(move svc, .None, "/scripts")
+        let _ = init_session(mut core, mut server, mut state)?
+
+        // List all scripts (includes valid + invalid)
+        let (e1, t1) = call_tool(mut core, mut server, mut state, 30, "scripts", "{}")?
+        assert !e1
+        let v1 = std.json.Value.parse(t1)?
+        let .Some(sv) = v1.get_view("scripts") else { assert false; return }
+        let .List { items: slist } = sv.to_owned() else { assert false; return }
+        assert slist.len() == 2
+        assert t1.contains("\"pick_best\"")
+        assert t1.contains("\"broken\"")
+
+        // Filter by trigger
+        let (e2, t2) = call_tool(mut core, mut server, mut state, 31, "scripts", "{\"trigger\":\"prompt\"}")?
+        assert !e2
+        let v2 = std.json.Value.parse(t2)?
+        let .Some(sv2) = v2.get_view("scripts") else { assert false; return }
+        let .List { items: slist2 } = sv2.to_owned() else { assert false; return }
+        assert slist2.len() == 1
+
+        // Run saved script (uses @input default "anthropic" and host bridge `pick`)
+        let (e3, t3) = call_tool(mut core, mut server, mut state, 32, "run_script", "{\"name\":\"pick_best\",\"args\":{}}")?
+        assert !e3
+        let v3 = std.json.Value.parse(t3)?
+        assert v3.get_view("script") is .Some(sc) && sc.to_owned().as_str() == .Some("pick_best")
+        assert v3.get_view("value") is .Some(rv) && rv.to_owned().get_view("winner") is .Some(wv) && wv.to_owned().as_str() == .Some("gpt-5")
+
+        // Run inline Lua with logs, show, trace, and secret masking
+        let inline_code = "local ag = list_agents(); log('secret=sk-script-secret-999'); show('info', { n = #ag }); return { count = #ag, arg = args.x }"
+        let inline_args = "{\"code\":${std.json.encode(inline_code)},\"args\":{\"x\":42}}"
+        let (e4, t4) = call_tool(mut core, mut server, mut state, 33, "run_script", inline_args)?
+        assert !e4
+        assert !t4.contains("sk-script-secret-999")
+        assert t4.contains("[REDACTED]")
+        let v4 = std.json.Value.parse(t4)?
+        assert v4.get_view("value") is .Some(rv4) && rv4.to_owned().get_view("count") is .Some(cv) && cv.to_owned().as_i64() == .Some(3)
+        assert v4.get_view("value") is .Some(rv5) && rv5.to_owned().get_view("arg") is .Some(av) && av.to_owned().as_i64() == .Some(42)
+
+        // Mutually exclusive validation
+        let (e5, _) = call_tool(mut core, mut server, mut state, 34, "run_script", "{}")?
+        assert e5
+    }
+}
+
+test "running_prompts cancel_prompt and answer_question lifecycle" {
+    let qschema = std.json.Value.parse("""
+    {
+      "type": "object",
+      "required": ["count"],
+      "properties": {
+        "count": { "type": "integer", "minimum": 1 }
+      }
+    }
+    """.trim())?
+
+    provide { std.sys.MemFs(), std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let server = agentblood.mcp.new_server()
+        let core = mcp.StdioCore.new()
+        let state = agentblood.mcp.State.new(sample_service()?)
+        let _ = init_session(mut core, mut server, mut state)?
+
+        state.service.prompts.set_agent_limit("claude", 1)
+        let p1 = state.service.prompts.start("claude", "First claude task")
+        let p2 = state.service.prompts.start("claude", "Second queued claude task")
+        let _ = state.service.prompts.start("codex", "Codex task")
+        let q1 = state.service.questions.ask("claude", "How many retries?", qschema, .Some(p1.id), .Some(5000))
+        let q2 = state.service.questions.ask("claude", "Decline this?", qschema)
+        let q3 = state.service.questions.ask("codex", "Timeout soon?", qschema, .None, .Some(1000))
+
+        // running_prompts lists all 3 prompts and 3 pending questions
+        let (e1, t1) = call_tool(mut core, mut server, mut state, 40, "running_prompts", "{}")?
+        assert !e1
+        let v1 = std.json.Value.parse(t1)?
+        assert v1.get_view("prompts") is .Some(pv) && pv.to_owned().at_view(2).is_some()
+        assert v1.get_view("pending_questions") is .Some(qv) && qv.to_owned().at_view(2).is_some()
+
+        // cancel_prompt promotes p2
+        let (e2, t2) = call_tool(mut core, mut server, mut state, 41, "cancel_prompt", "{\"id\":${p1.id.raw},\"by\":\"tester\"}")?
+        assert !e2
+        let v2 = std.json.Value.parse(t2)?
+        assert v2.get_view("cancelled") is .Some(cv) && cv.to_owned().as_u64() == .Some(p1.id.raw)
+        assert v2.get_view("promoted") is .Some(prv) && prv.to_owned().as_u64() == .Some(p2.id.raw)
+
+        // answer_question rejects invalid schema value
+        let (e3, t3) = call_tool(mut core, mut server, mut state, 42, "answer_question", "{\"id\":${q1.raw},\"answer\":{\"count\":0}}")?
+        assert e3
+        assert t3.contains("validation")
+
+        // answer_question accepts valid schema value
+        let (e4, t4) = call_tool(mut core, mut server, mut state, 43, "answer_question", "{\"id\":${q1.raw},\"answer\":{\"count\":3}}")?
+        assert !e4
+        assert t4.contains("\"status\":\"answered\"")
+
+        // decline q2
+        let (e5, t5) = call_tool(mut core, mut server, mut state, 44, "answer_question", "{\"id\":${q2.raw},\"action\":\"decline\"}")?
+        assert !e5
+        assert t5.contains("\"status\":\"declined\"")
+
+        // Advance clock past q3's 1000ms timeout -> expired on next running_prompts call
+        std.sys.Clock.Test.advance(std.time.millis(1500))
+        let (e6, t6) = call_tool(mut core, mut server, mut state, 45, "running_prompts", "{\"agent\":\"codex\"}")?
+        assert !e6
+        let v6 = std.json.Value.parse(t6)?
+        let .Some(pq) = v6.get_view("pending_questions") else { assert false; return }
+        let .List { items: empty_qs } = pq.to_owned() else { assert false; return }
+        assert empty_qs.len() == 0
+        assert state.service.questions.get(q3) is .Some(exp) && exp.status == .TimedOut
+    }
+}
+
+test "mcp_servers manages configs redacts secrets and persists safely" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let server = agentblood.mcp.new_server()
+        let core = mcp.StdioCore.new()
+        let state = agentblood.mcp.State.new(sample_service()?, .None, "", .Some("/cfg/mcp_servers.json"))
+        let _ = init_session(mut core, mut server, mut state)?
+
+        // Set a stdio MCP server with a secret env var
+        let set_args = """
+        {
+          "action": "set",
+          "server": {
+            "name": "github",
+            "command": "npx",
+            "args": ["-y", "@modelcontextprotocol/server-github"],
+            "env": {
+              "LOG_LEVEL": "info",
+              "GITHUB_API_TOKEN": "ghp_very_secret_value_12345"
+            }
+          }
+        }
+        """.trim()
+        let (e1, t1) = call_tool(mut core, mut server, mut state, 50, "mcp_servers", set_args)?
+        assert !e1
+        assert t1.contains("\"action\":\"added\"")
+        assert t1.contains("GITHUB_API_TOKEN")
+        assert !t1.contains("ghp_very_secret_value_12345")
+
+        // Persisted JSON on disk must never contain the secret value
+        let disk = std.sys.Fs.read_text("/cfg/mcp_servers.json")?
+        assert disk.contains("github")
+        assert disk.contains("GITHUB_API_TOKEN")
+        assert !disk.contains("ghp_very_secret_value_12345")
+
+        // Secret was automatically registered in Service.mask
+        assert state.service.mask.mask_text("tok=ghp_very_secret_value_12345") == "tok=[REDACTED]"
+
+        // List servers
+        let (e2, t2) = call_tool(mut core, mut server, mut state, 51, "mcp_servers", "{}")?
+        assert !e2
+        assert t2.contains("\"github\"")
+
+        // Remove server
+        let (e3, t3) = call_tool(mut core, mut server, mut state, 52, "mcp_servers", "{\"action\":\"remove\",\"name\":\"github\"}")?
+        assert !e3
+        assert t3.contains("\"action\":\"removed\"")
+        assert state.service.list_mcp_servers().is_empty()
+    }
+}
+
+test "decide and decision_models through http.Client.Stub" {
+    let decide_reply = "{\"id\":\"dec-9\",\"model\":\"~typesafe/jev-latest\",\"answers\":{\"urgent\":{\"type\":\"noul\",\"noul\":0.94,\"confidence\":0.91}}}"
+    let models_reply = "{\"data\":[{\"id\":\"typesafe/jev-1.14\",\"name\":\"TypeSafe Jev\",\"context_length\":32768,\"architecture\":{\"input_modalities\":[\"text\"]},\"endpoints\":[\"/api/v1/decisions\"]},{\"id\":\"other/model-1\",\"name\":\"Other Model\",\"context_length\":8192}]}"
+
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.add_route(
+            http.StubRoute.text(.Post, .Target { target: "/api/v1/decisions" }, 200u16, decide_reply)
+        )
+        http.ClientStubCtrl.add_route(
+            http.StubRoute.text(.Get, .Target { target: "/api/v1/models?output_modalities=decisions" }, 200u16, models_reply)
+        )
+        http.ClientStubCtrl.add_route(
+            http.StubRoute.text(.Get, .Target { target: "/api/v1/models?endpoints=/api/alpha/extractions" }, 200u16, "{\"data\":[]}")
+        )
+
+        let svc = sample_service()?
+        svc.set_decision_client(
+            decision_models.Client.openrouter("test-openrouter-key").with_base_url("https://stub.local/api/v1")
+        )
+        let server = agentblood.mcp.new_server()
+        let core = mcp.StdioCore.new()
+        let state = agentblood.mcp.State.new(move svc)
+        let _ = init_session(mut core, mut server, mut state)?
+
+        // Call decide
+        let decide_args = "{\"state\":\"Production database is unreachable!\",\"questions\":{\"urgent\":{\"type\":\"noul\",\"instructions\":\"Is this urgent?\"}}}"
+        let (e1, t1) = call_tool(mut core, mut server, mut state, 60, "decide", decide_args)?
+        assert !e1
+        let v1 = std.json.Value.parse(t1)?
+        assert v1.get_view("id") is .Some(idv) && idv.to_owned().as_str() == .Some("dec-9")
+        assert v1.get_view("answers") is .Some(av) && av.to_owned().get_view("urgent").is_some()
+
+        // Call decision_models with search filter
+        let (e2, t2) = call_tool(mut core, mut server, mut state, 61, "decision_models", "{\"search\":\"jev\"}")?
+        assert !e2
+        let v2 = std.json.Value.parse(t2)?
+        assert v2.get_view("total") is .Some(tv) && tv.to_owned().as_u64() == .Some(1)
+        assert t2.contains("typesafe/jev-1.14")
+
+        // Invalid questions object fails cleanly with isError: true
+        let (e3, t3) = call_tool(mut core, mut server, mut state, 62, "decide", "{\"questions\":\"not-an-object\"}")?
+        assert e3
+        assert t3.contains("invalid decision request")
+    }
+}
+
+test "cli parse_args handles flags and errors" {
+    let ok1 = agentblood.mcp.parse_args([])
+    assert ok1 is .Ok(o) && o.http_port.is_none() && !o.show_help && !o.show_version
+
+    let ok2 = agentblood.mcp.parse_args([
+        "--agents", "/etc/agents.json",
+        "--hooks", "/etc/hooks.json",
+        "--scripts", "/etc/scripts",
+        "--mcp-servers", "/etc/mcp.json",
+        "--http", "8765",
+    ])
+    assert ok2 is .Ok(o2)
+        && o2.agents_file == .Some("/etc/agents.json")
+        && o2.hooks_file == .Some("/etc/hooks.json")
+        && o2.scripts_dir == .Some("/etc/scripts")
+        && o2.mcp_servers_file == .Some("/etc/mcp.json")
+        && o2.http_port == .Some(8765u16)
+
+    let ok3 = agentblood.mcp.parse_args(["--help"])
+    assert ok3 is .Ok(o3) && o3.show_help
+
+    let ok4 = agentblood.mcp.parse_args(["--version"])
+    assert ok4 is .Ok(o4) && o4.show_version
+
+    assert agentblood.mcp.parse_args(["--http", "notaport"]).is_err()
+    assert agentblood.mcp.parse_args(["--agents"]).is_err()
+    assert agentblood.mcp.parse_args(["--unknown"]).is_err()
+}
